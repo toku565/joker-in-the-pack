@@ -1,0 +1,31 @@
+# Unreal Engine
+Binaries/
+Build/
+DerivedDataCache/
+Intermediate/
+Saved/
+.vs/
+.vscode/
+.idea/
+*.sln
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.xcodeproj
+*.xcworkspace
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+
+# Steam / secrets
+steam_appid.txt
+*.vdf
+.env
+*.key
+*.pem
+
+# テスト用のビルド物
+Tests/core_tests
+Tests/core_tests.exe
+RawAssets/Textures/preview_*.png

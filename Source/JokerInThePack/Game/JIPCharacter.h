@@ -1,0 +1,208 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Core/JIPMachines.h"
+#include "GameFramework/Character.h"
+#include "JIPCharacter.generated.h"
+
+class AJIPCardField;
+class AJIPGameMode;
+class AJIPMachine;
+class UCameraComponent;
+class UInstancedStaticMeshComponent;
+class UMaterialInstanceDynamic;
+class UPointLightComponent;
+class UStaticMeshComponent;
+
+/**
+ * 一人称のプレイヤー。
+ * 右手: スタックのカード (7枚) を広げて持つ。左手: 道具 (M1 ではコウモリのぬいぐるみ)。
+ */
+UCLASS()
+class JOKERINTHEPACK_API AJIPCharacter : public ACharacter
+{
+	GENERATED_BODY()
+
+public:
+	AJIPCharacter();
+
+	virtual void BeginPlay() override;
+	virtual void Tick(float DeltaSeconds) override;
+	virtual void OnStartCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
+	virtual void OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
+
+	// ---- PlayerController から呼ばれる ----
+	void SetSprintHeld(bool bHeld) { bSprintHeld = bHeld; }
+	void SetCrouchHeld(bool bHeld);
+	// 右クリック: ホットバーで選んでいる道具を使う (投げる / カードブロワー)
+	void UseHeld(float DeltaSeconds, bool bJustPressed);
+	void PickAimed();
+	void FlipAimed();
+	void SelectHotbar(int32 Slot);
+	void CycleHotbar(int32 Delta);
+	// 建設: R で置く装置を切り替える / 右クリックで置く / V で、照準を向けた装置を撤去する
+	void CycleBuildChoice();
+	void DemolishAimed();
+	// 左クリックを押したままマウスを左右に動かすと、置く向きがなめらかにまわる (まわすと、視点を動かしても向きは変わらない)
+	void RotateBuildBy(float DeltaDegrees);
+	// C: コンベアの長さを 1/3 → 2/3 → 3/3 と切り替える
+	void CycleConveyorLength();
+	// G: 照準を向けた装置 (回収機・仕分け機・ドローン基地) の電源を ON/OFF
+	void ToggleAimedMachine();
+	float GetConveyorLengthCm() const { return jip::ConveyorLengthForThirds(BuildConveyorThirds); }
+	int32 GetConveyorThirds() const { return BuildConveyorThirds; }
+	bool IsBuildSelected() const { return HotbarSlot == SlotBuild; }
+	// いま選んでいる装置 (無ければ false)
+	bool GetBuildChoice(jip::EMachine& Out) const;
+	AJIPMachine* GetAimedMachine() const { return AimedMachine; }
+	// 照準が納品ボックス (ディスカードトレイ) を向いているか (装置を向いていないとき)
+	bool IsAimingTray() const { return bAimedTray; }
+	bool IsBuildLocValid() const { return bBuildLocValid; }
+	bool HasBuildLoc() const { return bHasBuildLoc; }
+	const FString& GetBuildReason() const { return BuildReason; }
+	// 電力の届かない所に置こうとしているか (置けるが、電力なしで動かない)
+	bool IsBuildOutOfPower() const { return bBuildNoPower; }
+
+	// ---- HUD 用 ----
+	int32 GetHotbarSlot() const { return HotbarSlot; }
+	float GetStamina01() const { return Stamina; }
+	bool IsExhausted() const { return bExhausted; }
+	int32 GetAimedCard() const { return AimedCard; }
+	bool IsDigging() const;
+	float GetBatSignal01() const { return BatSignal; }
+	FVector GetViewLocation() const;
+	FVector GetViewDirection() const;
+	// 右手 (カードの扇) のワールド位置と右方向
+	FVector GetRightHandLocation() const;
+	FVector GetViewRight() const;
+	// ホットバーの中身 (スキルツリーで開放した道具だけ並ぶ)。空き枠は空文字
+	FString GetHotbarName(int32 Slot) const;
+	bool IsHotbarSlotAvailable(int32 Slot) const;
+
+	// 手が届く距離 (cm)
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float Reach = 260.f;
+
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float WalkSpeed = 380.f;
+
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float SprintMultiplier = 1.75f;
+
+	// 目の高さ (カプセル中心からの高さ)。しゃがむと CrouchedCameraZ へゆっくり下がる
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float StandCameraZ = 64.f;
+
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float CrouchedCameraZ = 52.f;
+
+	// しゃがむ・立つときの視点の動きの速さ (大きいほど速い)
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float CrouchCameraSpeed = 5.f;
+
+	// コウモリのぬいぐるみの探知半径 (Lv1 = 1m)
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float BatRange = 100.f;
+
+	static constexpr int32 HotbarSlots = 9;
+	// ホットバーの並び: 1=投げる (最初から) / 2=カードブロワー / 3=コウモリのぬいぐるみ / 4=業務用掃除機
+	static constexpr int32 SlotThrow = 0;
+	static constexpr int32 SlotBlower = 1;
+	static constexpr int32 SlotBat = 2;
+	static constexpr int32 SlotVacuum = 3;
+	// 5=建設 (スキルツリーで発電機・回収機・仕分け機のどれかを開放すると並ぶ)。R で置く装置を切り替える
+	static constexpr int32 SlotBuild = 4;
+
+	// 業務用掃除機: 吸い始める速さ (枚/秒) と、照準の周りの吸い込む範囲 (cm)
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float VacuumRate = 180.f;
+
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float VacuumRadius = 40.f;
+
+	// 投げる速さ (cm/秒) と、回転の速さ (rad/秒)
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float ThrowSpeed = 1100.f;
+
+	UPROPERTY(EditAnywhere, Category = "Player")
+	float ThrowSpin = 32.f;
+
+	// 足音を鳴らすか (一旦オフ。音を作り直したら戻す)
+	UPROPERTY(EditAnywhere, Category = "Player")
+	bool bFootstepsEnabled = false;
+
+protected:
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UCameraComponent> Camera;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UInstancedStaticMeshComponent> HandCards;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> LeftHand;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatBody;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEarL;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEarR;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatWingL;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatWingR;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEyeL;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEyeR;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UPointLightComponent> BatGlow;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> BlowerRoot;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BlowerBody;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BlowerTube;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BlowerNozzle;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> VacuumRoot;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> VacuumBody;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> VacuumTube;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> VacuumNozzle;
+	UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> EyeMaterial;
+
+private:
+	bool bSprintHeld = false;
+	bool bExhausted = false;
+	bool bIsSprinting = false; // 今まさに走っている (足元のカードを蹴散らす)
+	float CameraZ = 64.f;      // 今の目の高さ (しゃがみの切り替えをなめらかにする)
+	float Stamina = 1.f;
+	int32 HotbarSlot = 0;
+	int32 AimedCard = INDEX_NONE;
+	double LastDigTime = -10.0;
+	float BatSignal = 0.f;
+	float BatPhase = 0.f;
+	FQuat EarQuat = FQuat::Identity;   // コウモリの耳の向き (耳スキルのとき、いちばん近いジョーカーを向く)
+	uint32 HandHash = 0;
+	bool bHandMeshReady = false;
+
+	AJIPCardField* GetField() const;
+	AJIPGameMode* GetGM() const;
+	void UpdateAim();
+	void UpdateMovement(float DeltaSeconds);
+	void UpdateBat(float DeltaSeconds);
+	void UpdateLeftHandVisibility();
+	bool IsBatActive() const;
+	double LastBlowSoundTime = -10.0;
+	double LastThrowTime = -10.0;
+	void Blow(float DeltaSeconds);
+	void Vacuum(float DeltaSeconds);
+	void UpdateAimedMachine();
+	bool bAimedTray = false;
+	void UpdateBuildPreview();
+	void UpdateRangeRing();
+	void PlaceMachine();
+	int32 BuildChoice = 0;
+	int32 BuildConveyorThirds = 3;
+	bool bBuildLocValid = false;
+	bool bHasBuildLoc = false;
+	bool bYawLocked = false;
+	float LockedYaw = 0.f;
+	FString BuildReason;
+	bool bBuildNoPower = false;
+	double LastBuildCheck = -10.0;
+	FVector BuildLoc = FVector::ZeroVector;
+	float BuildYaw = 0.f;
+	UPROPERTY(Transient) TObjectPtr<AJIPMachine> AimedMachine;
+	double LastVacuumSoundTime = -10.0;
+	double LastVacuumFullTime = -10.0;
+	void ThrowStackCard();
+	// 足音: 歩いた距離が歩幅に達するたびに鳴らす
+	float StepDistance = 0.f;
+	int32 LastStepSound = -1;
+	void UpdateFootsteps(float DeltaSeconds);
+	void UpdateHands();
+	void SetupBatMaterials();
+};
