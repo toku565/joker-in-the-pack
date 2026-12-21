@@ -72,6 +72,14 @@ struct FJIPToast
 	bool bBig = false;
 };
 
+// コンベアの1本 (始点から Yaw の向きへ Length cm)。長い区間は何本かに分けて置く
+struct FJIPConveyorSeg
+{
+	FVector Start = FVector::ZeroVector;
+	float Yaw = 0.f;
+	float Length = 0.f;
+};
+
 // ベンチマーク1段階分の結果
 struct FJIPBenchRow
 {
@@ -178,12 +186,25 @@ public:
 	// Location に建てられるか。建てられなければ理由を OutReason に入れる
 	// いまその機械を建てるのにかかる費用 (同じ機械を持っている台数で上がる)
 	int64 BuildCostFor(jip::EMachine Kind, float LengthCm = jip::ConveyorLengthCm) const;
-	bool CanBuildAt(jip::EMachine Kind, const FVector& Location, float YawDeg, FString& OutReason, float LengthCm = jip::ConveyorLengthCm) const;
+	// Ignore: 移動中の装置 (自分には重ならない扱い)
+	bool CanBuildAt(jip::EMachine Kind, const FVector& Location, float YawDeg, FString& OutReason, float LengthCm = jip::ConveyorLengthCm, bool bCheckCost = true, const AJIPMachine* Ignore = nullptr) const;
 	// 発電機の電力が届く範囲か (範囲外にも置けるが、電力が無いので動かない)
 	bool IsInPowerRange(const FVector& Location) const;
 	bool TryBuildMachine(jip::EMachine Kind, const FVector& Location, float YawDeg, float LengthCm = jip::ConveyorLengthCm);
-	// 中身が空の装置を撤去して、建設費の半分を返す
+	// ---- コンベア: 始点 A から終点 B まで、300cm 以下の本数に分けて置く ----
+	void PlanConveyorRun(const FVector& A, const FVector& B, TArray<FJIPConveyorSeg>& Out) const;
+	bool CanBuildConveyorRun(const FVector& A, const FVector& B, FString& OutReason, int64& OutCost) const;
+	bool TryBuildConveyorRun(const FVector& A, const FVector& B);
+	// 始点を置ける所か (山の上・壁の外は不可)
+	bool CanStartConveyorAt(const FVector& Point, FString& OutReason) const;
+	// 吸着: Aim の近くの接続部を探す。bStart = 始点 (装置の出口・コンベアの奥の端) / 終点 (装置の入口・コンベアの手前の端・納品ボックス)。
+	// From は終点を探すときの始点 (納品ボックスへの向きに使う)。見つかったら OutPoint (床の高さ) を返す
+	bool FindConveyorSnap(const FVector& Aim, bool bStart, const FVector& From, FVector& OutPoint, const AJIPMachine* Ignore = nullptr) const;
+	void ShowConveyorGhost(const FVector& A, const FVector* B, bool bValid, bool bSnapA, bool bSnapB);
+	// 装置を撤去して、建設費を全額返す
 	bool TryDemolish(AJIPMachine* Machine);
+	// 置いた装置を、別の場所・向きへ置き直す (無料。中のカードはそのまま)
+	bool TryMoveMachine(AJIPMachine* Machine, const FVector& Location, float YawDeg);
 	// Point の近くにある装置 (撤去・状態の表示に使う)
 	AJIPMachine* FindMachineAt(const FVector& Point, float Margin = 30.f) const;
 	// Q: 近くの装置を操作する。何かしたら true
@@ -201,6 +222,8 @@ public:
 	void GrantTestChips();
 	// ---- ジョーカーの拡大表示 (スロットマシンの画面をクリック) ----
 	bool TryInspectJokerInView(const FVector& Origin, const FVector& Dir);
+	// 視線の先にある、ジョーカーを飾ったスロットマシンの番号 (取得順)。無ければ -1 (照準の案内に使う)
+	int32 GetJokerScreenInView(const FVector& Origin, const FVector& Dir) const;
 	void CloseInspect() { bShowInspect = false; }
 	void InspectStep(int32 Dir);
 	bool IsInspectOpen() const { return bShowInspect; }
@@ -211,6 +234,21 @@ public:
 	// 見つけたジョーカーの演出 (大きくカードを見せる)。Id = 0 / 残り 0 なら出さない
 	int32 GetJokerRevealId() const { return JokerRevealId; }
 	float GetJokerRevealTimeLeft() const { return JokerRevealTime; }
+	// 役ができたときの大きな表示 (その役を初めて作ったとき・大きな役のとき)
+	static constexpr float HandRevealSeconds = 4.5f;
+	float GetHandRevealTimeLeft() const { return HandRevealTime; }
+	jip::EHand GetHandRevealHand() const { return HandRevealHand; }
+	const TArray<jip::Card>& GetHandRevealCards() const { return HandRevealCards; }
+	int64 GetHandRevealBonus() const { return HandRevealBonus; }
+	bool IsHandRevealFirstEver() const { return bHandRevealFirstEver; }
+	// スキルツリーで新しく使えるようになった道具のホットバーの枠 (持ち替えるまで光らせる。無ければ -1)
+	int32 GetNewToolSlot() const { return NewToolSlot; }
+	float GetNewToolAge() const { return NewToolAge; }
+	void ClearNewToolSlot(int32 Slot) { if (Slot == NewToolSlot) { NewToolSlot = -1; } }
+	// いまのミッションが開放するスキル (スキルツリーで目立たせる。無ければ -1)
+	int32 GetMissionSkill() const;
+	// 最後のミッションで表に出したジョーカーの位置 (まだ拾っていなければ。HUD で目印を出す)
+	bool GetGuideJokerTarget(FVector& Out) const;
 	// 照準を向けた装置の電源を入れる・切る (回収機・仕分け機・ドローン基地)
 	bool ToggleMachineEnabled(AJIPMachine* Machine);
 	void AddToast(const FString& Text, const FLinearColor& Color = FLinearColor::White, float Seconds = 3.f, bool bBig = false);
@@ -279,6 +317,44 @@ private:
 	jip::SkillTree Skills;
 	int32 JokerRevealId = 0;
 	float JokerRevealTime = 0.f;
+	float HandRevealTime = 0.f;
+	jip::EHand HandRevealHand = jip::EHand::None;
+	TArray<jip::Card> HandRevealCards;
+	int64 HandRevealBonus = 0;
+	bool bHandRevealFirstEver = false;
+	int32 NewToolSlot = -1;
+	float NewToolAge = 0.f;
+	void NoteNewTool(jip::ESkill Skill, bool bHadBuild);
+	// 最後のミッション (ジョーカーを見つけよう) では、決まったジョーカーを1枚、山の表面に出す
+	bool bGuideJokerChecked = false;
+	float GuideJokerTimer = 0.f;
+	FVector GuideJokerPos = FVector::ZeroVector;
+	// 自動テスト (-JIPAutoTest -JIPBuildTest): 建設・コンベア・撤去・役の表示・新しい道具・ツリー・確定ジョーカーを順に試して撮影する
+	float BuildTestTime = 0.f;
+	FVector BuildTestCol = FVector::ZeroVector;
+	FVector BuildTestGen = FVector::ZeroVector;
+	FVector BuildTestMoveTo = FVector::ZeroVector;
+	float BuildTestColYaw = 0.f;
+	FVector BuildTestStart = FVector::ZeroVector;
+	FVector BuildTestMid = FVector::ZeroVector;
+	FVector BuildTestEnd = FVector::ZeroVector;
+	FVector BuildTestCam = FVector::ZeroVector;
+	FVector BuildTestLook = FVector::ZeroVector;
+	void TickBuildTest(float DeltaSeconds, APlayerController* PC, AJIPCharacter* Ch);
+	// 自動テスト (-JIPAutoTest -JIPSmoothTest): 床から山へ歩きながら向きを変え、フレームの時間とカメラの動きのなめらかさを測る
+	void TickSmoothTest(float DeltaSeconds, APlayerController* PC, AJIPCharacter* Ch);
+	// 自動テスト (-JIPAutoTest -JIPOverlapTest): 床にカードをばらまいて、止まったあとに重なってちらつく組を数える
+	void TickOverlapTest(float DeltaSeconds, APlayerController* PC, AJIPCharacter* Ch);
+	FVector OverlapSpot = FVector::ZeroVector;
+	int32 OverlapMotionFrame = 0;
+	TArray<float> SmoothDt, SmoothSpeed, SmoothDz;
+	FVector SmoothPrev = FVector::ZeroVector;
+	TArray<FVector3f> SmoothThreads;   // ゲームスレッド・描画スレッド・GPU の ms
+	float SmoothPrevDt = 0.f;   // ゲームモードの Tick は体の移動より先に来るので、いま見える動きは前のフレームの時間で進んだ分
+	void TickGuideJoker(float DeltaSeconds);
+	// 装置を1台置く (確認と支払いは呼ぶ側)。置いた装置を返す
+	AJIPMachine* SpawnBuiltMachine(jip::EMachine Kind, const FVector& Location, float YawDeg, float LengthCm, int64 Cost);
+	void NoteBuilt(jip::EMachine Kind);
 	std::vector<jip::Card> PendingMachine;   // 機械からの納品 (まとめて売る)
 	std::vector<jip::Card> PendingManual;    // 投げた・手持ちからの納品
 	float DeliveryTimer = 0.f;

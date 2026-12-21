@@ -41,16 +41,30 @@ public:
 	void SelectHotbar(int32 Slot);
 	void CycleHotbar(int32 Delta);
 	// 建設: R で置く装置を切り替える / 右クリックで置く / V で、照準を向けた装置を撤去する
-	void CycleBuildChoice();
+	void CycleBuildChoice(int32 Dir = 1);
+	// ホイール: 建設中は一覧 (装置… → 移動 → 撤去) を順に選ぶ。一覧の端を越えたら、となりの道具へ持ち替える
+	void WheelBuild(int32 Dir);
 	void DemolishAimed();
+	// 建設の一覧の下にある道具: 置く (装置を選ぶ) / 移動 (置いた装置を持ち上げて置き直す) / 撤去
+	enum class EBuildTool : uint8 { Place, Move, Demolish };
+	EBuildTool GetBuildTool() const { return BuildTool; }
+	// 移動中 (持ち上げている装置)。無ければ null
+	AJIPMachine* GetMovingMachine() const { return MovingMachine.Get(); }
+	// 持ち上げるのをやめる (装置は元の場所のまま)
+	void CancelMove(bool bSound = true);
 	// 左クリックを押したままマウスを左右に動かすと、置く向きがなめらかにまわる (まわすと、視点を動かしても向きは変わらない)
 	void RotateBuildBy(float DeltaDegrees);
-	// C: コンベアの長さを 1/3 → 2/3 → 3/3 と切り替える
-	void CycleConveyorLength();
+	// コンベア: 右クリックで始点 → もう一度右クリックで終点まで置く (そこから続けて曲げられる)。左クリックで終わる。C で吸着の ON/OFF
+	void ToggleConveyorSnap();
+	void EndConveyorChain(bool bSound = true);
+	bool IsConveyorSelected() const;
+	bool IsConveyorChaining() const { return bConvChain; }
+	bool IsConveyorSnapOn() const { return bConvSnap; }
+	float GetConveyorRunLengthCm() const { return ConvRunLen; }
+	int64 GetConveyorRunCost() const { return ConvRunCost; }
 	// G: 照準を向けた装置 (回収機・仕分け機・ドローン基地) の電源を ON/OFF
 	void ToggleAimedMachine();
-	float GetConveyorLengthCm() const { return jip::ConveyorLengthForThirds(BuildConveyorThirds); }
-	int32 GetConveyorThirds() const { return BuildConveyorThirds; }
+	float GetConveyorLengthCm() const { return jip::ConveyorLengthCm; }
 	bool IsBuildSelected() const { return HotbarSlot == SlotBuild; }
 	// いま選んでいる装置 (無ければ false)
 	bool GetBuildChoice(jip::EMachine& Out) const;
@@ -158,6 +172,9 @@ private:
 	bool bExhausted = false;
 	bool bIsSprinting = false; // 今まさに走っている (足元のカードを蹴散らす)
 	float CameraZ = 64.f;      // 今の目の高さ (しゃがみの切り替えをなめらかにする)
+	float StepOffsetZ = 0.f;   // カードや段差を上り下りしたとき、視点が一瞬で跳ねないように残す差 (すぐ 0 へ戻る)
+	double LastGroundZ = 0.0;
+	bool bLastOnGround = false;
 	float Stamina = 1.f;
 	int32 HotbarSlot = 0;
 	int32 AimedCard = INDEX_NONE;
@@ -185,7 +202,24 @@ private:
 	void UpdateRangeRing();
 	void PlaceMachine();
 	int32 BuildChoice = 0;
-	int32 BuildConveyorThirds = 3;
+	EBuildTool BuildTool = EBuildTool::Place;
+	TWeakObjectPtr<AJIPMachine> MovingMachine;
+	// 置く場所に出す装置の種類 (置く: 選んだ装置 / 移動: 持ち上げている装置)
+	bool GetPlacingKind(jip::EMachine& Out, float& OutLengthCm) const;
+	void MoveAimed();
+	// コンベアを続けて置いている途中か / 始点 / 前の区間の向き / 吸着
+	bool bConvChain = false;
+	FVector ConvStart = FVector::ZeroVector;
+	FVector ConvStartCandidate = FVector::ZeroVector;
+	FVector ConvEnd = FVector::ZeroVector;
+	bool bConvStartSnap = false;
+	bool bConvEndSnap = false;
+	bool bConvHasPrevYaw = false;
+	float ConvPrevYaw = 0.f;
+	bool bConvSnap = true;
+	float ConvRunLen = 0.f;
+	int64 ConvRunCost = 0;
+	void UpdateConveyorPreview(AJIPGameMode* GM, AJIPCardField* Field);
 	bool bBuildLocValid = false;
 	bool bHasBuildLoc = false;
 	bool bYawLocked = false;

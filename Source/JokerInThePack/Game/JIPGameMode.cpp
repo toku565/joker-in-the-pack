@@ -191,6 +191,15 @@ void AJIPGameMode::StartPlay()
 	if ((bAutoTest && !bMenuShots) || FParse::Param(FCommandLine::Get(), TEXT("JIPSkipTitle")))
 	{
 		RunCounter = 1;
+		// 自動テストで -JIPLoadSave を付けたときは、遊んでいるセーブを読んで始める (読むだけ。自動テストでは保存しない)
+		if (bAutoTest && FParse::Param(FCommandLine::Get(), TEXT("JIPLoadSave")) && JIPAutoSave::ReadSummary().bValid)
+		{
+			Phase = EJIPPhase::Loading;
+			LoadingTime = 0.f;
+			LoadingFrames = 0;
+			bLoadPending = true;
+			bRunDirty = true;
+		}
 	}
 	else
 	{
@@ -254,6 +263,12 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 
 	Skills.Reset();
 	if (Load) { for (int32 I = 0; I < Load->SkillLevels.Num(); ++I) { Skills.SetLevel(I, Load->SkillLevels[I]); } }
+	// コンベアは回収機といっしょに使えるようになる (前の版のセーブでも合わせる)
+	if (Skills.Has(jip::ESkill::Collector) && !Skills.Has(jip::ESkill::Conveyor)) { Skills.SetLevel(static_cast<int32>(jip::ESkill::Conveyor), 1); }
+	bGuideJokerChecked = false;
+	GuideJokerTimer = 0.f;
+	HandRevealTime = 0.f;
+	NewToolSlot = -1;
 	ClearMachines();
 	PendingMachine.clear();
 	PendingManual.clear();
@@ -481,7 +496,7 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 	if (bWinPending) { WinApplyDelay -= DeltaSeconds; if (WinApplyDelay <= 0.f) { ApplyWindowNow(); } }
 	// ジョーカーの拡大表示のあいだは、後ろの 3D の世界を描かない (重くてカクつくので。画面は暗幕で隠れている)
 	if (UGameViewportClient* VP = GetWorld() ? GetWorld()->GetGameViewport() : nullptr) { VP->bDisableWorldRendering = bShowInspect && Phase == EJIPPhase::Playing; }
-	if (!bAutoTest)
+	if (!bAutoTest || FParse::Param(FCommandLine::Get(), TEXT("JIPBuildTest")))   // 建設の自動テストでは BGM の切り替えも確かめる
 	{
 		const bool bInGame = Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused || Phase == EJIPPhase::Results;
 		const float TitleLevel = Phase == EJIPPhase::Title ? 1.f : 0.f;
@@ -495,11 +510,14 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 		if (Toasts[I].TimeLeft <= 0.f) { Toasts.RemoveAt(I); }
 	}
 	JokerRevealTime = FMath::Max(0.f, JokerRevealTime - DeltaSeconds);
+	HandRevealTime = FMath::Max(0.f, HandRevealTime - DeltaSeconds);
+	NewToolAge += DeltaSeconds;
 	AutoSaveFlash = FMath::Max(0.f, AutoSaveFlash - DeltaSeconds);
 	MissionFlash = FMath::Max(0.f, MissionFlash - DeltaSeconds);
 
 	if (Phase == EJIPPhase::Playing)
 	{
+		TickGuideJoker(DeltaSeconds);
 		if (!bShowOptions) { Elapsed += DeltaSeconds; } // オプション画面を開いている間はラン時間を止める
 		SeerTime = FMath::Max(0.f, SeerTime - DeltaSeconds);
 		UpdateMachinePower(DeltaSeconds);
@@ -783,8 +801,24 @@ bool AJIPGameMode::TryPickCard(int32 LiveIndex)
 			}
 			if (R.Hand >= jip::EHand::Flush) { SaveData->Save(); }   // 大きな役だけすぐ保存 (ほかは、一時停止・終了のときに保存)
 		}
+		bool bFirstEver = true;
+		if (SaveData)
+		{
+			const int32 HandIdx = static_cast<int32>(R.Hand);
+			bFirstEver = SaveData->HandCounts.IsValidIndex(HandIdx) && SaveData->HandCounts[HandIdx] <= 1;
+		}
 		const int64 Before = ChipsCents;
 		AddIncome(R.BonusCents);
+		// その役を初めて作ったとき・大きな役のときは、ジョーカーのときのように画面の中央に大きく出す
+		if (bFirstEver || R.Hand >= jip::EHand::FourOfAKind)
+		{
+			HandRevealHand = R.Hand;
+			HandRevealCards.Reset();
+			for (const jip::Card& C : R.ToHeld) { HandRevealCards.Add(C); }
+			HandRevealBonus = ChipsCents - Before;
+			bHandRevealFirstEver = bFirstEver;
+			HandRevealTime = HandRevealSeconds;
+		}
 		const bool bBig = R.Hand >= jip::EHand::StraightFlush;
 		EJIPSound HandSound = EJIPSound::Hand1;
 		if (R.Hand >= jip::EHand::Straight) { HandSound = EJIPSound::Hand2; }
@@ -932,9 +966,17 @@ bool AJIPGameMode::TryBuySkill(jip::ESkill Skill)
 		}
 		return false;
 	}
+	const bool bHadBuild = GetBuildableMachines().Num() > 0;
 	const int64 Price = Skills.Buy(Skill, ChipsCents);
 	ChipsCents -= Price;
 	Stack.SetCapacity(Skills.StackSize());
+	// 回収機を開放すると、コンベアもいっしょに使えるようになる (別に買わなくてよい)
+	if (Skill == jip::ESkill::Collector && !Skills.Has(jip::ESkill::Conveyor))
+	{
+		Skills.SetLevel(static_cast<int32>(jip::ESkill::Conveyor), 1);
+		AddToast(jip::IsJapanese() ? TEXT("コンベアも使えるようになった (建設 [5])") : TEXT("Conveyors are now available too (Build [5])"), FLinearColor(1.f, 0.85f, 0.4f), 3.5f);
+	}
+	NoteNewTool(Skill, bHadBuild);
 	if (Skill == jip::ESkill::RoomExpand && Skills.Level(Skill) >= 3) { UnlockAchievement(JIPAch::RoomMax); }
 	if (Skill == jip::ESkill::RoomExpand && Field)
 	{
@@ -955,6 +997,66 @@ bool AJIPGameMode::TryBuySkill(jip::ESkill Skill)
 		ShowHint(3, TEXT("Select [5] Build in the hotbar, pick a machine with R, and right-click bare floor to place it."), TEXT("ホットバー [5] 建設。R で装置を選んで、床が見えている所を右クリックで置く。"));
 	}
 	return true;
+}
+
+// 道具を新しく使えるようにしたら、ホットバーのその枠を、持ち替えるまで光らせる
+void AJIPGameMode::NoteNewTool(jip::ESkill Skill, bool bHadBuild)
+{
+	int32 Slot = -1;
+	if (Skill == jip::ESkill::LeafBlower && Skills.Level(Skill) == 1) { Slot = AJIPCharacter::SlotBlower; }
+	else if (Skill == jip::ESkill::BatPlush) { Slot = AJIPCharacter::SlotBat; }
+	else if (Skill == jip::ESkill::Vacuum) { Slot = AJIPCharacter::SlotVacuum; }
+	else if (!bHadBuild && GetBuildableMachines().Num() > 0) { Slot = AJIPCharacter::SlotBuild; }
+	else if (GetBuildableMachines().Num() > 0 && (Skill == jip::ESkill::Generator || Skill == jip::ESkill::Collector || Skill == jip::ESkill::Drone
+		|| Skill == jip::ESkill::Sorter || Skill == jip::ESkill::SortBander || Skill == jip::ESkill::BoxPacker)) { Slot = AJIPCharacter::SlotBuild; }   // 建てられる装置が増えた
+	if (Slot < 0) { return; }
+	NewToolSlot = Slot;
+	NewToolAge = 0.f;
+}
+
+bool AJIPGameMode::GetGuideJokerTarget(FVector& Out) const
+{
+	if (!Field || GuideJokerPos.IsZero() || FoundJokers.Num() > 0 || MissionIndex >= NumMissions()) { return false; }
+	if (GetMissionDef(MissionIndex).Kind != EMissionKind::FindJoker) { return false; }
+	return Field->FindLiveJoker(Out);
+}
+
+int32 AJIPGameMode::GetMissionSkill() const
+{
+	if (MissionIndex < 0 || MissionIndex >= NumMissions()) { return -1; }
+	const FMissionDef& D = GetMissionDef(MissionIndex);
+	return D.Kind == EMissionKind::BuySkill ? D.Param : -1;
+}
+
+// 最後のミッション (ジョーカーを見つけよう) になったら、決まったジョーカー (The Runner) を1枚、山の表面に表向きで出す。
+// 出したかどうかはセーブに入れず、地上にジョーカーが無いかで確かめる (つづきからでも1回だけ出る)
+void AJIPGameMode::TickGuideJoker(float DeltaSeconds)
+{
+	if (bGuideJokerChecked || !Field || FoundJokers.Num() > 0 || MissionIndex >= NumMissions()) { return; }
+	if (GetMissionDef(MissionIndex).Kind != EMissionKind::FindJoker) { return; }
+	GuideJokerTimer += DeltaSeconds;
+	if (GuideJokerTimer < 1.5f) { return; }   // 読み込み直後・ミッション達成の演出が落ち着いてから
+	bGuideJokerChecked = true;
+	if (Field->HasLiveJoker()) { return; }
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+	if (!Pawn) { return; }
+	// プレイヤーから山の中心へ向かう向き (山の手前の斜面に出す)
+	const FVector From = Pawn->GetActorLocation();
+	const float CX = PileCfg.OriginX + PileCfg.CellsX * PileCfg.CellSize * 0.5f;
+	const float CY = PileCfg.OriginY + PileCfg.CellsY * PileCfg.CellSize * 0.5f;
+	FVector2D Dir(CX - From.X, CY - From.Y);
+	if (Dir.SizeSquared() < 1.f) { Dir = FVector2D(1.f, 0.f); }
+	constexpr int32 GuideJokerId = 1;   // The Runner (移動速度 +15%)
+	FVector Pos;
+	if (Field->DropJokerOnPile(From, Dir, GuideJokerId, Pos))
+	{
+		GuideJokerPos = Pos;
+		RequestAutoSave();
+		JIPAudio::Play(this, EJIPSound::Joker, 0.5f, 1.2f);
+		AddToast(jip::IsJapanese() ? TEXT("山の表面に、表向きのジョーカーが1枚出てきた! 探して拾おう") : TEXT("A face-up Joker has appeared on the surface of the pile! Find it and pick it up."),
+			FLinearColor(1.f, 0.82f, 0.35f), 6.f, true);
+	}
 }
 
 bool AJIPGameMode::GetSeerTarget(FVector& Out) const
@@ -1050,8 +1152,10 @@ void AJIPGameMode::ApplyOptions(bool bDisplay)
 	SetCV(TEXT("r.VolumetricFog"), O.bVolumetricFog ? 1.f : 0.f);
 	SetCV(TEXT("r.MaxAnisotropy"), Aniso[FMath::Clamp(O.Anisotropy, 0, 2)]);
 	SetCV(TEXT("r.ScreenPercentage"), FMath::Clamp(O.ResolutionScale, 50.f, 100.f));
-	SetCV(TEXT("r.VSync"), O.bVSync ? 1.f : 0.f);
-	SetCV(TEXT("t.MaxFPS"), JIPOptions::FpsLimits[FMath::Clamp(O.FpsLimitIndex, 0, JIPOptions::NumFpsLimits - 1)]);
+	// ベンチマーク・自動テストは限界の fps を測るので、垂直同期と上限を外す
+	const bool bMeasureFps = bAutoTest || Phase == EJIPPhase::Benchmark;
+	SetCV(TEXT("r.VSync"), (O.bVSync && !bMeasureFps) ? 1.f : 0.f);
+	SetCV(TEXT("t.MaxFPS"), bMeasureFps ? 0.f : JIPOptions::FpsLimits[FMath::Clamp(O.FpsLimitIndex, 0, JIPOptions::NumFpsLimits - 1)]);
 
 	if (Field)
 	{
@@ -1059,6 +1163,7 @@ void AJIPGameMode::ApplyOptions(bool bDisplay)
 		const bool bForcedDepth = FParse::Value(FCommandLine::Get(), TEXT("ShellDepth="), IV); // 起動オプションがあればそちらを優先
 		Field->DebugSetShadowLimits(O.CardShadowRange, 30000);
 		if (FParse::Param(FCommandLine::Get(), TEXT("JIPPileHide"))) { Field->DebugSetPileVisible(false); } // テスト用: 山のメッシュを隠す
+		if (FParse::Param(FCommandLine::Get(), TEXT("JIPNoCardShadows"))) { Field->DebugSetCardShadows(false); } // テスト用: カードの影を消す
 		Field->SetCoverRange(O.CardRangeFront, O.CardRangeBack);
 		Field->SetCardBudget(static_cast<int32>(O.MaxCards));
 		if (!bForcedDepth) { Field->SetShellLayers(O.CardLayers); }
@@ -1193,6 +1298,7 @@ void AJIPGameMode::ToggleBenchmark()
 
 	Phase = EJIPPhase::Benchmark;
 	bBenchmarkUsed = true;
+	ApplyOptions(false);   // 垂直同期・fps 上限を外す (終わったら戻す)
 	BenchRows.Reset();
 	BenchStep = 0;
 	BenchTimer = 0.f;
@@ -1336,6 +1442,7 @@ void AJIPGameMode::FinishBenchmark(bool bCompleted)
 
 	BenchStage = EBenchStage::Idle;
 	Phase = EJIPPhase::Playing;
+	ApplyOptions(false);   // 垂直同期・fps 上限を設定に戻す
 	if (Field)
 	{
 		Field->ClearLive();
@@ -1414,6 +1521,9 @@ void AJIPGameMode::TickAutoTest(float DeltaSeconds)
 	if (!PC || !Ch || !Field) { return; }
 
 	if (FParse::Param(FCommandLine::Get(), TEXT("JIPShowcase"))) { TickShowcase(DeltaSeconds, PC, Ch); return; }
+	if (FParse::Param(FCommandLine::Get(), TEXT("JIPBuildTest"))) { TickBuildTest(DeltaSeconds, PC, Ch); return; }
+	if (FParse::Param(FCommandLine::Get(), TEXT("JIPSmoothTest"))) { TickSmoothTest(DeltaSeconds, PC, Ch); return; }
+	if (FParse::Param(FCommandLine::Get(), TEXT("JIPOverlapTest"))) { TickOverlapTest(DeltaSeconds, PC, Ch); return; }
 	if (FParse::Param(FCommandLine::Get(), TEXT("JIPStoreShots"))) { TickStoreShots(DeltaSeconds, PC, Ch); return; }
 	if (FParse::Param(FCommandLine::Get(), TEXT("JIPMenuShots"))) { TickMenuShots(DeltaSeconds); return; }
 	if (FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest")) || FParse::Param(FCommandLine::Get(), TEXT("JIPCollectTest"))) { TickSaveTest(DeltaSeconds); return; }
@@ -2239,8 +2349,8 @@ namespace
 			TEXT("ホットバー [4] で掃除機を持って、山に向けて右クリック長押し。吸ったカードは、そのまま持ち物の箱に入る。") },
 		{ EMissionKind::BuySkill, static_cast<int32>(jip::ESkill::Collector), 1, 6000,
 			TEXT("Unlock the collector"), TEXT("回収機を開放しよう"),
-			TEXT("A collector sucks cards from the floor by itself. Unlock it in the \"Collect\" row of the skill tree ($50)."),
-			TEXT("回収機は、床のカードを自動で吸い込む。ツリーの「回収」で開放する（$50）。") },
+			TEXT("A collector sucks cards from the floor by itself. Unlock it in the \"Collect\" row of the skill tree ($50). Conveyors come with it."),
+			TEXT("回収機は、床のカードを自動で吸い込む。ツリーの「回収」で開放する（$50）。コンベアもいっしょに使えるようになる。") },
 		{ EMissionKind::BuildMachine, static_cast<int32>(jip::EMachine::Collector), 1, 10000,
 			TEXT("Place a collector"), TEXT("回収機を置こう"),
 			TEXT("Place it on bare floor ($150). It runs on electricity, so it will not move yet. We will fix that next."),
@@ -2253,22 +2363,18 @@ namespace
 			TEXT("Place a generator"), TEXT("発電機を置こう"),
 			TEXT("Select [5] Build in the hotbar, choose the generator with R, and right-click bare floor within 15 m of the collector ($100). Then press Q next to the collector to take out its cards."),
 			TEXT("ホットバー [5] 建設。R で発電機を選んで、回収機から15m以内の床が見えている所に右クリックで置く（$100）。回収機の近くで Q を押すと、中のカードを取り出せる。") },
-		{ EMissionKind::BuySkill, static_cast<int32>(jip::ESkill::Conveyor), 1, 5000,
-			TEXT("Unlock the conveyor"), TEXT("コンベアを開放しよう"),
-			TEXT("Conveyors carry cards for you, and they need no power. Unlock the Conveyor in the \"Factory\" row of the skill tree ($25)."),
-			TEXT("コンベアはカードを運んでくれる。電気は要らない。ツリーの「工場」にある、コンベアを開放する（$25）。") },
 		{ EMissionKind::BuildMachine, static_cast<int32>(jip::EMachine::Conveyor), 1, 6000,
 			TEXT("Place a conveyor"), TEXT("コンベアを置こう"),
-			TEXT("Select [5] Build in the hotbar, choose the conveyor with R, and right-click bare floor ($30). Its end snaps to a nearby box."),
-			TEXT("ホットバー [5] 建設。R でコンベアを選んで、床が見えている所を右クリックで置く（$30）。置いた先は、近くの箱にくっつく。") },
+			TEXT("Conveyors carry cards and need no power. In [5] Build, choose the conveyor with R. Right-click the collector's yellow outlet to start, then right-click again where it should end ($10 per meter). Keep right-clicking to bend it; left-click to finish."),
+			TEXT("コンベアはカードを運んでくれる。電気は要らない。[5] 建設で R でコンベアを選び、回収機の黄色い出口を右クリックして始点にし、終わらせたい所でもう一度右クリック（1mあたり$10）。続けて右クリックすると曲げられる。左クリックで終わる。") },
 		{ EMissionKind::ConveyorDeliver, 0, 1, 25000,
 			TEXT("Connect the collector to the tray"), TEXT("回収機と納品ボックスをつなごう"),
 			TEXT("Connect the collector's yellow part to the Discard Tray with conveyors. Cards ride the belt into the tray and turn into chips by themselves. Bonus for the first delivery!"),
 			TEXT("回収機の黄色いところと、納品ボックスを、コンベアでつなぐ。カードがコンベアで運ばれて、自動でチップになる。最初の納品でボーナス!") },
 		{ EMissionKind::FindJoker, 0, 1, 20000,
 			TEXT("Find a Joker"), TEXT("ジョーカーを見つけよう"),
-			TEXT("Ten Jokers are hiding in the pile. Each one you find gives a permanent buff. The bat plush glows when one is near."),
-			TEXT("山のどこかに、ジョーカーが10枚。見つけるたびに、ずっと効くバフがつく。コウモリのぬいぐるみは、近くにあると目が光る。") },
+			TEXT("A face-up Joker has appeared on the surface of the pile. Find it and pick it up. Each Joker gives a permanent buff; the rest are buried in the pile, and the bat plush glows when one is near."),
+			TEXT("山の表面に、表向きのジョーカーが1枚出てきた。探して拾おう。ジョーカーは見つけるたびに、ずっと効くバフがつく。ほかは山の中に埋まっていて、コウモリのぬいぐるみは近くにあると目が光る。") },
 	};
 }
 

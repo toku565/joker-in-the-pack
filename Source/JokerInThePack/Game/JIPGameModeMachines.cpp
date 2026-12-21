@@ -7,11 +7,15 @@
 #include "Engine/World.h"
 #include "Game/JIPAchievements.h"
 #include "Game/JIPAudio.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 #include "Game/JIPCharacter.h"
 #include "Game/JIPDiscardTray.h"
 #include "Game/JIPEnvironment.h"
 #include "Game/JIPFormat.h"
+#include "Game/JIPHUD.h"
 #include "Game/JIPMachine.h"
+#include "JokerInThePack.h"
 
 using JIPFormat::Money;
 
@@ -173,7 +177,7 @@ int64 AJIPGameMode::BuildCostFor(jip::EMachine Kind, float LengthCm) const
 	return jip::MachineCostCents(Kind, Owned, LengthCm);
 }
 
-bool AJIPGameMode::CanBuildAt(jip::EMachine Kind, const FVector& Location, float YawDeg, FString& OutReason, float LengthCm) const
+bool AJIPGameMode::CanBuildAt(jip::EMachine Kind, const FVector& Location, float YawDeg, FString& OutReason, float LengthCm, bool bCheckCost, const AJIPMachine* Ignore) const
 {
 	const jip::MachineDef& Def = jip::GetMachineDef(Kind);
 	const int64 Cost = BuildCostFor(Kind, LengthCm);
@@ -183,7 +187,7 @@ bool AJIPGameMode::CanBuildAt(jip::EMachine Kind, const FVector& Location, float
 		OutReason = BuildTr("Unlock it in the skill tree first.", "先にスキルツリーで開放しよう");
 		return false;
 	}
-	if (ChipsCents < Cost)
+	if (bCheckCost && ChipsCents < Cost)
 	{
 		OutReason = jip::IsJapanese() ? FString::Printf(TEXT("チップが足りない (%s)"), *Money(Cost)) : FString::Printf(TEXT("Not enough chips (%s)"), *Money(Cost));
 		return false;
@@ -210,21 +214,22 @@ bool AJIPGameMode::CanBuildAt(jip::EMachine Kind, const FVector& Location, float
 	}
 	if (Kind == jip::EMachine::Conveyor)
 	{
-		// 細長いので、手前・中ほど・奥の3か所の床を調べる。コンベアは回収機・仕分け機・ほかのコンベアにくっつけて置く
+		// 細長いので、50cm おきに床を調べる (山の上には置けない。散らかったカードは、置くときによける)
 		const FVector Dir = FRotator(0.f, YawDeg, 0.f).Vector();
+		const int32 Steps = FMath::Max(2, FMath::CeilToInt(LengthCm / 50.f));
 		bool bBare = true;
-		for (float T : { 0.f, 0.5f, 1.f })
+		for (int32 K = 0; K <= Steps && bBare; ++K)
 		{
-			bBare = bBare && Field->IsAreaBare(Location + Dir * (LengthCm * T), 24.f, 0.f);
+			bBare = Field->IsAreaBare(Location + Dir * (LengthCm * K / Steps), 18.f, 0.f, false);
 		}
 		if (!bBare)
 		{
-			OutReason = BuildTr("Only on bare floor. Blow the cards away first.", "床が見えている所にだけ置ける。先にカードを吹き飛ばそう");
+			OutReason = BuildTr("Not on the pile. Blow the pile away first.", "山の上には置けない。先に山を崩そう");
 			return false;
 		}
 		for (const AJIPMachine* M : Machines)
 		{
-			if (M && M->IsGenerator() && FVector::Dist2D(M->GetActorLocation(), Location + Dir * (LengthCm * 0.5f)) < LengthCm * 0.5f + 50.f)
+			if (M && M != Ignore && M->IsGenerator() && FVector::Dist2D(M->GetActorLocation(), Location + Dir * (LengthCm * 0.5f)) < LengthCm * 0.5f + 50.f)
 			{
 				OutReason = BuildTr("Too close to a generator.", "発電機に近すぎる");
 				return false;
@@ -232,14 +237,14 @@ bool AJIPGameMode::CanBuildAt(jip::EMachine Kind, const FVector& Location, float
 		}
 		return true;
 	}
-	if (!Field->IsAreaBare(Location, Def.FootprintCm, 0.f))
+	if (!Field->IsAreaBare(Location, Def.FootprintCm, 0.f, false))
 	{
-		OutReason = BuildTr("Only on bare floor. Blow the cards away first.", "床が見えている所にだけ置ける。先にカードを吹き飛ばそう");
+		OutReason = BuildTr("Not on the pile. Blow the pile away first.", "山の上には置けない。先に山を崩そう");
 		return false;
 	}
 	for (const AJIPMachine* M : Machines)
 	{
-		if (!M || M->GetKind() == jip::EMachine::Conveyor) { continue; }
+		if (!M || M == Ignore || M->GetKind() == jip::EMachine::Conveyor) { continue; }
 		// 装置どうしは、外形の半径の 6 割ずつまで近づけて置ける (ぴったり並べてもよい)
 		if (FVector::Dist2D(M->GetActorLocation(), Location) < (Def.FootprintCm + M->GetFootprint()) * 0.6f)
 		{
@@ -274,16 +279,47 @@ bool AJIPGameMode::TryBuildMachine(jip::EMachine Kind, const FVector& Location, 
 		if (!Reason.IsEmpty()) { AddToast(Reason, FLinearColor(1.f, 0.6f, 0.4f), 2.5f); }
 		return false;
 	}
+	const int64 PaidNow = BuildCostFor(Kind, LengthCm);   // 追加する前の台数で決める
+	AJIPMachine* M = SpawnBuiltMachine(Kind, Location, YawDeg, LengthCm, PaidNow);
+	if (!M) { return false; }
+	RefreshObstacles();
+	RequestAutoSave();
+	NoteBuilt(Kind);
+	const int64 Cost = M->GetCostCents();
+	ChipsCents -= Cost;
+	JIPAudio::Play(this, EJIPSound::Buy);
+	AddToast(jip::IsJapanese() ? FString::Printf(TEXT("建設: %s (%s)"), *M->GetDisplayName(), *Money(Cost))
+		: FString::Printf(TEXT("Built: %s (%s)"), *M->GetDisplayName(), *Money(Cost)), FLinearColor(1.f, 0.85f, 0.4f), 2.f);
+	return true;
+}
+
+AJIPMachine* AJIPGameMode::SpawnBuiltMachine(jip::EMachine Kind, const FVector& Location, float YawDeg, float LengthCm, int64 Cost)
+{
+	// 置く所に散らかった地上のカードは、外へよける (山の上でなければ、散らかっていても置ける)
+	if (Field)
+	{
+		if (Kind == jip::EMachine::Conveyor)
+		{
+			const FVector Dir = FRotator(0.f, YawDeg, 0.f).Vector();
+			for (float T = 0.f; T <= LengthCm + 1.f; T += 25.f) { Field->ClearLooseCards(Location + Dir * FMath::Min(T, LengthCm), 22.f); }
+		}
+		else
+		{
+			Field->ClearLooseCards(Location, jip::GetMachineDef(Kind).FootprintCm + 10.f);
+		}
+	}
 	FActorSpawnParameters P;
 	P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	AJIPMachine* M = GetWorld()->SpawnActor<AJIPMachine>(ClassFor(Kind), Location, FRotator(0.f, YawDeg, 0.f), P);
-	if (!M) { return false; }
+	if (!M) { return nullptr; }
 	if (AJIPConveyor* Cv = Cast<AJIPConveyor>(M)) { Cv->SetLengthCm(LengthCm); }
-	const int64 PaidNow = BuildCostFor(Kind, LengthCm);   // 追加する前の台数で決める
-	M->SetPaidCents(PaidNow);
+	M->SetPaidCents(Cost);
 	Machines.Add(M);
-	RefreshObstacles();
-	RequestAutoSave();
+	return M;
+}
+
+void AJIPGameMode::NoteBuilt(jip::EMachine Kind)
+{
 	MissionEvent(EMissionKind::BuildMachine, static_cast<int32>(Kind));
 	++Stats.Builds;
 	if (Stats.Builds >= 10) { UnlockAchievement(JIPAch::Machines10); }
@@ -304,20 +340,169 @@ bool AJIPGameMode::TryBuildMachine(jip::EMachine Kind, const FVector& Location, 
 	case jip::EMachine::DroneBase: UnlockAchievement(JIPAch::Drone); break;
 	default: break;
 	}
-	const int64 Cost = M->GetCostCents();
-	ChipsCents -= Cost;
-	JIPAudio::Play(this, EJIPSound::Buy);
-	AddToast(jip::IsJapanese() ? FString::Printf(TEXT("建設: %s (%s)"), *M->GetDisplayName(), *Money(Cost))
-		: FString::Printf(TEXT("Built: %s (%s)"), *M->GetDisplayName(), *Money(Cost)), FLinearColor(1.f, 0.85f, 0.4f), 2.f);
+}
+
+// ---- コンベア: 始点から終点まで ----
+void AJIPGameMode::PlanConveyorRun(const FVector& A, const FVector& B, TArray<FJIPConveyorSeg>& Out) const
+{
+	Out.Reset();
+	const FVector D(B.X - A.X, B.Y - A.Y, 0.f);
+	const float Len = static_cast<float>(D.Size());
+	if (Len < 1.f) { return; }
+	const FVector Dir = D / Len;
+	const int32 N = FMath::Max(1, FMath::CeilToInt(Len / jip::ConveyorLengthCm - 0.001f));
+	const float SegLen = Len / static_cast<float>(N);
+	const float Yaw = static_cast<float>(Dir.Rotation().Yaw);
+	for (int32 I = 0; I < N; ++I)
+	{
+		FJIPConveyorSeg S;
+		S.Start = FVector(A.X, A.Y, A.Z) + Dir * (SegLen * static_cast<float>(I));
+		S.Yaw = Yaw;
+		S.Length = SegLen;
+		Out.Add(S);
+	}
+}
+
+bool AJIPGameMode::CanStartConveyorAt(const FVector& Point, FString& OutReason) const
+{
+	if (!Field) { return false; }
+	if (!Skills.Has(jip::ESkill::Conveyor))
+	{
+		OutReason = BuildTr("Unlock the Collector in the skill tree first.", "先にスキルツリーで回収機を開放しよう");
+		return false;
+	}
+	const FBox RoomBox = Field->GetFieldBounds();
+	if (Point.X < RoomBox.Min.X + 20.f || Point.X > RoomBox.Max.X - 20.f || Point.Y < RoomBox.Min.Y + 20.f || Point.Y > RoomBox.Max.Y - 20.f)
+	{
+		OutReason = BuildTr("It would go through the wall.", "壁にめり込む");
+		return false;
+	}
+	if (!Field->IsAreaBare(Point, 18.f, 0.f, false))
+	{
+		OutReason = BuildTr("Not on the pile. Blow the pile away first.", "山の上には置けない。先に山を崩そう");
+		return false;
+	}
 	return true;
+}
+
+bool AJIPGameMode::CanBuildConveyorRun(const FVector& A, const FVector& B, FString& OutReason, int64& OutCost) const
+{
+	OutCost = 0;
+	TArray<FJIPConveyorSeg> Segs;
+	PlanConveyorRun(A, B, Segs);
+	const float Len = static_cast<float>(FVector::Dist2D(A, B));
+	if (Segs.Num() == 0 || Len < jip::ConveyorMinLengthCm)
+	{
+		OutReason = BuildTr("Too short. Move the aim farther from the start.", "短すぎる。照準を始点から離そう");
+		return false;
+	}
+	int32 Owned = 0;
+	for (const AJIPMachine* M : Machines) { if (M && M->GetKind() == jip::EMachine::Conveyor) { ++Owned; } }
+	for (int32 I = 0; I < Segs.Num(); ++I) { OutCost += jip::MachineCostCents(jip::EMachine::Conveyor, Owned + I, Segs[I].Length); }
+	for (const FJIPConveyorSeg& S : Segs)
+	{
+		// 費用は全体で確かめるので、1本ずつの確認では費用を見ない
+		FString Reason;
+		if (!CanBuildAt(jip::EMachine::Conveyor, S.Start, S.Yaw, Reason, S.Length, false))
+		{
+			OutReason = Reason;
+			return false;
+		}
+	}
+	if (ChipsCents < OutCost)
+	{
+		OutReason = jip::IsJapanese() ? FString::Printf(TEXT("チップが足りない (%s)"), *Money(OutCost)) : FString::Printf(TEXT("Not enough chips (%s)"), *Money(OutCost));
+		return false;
+	}
+	return true;
+}
+
+bool AJIPGameMode::TryBuildConveyorRun(const FVector& A, const FVector& B)
+{
+	if (Phase != EJIPPhase::Playing) { return false; }
+	FString Reason;
+	int64 Cost = 0;
+	if (!CanBuildConveyorRun(A, B, Reason, Cost))
+	{
+		JIPAudio::Play(this, EJIPSound::Error, 0.6f);
+		if (!Reason.IsEmpty()) { AddToast(Reason, FLinearColor(1.f, 0.6f, 0.4f), 2.5f); }
+		return false;
+	}
+	TArray<FJIPConveyorSeg> Segs;
+	PlanConveyorRun(A, B, Segs);
+	int64 Paid = 0;
+	for (const FJIPConveyorSeg& S : Segs)
+	{
+		const int64 C = BuildCostFor(jip::EMachine::Conveyor, S.Length);
+		if (SpawnBuiltMachine(jip::EMachine::Conveyor, S.Start, S.Yaw, S.Length, C)) { Paid += C; }
+	}
+	ChipsCents -= Paid;
+	RefreshObstacles();
+	RequestAutoSave();
+	NoteBuilt(jip::EMachine::Conveyor);
+	JIPAudio::Play(this, EJIPSound::Buy);
+	const float Meters = static_cast<float>(FVector::Dist2D(A, B)) / 100.f;
+	AddToast(jip::IsJapanese() ? FString::Printf(TEXT("建設: コンベア %.1fm (%s)"), Meters, *Money(Paid))
+		: FString::Printf(TEXT("Built: Conveyor %.1f m (%s)"), Meters, *Money(Paid)), FLinearColor(1.f, 0.85f, 0.4f), 2.f);
+	return true;
+}
+
+bool AJIPGameMode::FindConveyorSnap(const FVector& Aim, bool bStart, const FVector& From, FVector& OutPoint, const AJIPMachine* Ignore) const
+{
+	constexpr float SnapCm = 70.f;
+	float Best = SnapCm;
+	bool bFound = false;
+	TArray<FVector> Ports;
+	for (const AJIPMachine* M : Machines)
+	{
+		if (!M || M == Ignore) { continue; }
+		const AJIPConveyor* Cv = Cast<AJIPConveyor>(M);
+		FVector P;
+		if (Cv)
+		{
+			// コンベア: 始点なら奥の端の先、終点なら手前の端 (つなぎ目がぴったり重なる)
+			P = bStart ? Cv->GetActorLocation() + Cv->GetActorForwardVector() * Cv->GetLengthCm() : Cv->GetActorLocation();
+			const float D = static_cast<float>(FVector::Dist2D(P, Aim));
+			if (D < Best) { Best = D; OutPoint = FVector(P.X, P.Y, Aim.Z); bFound = true; }
+			continue;
+		}
+		Ports.Reset();
+		if (bStart) { M->GetOutputPorts(Ports); } else { M->GetInputPorts(Ports); }
+		for (const FVector& Pt : Ports)
+		{
+			const float D = static_cast<float>(FVector::Dist2D(Pt, Aim));
+			if (D < Best) { Best = D; OutPoint = FVector(Pt.X, Pt.Y, Aim.Z); bFound = true; }
+		}
+	}
+	// 終点: 納品ボックス (台の縁に、始点の側から入る)
+	if (!bStart && !bFound && Tray)
+	{
+		const FVector T = Tray->GetDeliveryPoint();
+		if (FVector::Dist2D(T, Aim) < 160.f)
+		{
+			FVector Dir(From.X - T.X, From.Y - T.Y, 0.f);
+			if (Dir.SizeSquared() < 1.f) { Dir = FVector(Aim.X - T.X, Aim.Y - T.Y, 0.f); }
+			Dir = Dir.GetSafeNormal();
+			OutPoint = FVector(T.X + Dir.X * 70.f, T.Y + Dir.Y * 70.f, Aim.Z);
+			bFound = true;
+		}
+	}
+	return bFound;
+}
+
+void AJIPGameMode::ShowConveyorGhost(const FVector& A, const FVector* B, bool bValid, bool bSnapA, bool bSnapB)
+{
+	if (!BuildGhost) { return; }
+	TArray<FJIPConveyorSeg> Segs;
+	if (B) { PlanConveyorRun(A, *B, Segs); }
+	BuildGhost->ShowConveyorRun(A, Segs, bValid, bSnapA, bSnapB);
 }
 
 bool AJIPGameMode::TryDemolish(AJIPMachine* Machine)
 {
 	if (Phase != EJIPPhase::Playing || !Machine) { return false; }
-	// ジョーカーを1枚でも見つけたら、撤去の買い取りは100% (損失なし)。それまでは半額
-	const bool bFullRefund = FoundJokers.Num() >= 1;
-	const int64 Refund = bFullRefund ? Machine->GetCostCents() : Machine->GetCostCents() / 2;
+	// 撤去すると、建てたときに払った額を全額返す (置き直しで損をしない)
+	const int64 Refund = Machine->GetCostCents();
 	ChipsCents += Refund;
 
 	// 中のカード (回収機の箱・ベルトの上・仕分け機の樽など) は、その場に散らばる。帯付きセット・箱は52枚にほどけて散らばる
@@ -331,6 +516,41 @@ bool AJIPGameMode::TryDemolish(AJIPMachine* Machine)
 	RefreshObstacles();
 	RequestAutoSave();
 	JIPAudio::Play(this, EJIPSound::Chip, 0.6f);
+	return true;
+}
+
+bool AJIPGameMode::TryMoveMachine(AJIPMachine* Machine, const FVector& Location, float YawDeg)
+{
+	if (Phase != EJIPPhase::Playing || !Machine) { return false; }
+	const AJIPConveyor* Cv = Cast<AJIPConveyor>(Machine);
+	const float Len = Cv ? Cv->GetLengthCm() : jip::ConveyorLengthCm;
+	FString Reason;
+	if (!CanBuildAt(Machine->GetKind(), Location, YawDeg, Reason, Len, false, Machine))
+	{
+		JIPAudio::Play(this, EJIPSound::Error, 0.6f);
+		if (!Reason.IsEmpty()) { AddToast(Reason, FLinearColor(1.f, 0.6f, 0.4f), 2.5f); }
+		return false;
+	}
+	// 置く所に散らかったカードは、建てるときと同じく外へよける
+	if (Field)
+	{
+		if (Cv)
+		{
+			const FVector Dir = FRotator(0.f, YawDeg, 0.f).Vector();
+			for (float T = 0.f; T <= Len + 1.f; T += 25.f) { Field->ClearLooseCards(Location + Dir * FMath::Min(T, Len), 22.f); }
+		}
+		else { Field->ClearLooseCards(Location, Machine->GetFootprint() + 10.f); }
+	}
+	Machine->SetActorLocationAndRotation(Location, FRotator(0.f, YawDeg, 0.f), false, nullptr, ETeleportType::TeleportPhysics);
+	// コンベアのつなぎ先を、すぐ調べ直す (動かした装置・まわりのコンベアとも)
+	for (AJIPMachine* M : Machines)
+	{
+		if (AJIPConveyor* Belt = Cast<AJIPConveyor>(M)) { Belt->ForceRelink(); }
+	}
+	RefreshObstacles();
+	RequestAutoSave();
+	JIPAudio::Play(this, EJIPSound::UIMove, 0.7f, 1.1f);
+	AddToast(jip::IsJapanese() ? FString::Printf(TEXT("移動: %s"), *Machine->GetDisplayName()) : FString::Printf(TEXT("Moved: %s"), *Machine->GetDisplayName()), FLinearColor(0.7f, 0.92f, 1.f), 2.f);
 	return true;
 }
 
@@ -494,9 +714,8 @@ void AJIPGameMode::TickDeliveries(float DeltaSeconds)
 
 bool AJIPGameMode::TryInspectJokerInView(const FVector& Origin, const FVector& Dir)
 {
-	if (Phase != EJIPPhase::Playing || !Environment || FoundJokers.Num() == 0) { return false; }
-	const int32 I = Environment->FindJokerScreenUnderRay(Origin, Dir, 1200.f);
-	if (I < 0 || I >= FoundJokers.Num()) { return false; }
+	const int32 I = GetJokerScreenInView(Origin, Dir);
+	if (I < 0) { return false; }
 	InspectIndex = I;
 	bShowInspect = true;
 	bShowTree = false;
@@ -504,6 +723,13 @@ bool AJIPGameMode::TryInspectJokerInView(const FVector& Origin, const FVector& D
 	InspectOpenTime = static_cast<float>(FPlatformTime::Seconds());
 	JIPAudio::Play(this, EJIPSound::UIOpen, 0.8f, 1.1f);
 	return true;
+}
+
+int32 AJIPGameMode::GetJokerScreenInView(const FVector& Origin, const FVector& Dir) const
+{
+	if (Phase != EJIPPhase::Playing || !Environment || FoundJokers.Num() == 0) { return -1; }
+	const int32 I = Environment->FindJokerScreenUnderRay(Origin, Dir, 1200.f);
+	return (I >= 0 && I < FoundJokers.Num()) ? I : -1;
 }
 
 void AJIPGameMode::InspectStep(int32 Dir)
@@ -777,6 +1003,545 @@ void AJIPGameMode::TickStoreShots(float DeltaSeconds, APlayerController* PC, AJI
 	else if (T >= 60.f && StoreScene < 99)
 	{
 		StoreScene = 99;
+		AutoTestFinish();
+	}
+}
+
+// ---- 自動テスト (-JIPAutoTest -JIPBuildTest) ----
+void AJIPGameMode::TickSmoothTest(float DeltaSeconds, APlayerController* PC, AJIPCharacter* Ch)
+{
+	const float T = AutoTestTime;
+	auto Log = [this](const FString& S) { UE_LOG(LogJIP, Log, TEXT("SmoothTest: %s"), *S); AutoTestReport += S + TEXT("\n"); };
+	const FVector PileC(PileCfg.OriginX + PileCfg.CellsX * PileCfg.CellSize * 0.5f, PileCfg.OriginY + PileCfg.CellsY * PileCfg.CellSize * 0.5f, PileCfg.FloorZ);
+	if (Phase != EJIPPhase::Playing) { AutoTestTime = 0.f; return; }   // セーブを読んでいるあいだは数えない
+	if (T < 3.f) { return; }
+	if (SmoothPrev.IsZero())
+	{
+		// 山から離れた床に立って、山の真ん中へ向かって歩く (-JIPLoadSave のときは、セーブの立ち位置から歩く)
+		const FVector From = Tray ? FVector(Tray->GetActorLocation().X, Tray->GetActorLocation().Y + 150.f, 120.f) : PileC + FVector(-900.f, 0.f, 120.f);
+		if (!bLoadedRun) { Ch->SetActorLocation(From, false, nullptr, ETeleportType::TeleportPhysics); }
+		SmoothPrev = Ch->GetViewLocation();
+		return;
+	}
+	const FVector Cam = Ch->GetViewLocation();
+	const FVector ToPile = (PileC - Cam).GetSafeNormal2D();
+	// 向き: 山の方を中心に、左右へゆっくり振る (1秒に約40度)
+	FRotator R = ToPile.Rotation();
+	R.Yaw += 35.f * FMath::Sin((T - 3.f) * 1.1f);
+	R.Pitch = -10.f;
+	PC->SetControlRotation(R);
+	if (T < 17.f) { Ch->AddMovementInput(ToPile, 1.f); }
+	if (T > 3.5f && T < 17.f && DeltaSeconds > 0.f && SmoothPrevDt > 0.f)
+	{
+		SmoothDt.Add(DeltaSeconds);
+		SmoothSpeed.Add(static_cast<float>(FVector::Dist2D(Cam, SmoothPrev)) / SmoothPrevDt);
+		SmoothDz.Add(static_cast<float>(Cam.Z - SmoothPrev.Z));
+		SmoothThreads.Add(FVector3f(FPlatformTime::ToMilliseconds(GGameThreadTime), FPlatformTime::ToMilliseconds(GRenderThreadTime), FPlatformTime::ToMilliseconds(RHIGetGPUFrameCycles())));
+	}
+	SmoothPrev = Cam;
+	SmoothPrevDt = DeltaSeconds;
+	if (T >= 17.2f && SmoothDt.Num() > 0)
+	{
+		TArray<float> D = SmoothDt;
+		D.Sort();
+		auto Pct = [&D](float P) { return D[FMath::Clamp(static_cast<int32>(P * (D.Num() - 1)), 0, D.Num() - 1)] * 1000.f; };
+		const float Med = Pct(0.5f);
+		int32 Hitch = 0;
+		for (float X : SmoothDt) { if (X * 1000.f > Med * 2.f) { ++Hitch; } }
+		// 歩く速さのばらつき (となりのフレームとの差)
+		int32 SpeedJump = 0, BigDz = 0;
+		float MaxDz = 0.f;
+		for (int32 I = 1; I < SmoothSpeed.Num(); ++I)
+		{
+			const float A = SmoothSpeed[I - 1], B = SmoothSpeed[I];
+			if (FMath::Max(A, B) > 50.f && FMath::Abs(A - B) > 0.25f * FMath::Max(A, B)) { ++SpeedJump; }
+		}
+		for (float Z : SmoothDz) { if (FMath::Abs(Z) > 1.5f) { ++BigDz; } MaxDz = FMath::Max(MaxDz, FMath::Abs(Z)); }
+		int32 Moving = 0;
+		for (float V : SmoothSpeed) { if (V > 50.f) { ++Moving; } }
+		Log(FString::Printf(TEXT("moving_frames=%d"), Moving));
+		Log(FString::Printf(TEXT("frames=%d dt ms p50=%.2f p95=%.2f p99=%.2f max=%.2f  hitches(>2x p50)=%d  speed_jumps(>25%%)=%d  cam_z_jumps(>1.5cm/frame)=%d max_dz=%.1fcm  end=%s"),
+			SmoothDt.Num(), Med, Pct(0.95f), Pct(0.99f), Pct(1.f), Hitch, SpeedJump, BigDz, MaxDz, *Ch->GetActorLocation().ToString()));
+		{
+			// どこが重いか: ゲームスレッド・描画スレッド・GPU の時間 (ms, p50 / p99 / max)
+			TArray<float> G, Rn, Gp;
+			for (const FVector3f& V : SmoothThreads) { G.Add(V.X); Rn.Add(V.Y); Gp.Add(V.Z); }
+			auto P3 = [](TArray<float>& A) { A.Sort(); if (A.Num() == 0) { return FString(); } auto At = [&A](float P) { return A[FMath::Clamp(static_cast<int32>(P * (A.Num() - 1)), 0, A.Num() - 1)]; }; return FString::Printf(TEXT("%.2f/%.2f/%.2f"), At(0.5f), At(0.99f), At(1.f)); };
+			Log(FString::Printf(TEXT("threads ms p50/p99/max  game=%s  render=%s  gpu=%s  loaded_save=%d cards=%lld machines=%d"), *P3(G), *P3(Rn), *P3(Gp), bLoadedRun ? 1 : 0, static_cast<long long>(PileCfg.TotalCards), Machines.Num()));
+		}
+		FString Csv = TEXT("dt_ms,speed,dz\n");
+		for (int32 I = 0; I < SmoothDt.Num(); ++I) { Csv += FString::Printf(TEXT("%.3f,%.1f,%.2f\n"), SmoothDt[I] * 1000.f, SmoothSpeed[I], SmoothDz[I]); }
+		FFileHelper::SaveStringToFile(Csv, *(FPaths::ProjectSavedDir() / TEXT("AutoTest") / TEXT("smooth.csv")));
+		AutoTestLogState(TEXT("end"));
+		AutoTestFinish();
+		SmoothDt.Reset();
+	}
+}
+
+void AJIPGameMode::TickOverlapTest(float DeltaSeconds, APlayerController* PC, AJIPCharacter* Ch)
+{
+	const float T = AutoTestTime;
+	auto Log = [this](const FString& S) { UE_LOG(LogJIP, Log, TEXT("OverlapTest: %s"), *S); AutoTestReport += S + TEXT("\n"); };
+	auto Once = [T, DeltaSeconds](float At) { return T >= At && T - DeltaSeconds < At; };
+	if (!Field || !Tray) { AutoTestFinish(); return; }
+	const float Floor = PileCfg.FloorZ;
+	if (OverlapSpot.IsZero() && !FParse::Param(FCommandLine::Get(), TEXT("JIPOverlapBlow")))
+	{
+		// 納品ボックスの横の床 (山から離れた所) に、ブロアーで飛ばされたようにカードをばらまく
+		OverlapSpot = FVector(Tray->GetActorLocation().X, Tray->GetActorLocation().Y + 320.f, Floor);
+	}
+	if (FParse::Param(FCommandLine::Get(), TEXT("JIPOverlapScan")))
+	{
+		// 置いてある機械のまわり (半径2.5m) で、見えている重なりを数える (セーブを読み込んで使う)
+		if (Once(6.f))
+		{
+			int32 Total = 0, FloorTotal = 0;
+			for (const TObjectPtr<AJIPMachine>& M : Machines)
+			{
+				if (!M) { continue; }
+				const FString S = Field->DebugOverlapStats(M->GetActorLocation(), 250.f);
+				int32 E = 0, F = 0;
+				const int32 At = S.Find(TEXT("exposed_conflicts="));
+				if (At != INDEX_NONE) { FParse::Value(*S.Mid(At), TEXT("exposed_conflicts="), E); }
+				const int32 AtF = S.Find(TEXT("(floor area "));
+				if (AtF != INDEX_NONE) { FParse::Value(*S.Mid(AtF), TEXT("(floor area "), F); }
+				Total += E; FloorTotal += F;
+				int32 Cut = S.Find(TEXT("\n"));
+				Log(FString::Printf(TEXT("scan %s at %s: %s"), *M->GetName(), *M->GetActorLocation().ToCompactString(), *(Cut == INDEX_NONE ? S : S.Left(Cut))));
+			}
+			Log(FString::Printf(TEXT("scan total exposed=%d floor=%d machines=%d"), Total, FloorTotal, Machines.Num()));
+			AutoTestLogState(TEXT("end"));
+			AutoTestFinish();
+		}
+		return;
+	}
+	const bool bBlow = FParse::Param(FCommandLine::Get(), TEXT("JIPOverlapBlow"));
+	if (bBlow)
+	{
+		// ブロアーで山のふもとを吹いて、飛んだカードを床と山の上に積もらせる
+		const FVector PileC(PileCfg.OriginX + PileCfg.CellsX * PileCfg.CellSize * 0.5f, PileCfg.OriginY + PileCfg.CellsY * PileCfg.CellSize * 0.5f, Floor);
+		if (Once(0.5f))
+		{
+			const FVector Out = (Tray->GetActorLocation() - PileC).GetSafeNormal2D();
+			FVector Edge = PileC;
+			for (float D = 0.f; D < 5000.f; D += 10.f)
+			{
+				Edge = PileC + Out * D;
+				if (Field->GetPile().HeightAt(Edge.X, Edge.Y) < Floor + 15.f) { break; }
+			}
+			OverlapSpot = FVector(Edge.X, Edge.Y, Floor) + Out * 150.f;   // ここに立って、山の方を吹く
+			Log(FString::Printf(TEXT("blow from %s (edge %s)"), *OverlapSpot.ToString(), *Edge.ToString()));
+		}
+		if (T < 0.6f) { return; }
+		const FVector Stand = OverlapSpot;
+		if (T < 5.f)
+		{
+			Ch->SetActorLocation(FVector(Stand.X, Stand.Y, Floor + 100.f), false, nullptr, ETeleportType::TeleportPhysics);
+			FRotator R = (PileC - Stand).Rotation();
+			R.Pitch = -22.f;
+			R.Yaw += 25.f * FMath::Sin(T * 1.3f);
+			PC->SetControlRotation(R);
+		}
+		else
+		{
+			// 吹いたあと: 吹いた所 (山の斜面) を近くから見る
+			const FVector Look = BuildTestMoveTo;
+			Ch->SetActorLocation(FVector(Stand.X, Stand.Y, Floor + 100.f) + (Look - Stand).GetSafeNormal2D() * 60.f, false, nullptr, ETeleportType::TeleportPhysics);
+			PC->SetControlRotation((Look - Ch->GetViewLocation()).Rotation());
+		}
+		if (T > 1.f && T < 5.f)
+		{
+			FVector Hit;
+			if (Field->TraceSurface(Ch->GetViewLocation(), Ch->GetViewDirection(), 600.f, Hit))
+			{
+				if (FMath::Abs(T - 3.f) < 0.05f) { BuildTestMoveTo = Hit; }   // 吹いた所 (あとで近くから見る)
+				const float Speed = GetBuffs().DigSpeed * GetSkills().DigSpeedPassive() * GetSkills().BlowerPower();
+				Field->DigAt(Hit, Ch->GetViewDirection(), DeltaSeconds, Speed, GetSkills().BlowerRadius() * GetBuffs().ToolRange, true);
+			}
+		}
+		const FVector C = BuildTestMoveTo.IsZero() ? Stand : BuildTestMoveTo;
+		if (Once(5.f)) { Log(TEXT("t=5  ") + Field->DebugOverlapStats(C, 80.f)); }
+		if (Once(10.f)) { Log(TEXT("t=10  ") + Field->DebugOverlapStats(C, 80.f)); }
+		if (Once(10.1f)) { Log(TEXT("t=10 r200  ") + Field->DebugOverlapStats(C, 200.f)); }
+		if (Once(10.2f)) { AutoTestShot(TEXT("overlap_a")); }
+		if (Once(10.6f)) { AutoTestShot(TEXT("overlap_b")); }
+		if (Once(11.0f)) { AutoTestShot(TEXT("overlap_c")); }
+		if (Once(11.5f))
+		{
+			Log(TEXT("t=11.5  ") + Field->DebugOverlapStats(C, 80.f));
+			AutoTestLogState(TEXT("end"));
+			AutoTestFinish();
+		}
+		return;
+	}
+	const FVector S = OverlapSpot;
+	// カメラ: 斜め上から見下ろす
+	const FVector Eye = S + FVector(-75.f, -20.f, 0.f);
+	Ch->SetActorLocation(FVector(Eye.X, Eye.Y, Floor + 100.f), false, nullptr, ETeleportType::TeleportPhysics);
+	{
+		FRotator R = (S - Ch->GetViewLocation()).Rotation();
+		if (FParse::Param(FCommandLine::Get(), TEXT("JIPOverlapMotion")) && T >= 8.f)
+		{
+			// 視点を一定の速さ (1フレームに 0.02度) でゆっくり振りながら、3フレームごとに撮る (動いているときのちらつきを見る)
+			++OverlapMotionFrame;
+			R.Yaw += 0.02f * static_cast<float>(OverlapMotionFrame);
+			if (OverlapMotionFrame % 3 == 0 && OverlapMotionFrame / 3 <= 12)
+			{
+				AutoTestShot(FString::Printf(TEXT("overlap_m%02d"), OverlapMotionFrame / 3));
+			}
+			if (OverlapMotionFrame > 40) { AutoTestLogState(TEXT("end")); AutoTestFinish(); }
+		}
+		PC->SetControlRotation(R);
+	}
+	if (FParse::Param(FCommandLine::Get(), TEXT("JIPOverlapMotion")) && T >= 8.f) { return; }
+	int32 Count = 400;
+	FParse::Value(FCommandLine::Get(), TEXT("JIPOverlapCards="), Count);
+	if (Once(1.f))
+	{
+		FRandomStream R(1234);
+		for (int32 I = 0; I < Count; ++I)
+		{
+			jip::Card C;
+			C.Suit = static_cast<uint8_t>(R.RandRange(0, 3));
+			C.Rank = static_cast<uint8_t>(R.RandRange(1, 13));
+			C.Back = static_cast<uint8_t>(R.RandRange(0, 15));
+			C.FaceUp = static_cast<uint8_t>(R.RandRange(0, 1));
+			const FVector P = S + FVector(R.FRandRange(-70.f, 70.f), R.FRandRange(-70.f, 70.f), R.FRandRange(20.f, 140.f));
+			const FVector V(R.FRandRange(-180.f, 180.f), R.FRandRange(-180.f, 180.f), R.FRandRange(-50.f, 150.f));
+			const FQuat Q = FRotator(R.FRandRange(-180.f, 180.f), R.FRandRange(-180.f, 180.f), R.FRandRange(-180.f, 180.f)).Quaternion();
+			const FVector W(R.FRandRange(-12.f, 12.f), R.FRandRange(-12.f, 12.f), R.FRandRange(-12.f, 12.f));
+			Field->ThrowCard(C, P, V, Q, W);
+		}
+		Log(FString::Printf(TEXT("thrown=%d at %s"), Count, *S.ToString()));
+	}
+	if (Once(4.f)) { Log(TEXT("t=4  ") + Field->DebugOverlapStats(S, 250.f)); }
+	if (Once(8.f)) { Log(TEXT("t=8  ") + Field->DebugOverlapStats(S, 250.f)); }
+	// 止まったあと、続けて3枚撮る (ちらつく所は1枚ごとに変わる)
+	if (Once(8.2f)) { AutoTestShot(TEXT("overlap_a")); }
+	if (Once(8.6f)) { AutoTestShot(TEXT("overlap_b")); }
+	if (Once(9.0f)) { AutoTestShot(TEXT("overlap_c")); }
+	if (Once(9.5f))
+	{
+		Log(TEXT("t=9.5  ") + Field->DebugOverlapStats(S, 250.f));
+		AutoTestLogState(TEXT("end"));
+		AutoTestFinish();
+	}
+}
+
+void AJIPGameMode::TickBuildTest(float DeltaSeconds, APlayerController* PC, AJIPCharacter* Ch)
+{
+	BuildTestTime += DeltaSeconds;
+	const float T = BuildTestTime;
+	auto Log = [this](const FString& S) { UE_LOG(LogJIP, Log, TEXT("BuildTest: %s"), *S); AutoTestReport += S + TEXT("\n"); };
+	auto Once = [T, DeltaSeconds](float At) { return T >= At && T - DeltaSeconds < At; };
+	if (!Tray || !Field) { AutoTestFinish(); return; }
+	const float Floor = PileCfg.FloorZ;
+	const FVector TP(Tray->GetActorLocation().X, Tray->GetActorLocation().Y, Floor);
+	const FVector PileC(PileCfg.OriginX + PileCfg.CellsX * PileCfg.CellSize * 0.5f, PileCfg.OriginY + PileCfg.CellsY * PileCfg.CellSize * 0.5f, Floor);
+	const FVector Out = FVector(TP.X - PileC.X, TP.Y - PileC.Y, 0.f).GetSafeNormal();
+	const FVector Side(-Out.Y, Out.X, 0.f);
+	// カメラ: 決めた位置から見る (毎フレーム)
+	if (!BuildTestCam.IsZero())
+	{
+		Ch->SetActorLocation(BuildTestCam - FVector(0.f, 0.f, 64.f), false, nullptr, ETeleportType::TeleportPhysics);
+		PC->SetControlRotation((BuildTestLook - BuildTestCam).Rotation());
+	}
+
+	if (Once(3.f))
+	{
+		ChipsCents = 10000000;
+		TryBuySkill(jip::ESkill::Collector);
+		Log(FString::Printf(TEXT("collector bought: conveyor=%d newtool=%d buildable=%d"), Skills.Has(jip::ESkill::Conveyor) ? 1 : 0, NewToolSlot, GetBuildableMachines().Num()));
+		TryBuySkill(jip::ESkill::Generator);
+		FString Missions;
+		for (int32 I = 0; I < NumMissions(); ++I) { Missions += FString::Printf(TEXT("%d:%s "), I, GetMissionDef(I).TitleEn); }
+		Log(TEXT("missions: ") + Missions);
+		// 納品ボックスの横で、回収機と発電機を置ける所を探す
+		bool bFound = false;
+		for (float A : { 420.f, 520.f, 620.f, 750.f })
+		{
+			for (float Sg : { 1.f, -1.f })
+			{
+				for (float B : { 0.f, -150.f, -300.f })
+				{
+					if (bFound) { break; }
+					const FVector P = TP + Side * (Sg * A) + Out * B;
+					const FVector G = P + Side * (Sg * 230.f);
+					FString R1, R2;
+					const float Yaw = static_cast<float>((P - TP).Rotation().Yaw);
+					if (CanBuildAt(jip::EMachine::Collector, P, Yaw, R1) && CanBuildAt(jip::EMachine::Generator, G, 0.f, R2))
+					{
+						BuildTestCol = P; BuildTestGen = G; bFound = true;
+					}
+				}
+			}
+		}
+		Log(FString::Printf(TEXT("site found=%d col=%s"), bFound ? 1 : 0, *BuildTestCol.ToString()));
+		// 置く所にカードを散らかしておく (散らかったカードを無視して置けるか)
+		for (int32 K = 0; K < 40; ++K)
+		{
+			jip::Card C;
+			C.Rank = static_cast<uint8>(1 + K % 13);
+			C.Suit = static_cast<uint8>(K % 4);
+			C.FaceUp = 1;
+			const FVector P = BuildTestCol + FVector(FMath::FRandRange(-45.f, 45.f), FMath::FRandRange(-45.f, 45.f), 20.f);
+			Field->ThrowCard(C, P, FVector::ZeroVector, FQuat::Identity, FVector::ZeroVector);
+		}
+		BuildTestCam = BuildTestCol - Out * 250.f + Side * 300.f + FVector(0.f, 0.f, 230.f);
+		BuildTestLook = BuildTestCol;
+	}
+	if (Once(5.f))
+	{
+		const float Foot = jip::GetMachineDef(jip::EMachine::Collector).FootprintCm;
+		const bool bLooseBefore = !Field->IsAreaBare(BuildTestCol, Foot, 0.f, true);
+		const bool bOk = TryBuildMachine(jip::EMachine::Collector, BuildTestCol, static_cast<float>((BuildTestCol - TP).Rotation().Yaw));
+		const bool bLooseAfter = !Field->IsAreaBare(BuildTestCol, Foot - 5.f, 0.f, true);
+		Log(FString::Printf(TEXT("collector on loose cards: loose_before=%d built=%d loose_after=%d"), bLooseBefore ? 1 : 0, bOk ? 1 : 0, bLooseAfter ? 1 : 0));
+		TryBuildMachine(jip::EMachine::Generator, BuildTestGen, 0.f);
+	}
+	if (Once(6.f))
+	{
+		// コンベア: 回収機の出口から、曲げて納品ボックスへ
+		TArray<FVector> Ports;
+		for (AJIPMachine* M : Machines) { if (M && M->GetKind() == jip::EMachine::Collector) { M->GetOutputPorts(Ports); } }
+		FVector S = Ports.Num() > 0 ? FVector(Ports[0].X, Ports[0].Y, Floor) : BuildTestCol;
+		const bool bSnapS = FindConveyorSnap(S + FVector(25.f, -20.f, 0.f), true, S, S);
+		const FVector D = TP - S;
+		FVector Mid = S + Side * static_cast<float>(FVector::DotProduct(D, Side));
+		Mid.Z = Floor;
+		FVector E = TP;
+		const bool bSnapE = FindConveyorSnap(TP + Out * 40.f, false, Mid, E);
+		FString R1, R2;
+		int64 C1 = 0, C2 = 0;
+		const bool bCan1 = CanBuildConveyorRun(S, Mid, R1, C1);
+		const bool bCan2 = CanBuildConveyorRun(Mid, E, R2, C2);
+		const int64 Before = ChipsCents;
+		const bool b1 = TryBuildConveyorRun(S, Mid);
+		const bool b2 = TryBuildConveyorRun(Mid, E);
+		int32 NumBelts = 0;
+		for (AJIPMachine* M : Machines) { if (M && M->GetKind() == jip::EMachine::Conveyor) { ++NumBelts; } }
+		Log(FString::Printf(TEXT("conveyor run: snapS=%d snapE=%d can1=%d(%s) can2=%d(%s) built=%d/%d cost=%lld+%lld paid=%lld belts=%d len1=%.0f len2=%.0f"),
+			bSnapS ? 1 : 0, bSnapE ? 1 : 0, bCan1 ? 1 : 0, *R1, bCan2 ? 1 : 0, *R2, b1 ? 1 : 0, b2 ? 1 : 0, C1, C2, Before - ChipsCents, NumBelts,
+			FVector::Dist2D(S, Mid), FVector::Dist2D(Mid, E)));
+		BuildTestStart = S; BuildTestMid = Mid; BuildTestEnd = E;
+		BuildTestCam = (S + E) * 0.5f - Out * 380.f + Side * 60.f + FVector(0.f, 0.f, 250.f);
+		BuildTestLook = (S + Mid + E) / 3.f;
+	}
+	if (Once(9.f))
+	{
+		for (AJIPMachine* M : Machines) { if (M) { Log(TEXT("  ") + M->GetStatus()); } }
+		AutoTestShot(TEXT("build_overview"));
+	}
+	if (Once(10.f))
+	{
+		// 撤去: 払った額が全額戻るか
+		for (AJIPMachine* M : Machines)
+		{
+			if (M && M->GetKind() == jip::EMachine::Generator)
+			{
+				const int64 Cost = M->GetCostCents();
+				const int64 Before = ChipsCents;
+				TryDemolish(M);
+				Log(FString::Printf(TEXT("demolish generator: cost=%lld refund=%lld"), Cost, ChipsCents - Before));
+				break;
+			}
+		}
+		TryBuildMachine(jip::EMachine::Generator, BuildTestGen, 0.f);
+	}
+	if (Once(11.f))
+	{
+		// コンベアの置き方の見本 (始点を決めたところ)
+		BuildTestCam = BuildTestMid - Out * 260.f + FVector(0.f, 0.f, 150.f);
+		BuildTestLook = BuildTestMid - Out * 120.f;
+		Ch->SelectHotbar(AJIPCharacter::SlotBuild);
+		for (int32 K = 0; K < 12 && !Ch->IsConveyorSelected(); ++K) { Ch->CycleBuildChoice(); }
+	}
+	if (Once(12.f)) { Ch->UseHeld(0.f, true); }
+	if (Once(12.5f))
+	{
+		BuildTestLook = BuildTestMid - Out * 120.f + Side * 160.f;
+	}
+	if (Once(13.5f)) { AutoTestShot(TEXT("build_conveyor_ghost")); Log(FString::Printf(TEXT("chain=%d len=%.0f cost=%lld valid=%d reason=%s"), Ch->IsConveyorChaining() ? 1 : 0, Ch->GetConveyorRunLengthCm(), Ch->GetConveyorRunCost(), Ch->IsBuildLocValid() ? 1 : 0, *Ch->GetBuildReason())); }
+	if (Once(14.f))
+	{
+		Ch->EndConveyorChain();
+		Ch->SelectHotbar(AJIPCharacter::SlotThrow);
+		// 役の大きな表示
+		HandRevealHand = jip::EHand::Flush;
+		HandRevealCards.Reset();
+		for (int32 K = 0; K < 5; ++K) { jip::Card C; C.Suit = 1; C.Rank = static_cast<uint8>(2 + K * 2); C.FaceUp = 1; C.Condition = 2; HandRevealCards.Add(C); }
+		HandRevealBonus = 400;
+		bHandRevealFirstEver = true;
+		HandRevealTime = HandRevealSeconds;
+		BuildTestCam = FVector(TP.X, TP.Y, Floor) + Out * -300.f + FVector(0.f, 0.f, 170.f);
+		BuildTestLook = PileC + FVector(0.f, 0.f, 100.f);
+	}
+	if (Once(15.f)) { AutoTestShot(TEXT("hand_reveal")); }
+	if (Once(16.f))
+	{
+		HandRevealTime = 0.f;
+		ChipsCents = 10000000;
+		TryBuySkill(jip::ESkill::Vacuum);
+		Log(FString::Printf(TEXT("vacuum bought: newtool=%d"), NewToolSlot));
+	}
+	if (Once(17.f)) { AutoTestShot(TEXT("new_tool")); }
+	if (Once(18.f))
+	{
+		// スキルツリー: ミッションのスキルを目立たせる (手札5枚)
+		MissionIndex = 3;
+		MissionProgress = 0;
+		ToggleTree();
+		if (AJIPHUD* Hud = Cast<AJIPHUD>(PC->GetHUD())) { Hud->ResetTreeCursor(); }
+	}
+	if (Once(19.f)) { AutoTestShot(TEXT("tree_mission")); }
+	if (Once(19.5f))
+	{
+		ToggleTree();
+		// 最後のミッション: 確定ジョーカー
+		MissionIndex = NumMissions() - 1;
+		MissionProgress = 0;
+		bGuideJokerChecked = false;
+		GuideJokerTimer = 0.f;
+		BuildTestCam = FVector::ZeroVector;
+	}
+	if (Once(22.f))
+	{
+		Log(FString::Printf(TEXT("guide joker: live=%d pos=%s"), Field->HasLiveJoker() ? 1 : 0, *GuideJokerPos.ToString()));
+		if (!GuideJokerPos.IsZero())
+		{
+			const FVector Dir = (GuideJokerPos - TP).GetSafeNormal2D();
+			BuildTestCam = GuideJokerPos - Dir * 420.f + FVector(0.f, 0.f, 60.f);
+			BuildTestCam.Z = FMath::Max(static_cast<float>(BuildTestCam.Z), Field->GetGroundHeight(static_cast<float>(BuildTestCam.X), static_cast<float>(BuildTestCam.Y)) + 160.f);
+			BuildTestLook = GuideJokerPos;
+		}
+	}
+	if (Once(23.f)) { AutoTestShot(TEXT("guide_joker")); }
+	// ---- 初めてのジョーカー: スロットマシンを狙って拡大表示できるか (台のいろいろな所を狙う) ----
+	if (Once(23.4f) && Environment && Environment->GetCabinets().Num() > 0)
+	{
+		if (FoundJokers.Num() == 0) { OnJokerFound(1); }
+		const FVector Cab = Environment->GetCabinets()[0];
+		const FVector Eye = FVector(Cab.X - 260.f, Cab.Y + 40.f, 160.f);   // 台の前に立った目の高さ
+		struct FAim { const TCHAR* Name; FVector P; };
+		const FAim Aims[] = {
+			{ TEXT("card"), Cab + FVector(-21.f, 0.f, 0.f) }, { TEXT("screen_edge"), Cab + FVector(-36.f, 28.f, 20.f) },
+			{ TEXT("top"), FVector(Cab.X - 36.f, Cab.Y, 165.f) }, { TEXT("lower_body"), FVector(Cab.X - 36.f, Cab.Y, 45.f) },
+			{ TEXT("side"), FVector(Cab.X - 36.f, Cab.Y - 36.f, 120.f) }, { TEXT("next_cabinet(no joker)"), Cab + FVector(-36.f, 100.f, 0.f) },
+		};
+		FString Res;
+		for (const FAim& A : Aims) { Res += FString::Printf(TEXT(" %s=%d"), A.Name, GetJokerScreenInView(Eye, (A.P - Eye).GetSafeNormal())); }
+		Log(FString::Printf(TEXT("first joker inspect: found=%d hits:%s"), FoundJokers.Num(), *Res));
+		BuildTestCam = Eye;
+		BuildTestLook = FVector(Cab.X - 36.f, Cab.Y, 160.f);
+	}
+	if (Once(23.7f)) { AutoTestShot(TEXT("inspect_prompt")); }
+	if (Once(23.8f))
+	{
+		const bool bOpen = TryInspectJokerInView(BuildTestCam, (BuildTestLook - BuildTestCam).GetSafeNormal());
+		Log(FString::Printf(TEXT("first joker inspect: open=%d"), bOpen ? 1 : 0));
+	}
+	if (Once(23.95f)) { AutoTestShot(TEXT("inspect_open")); }
+	if (Once(23.99f)) { CloseInspect(); }
+	// ---- 建設の一覧: ホイール・移動・撤去 ----
+	auto ToolName = [Ch]() -> FString
+	{
+		if (!Ch->IsBuildSelected()) { return FString::Printf(TEXT("slot%d"), Ch->GetHotbarSlot()); }
+		if (Ch->GetBuildTool() == AJIPCharacter::EBuildTool::Move) { return TEXT("Move"); }
+		if (Ch->GetBuildTool() == AJIPCharacter::EBuildTool::Demolish) { return TEXT("Remove"); }
+		jip::EMachine K;
+		return Ch->GetBuildChoice(K) ? FString(UTF8_TO_TCHAR(jip::GetMachineDef(K).NameEn)) : FString(TEXT("?"));
+	};
+	auto FindKind = [this](jip::EMachine Kind) -> AJIPMachine* { for (AJIPMachine* M : Machines) { if (M && M->GetKind() == Kind) { return M; } } return nullptr; };
+	auto BeltStatus = [this]() { FString S; for (AJIPMachine* M : Machines) { if (M && M->GetKind() == jip::EMachine::Conveyor) { S += TEXT(" | ") + M->GetStatus(); } } return S; };
+	if (Once(24.f))
+	{
+		BuildTestCam = BuildTestCol - Out * 250.f + Side * 300.f + FVector(0.f, 0.f, 230.f);
+		BuildTestLook = BuildTestCol + FVector(0.f, 0.f, 40.f);
+		Ch->SelectHotbar(AJIPCharacter::SlotThrow);
+		Ch->SelectHotbar(AJIPCharacter::SlotBuild);
+		FString Seq = ToolName();
+		for (int32 K = 0; K < 12; ++K) { Ch->WheelBuild(1); Seq += TEXT(" > ") + ToolName(); if (!Ch->IsBuildSelected()) { break; } }
+		Ch->SelectHotbar(AJIPCharacter::SlotBuild);
+		Seq += TEXT(" || up: ") + ToolName();
+		for (int32 K = 0; K < 3; ++K) { Ch->WheelBuild(-1); Seq += TEXT(" < ") + ToolName(); }
+		Log(TEXT("wheel: ") + Seq);
+		for (int32 K = 0; K < 12 && Ch->GetBuildTool() != AJIPCharacter::EBuildTool::Move; ++K) { Ch->CycleBuildChoice(1); }
+		Log(TEXT("tool now: ") + ToolName());
+	}
+	if (Once(25.f))
+	{
+		AJIPMachine* Aimed = Ch->GetAimedMachine();
+		Log(FString::Printf(TEXT("move: aimed=%s"), Aimed ? *Aimed->GetDisplayName() : TEXT("none")));
+		Ch->UseHeld(0.f, true);
+		Log(FString::Printf(TEXT("move: picked=%s"), Ch->GetMovingMachine() ? *Ch->GetMovingMachine()->GetDisplayName() : TEXT("none")));
+		AutoTestShot(TEXT("move_pick"));
+		// 置き直す先を探す
+		AJIPMachine* Col = FindKind(jip::EMachine::Collector);
+		BuildTestColYaw = Col ? static_cast<float>(Col->GetActorRotation().Yaw) : 0.f;
+		BuildTestMoveTo = FVector::ZeroVector;
+		for (float A : { 160.f, 220.f, 280.f })
+		{
+			for (const FVector& Dv : { -Out, Side, -Side, Out })
+			{
+				const FVector P = BuildTestCol + Dv * A;
+				FString R;
+				if (BuildTestMoveTo.IsZero() && Col && CanBuildAt(jip::EMachine::Collector, P, BuildTestColYaw, R, jip::ConveyorLengthCm, false, Col)) { BuildTestMoveTo = P; }
+			}
+		}
+		Log(FString::Printf(TEXT("move: target=%s"), *BuildTestMoveTo.ToString()));
+		if (!BuildTestMoveTo.IsZero()) { BuildTestLook = FVector(BuildTestMoveTo.X, BuildTestMoveTo.Y, Floor); }
+	}
+	if (Once(27.f))
+	{
+		AutoTestShot(TEXT("move_ghost"));
+		Log(FString::Printf(TEXT("move ghost: valid=%d reason=%s"), Ch->IsBuildLocValid() ? 1 : 0, *Ch->GetBuildReason()));
+	}
+	if (Once(27.5f))
+	{
+		const int64 Before = ChipsCents;
+		Ch->UseHeld(0.f, true);
+		AJIPMachine* Col = FindKind(jip::EMachine::Collector);
+		Log(FString::Printf(TEXT("move placed: moving=%d dist_to_target=%.0f chips_delta=%lld"), Ch->GetMovingMachine() ? 1 : 0,
+			Col ? FVector::Dist2D(Col->GetActorLocation(), BuildTestMoveTo) : -1.0, ChipsCents - Before));
+	}
+	if (Once(28.5f))
+	{
+		Log(TEXT("belts after move:") + BeltStatus());
+		AJIPMachine* Col = FindKind(jip::EMachine::Collector);
+		const bool bBack = TryMoveMachine(Col, BuildTestCol, BuildTestColYaw);
+		Log(FString::Printf(TEXT("move back: ok=%d"), bBack ? 1 : 0));
+	}
+	if (Once(29.5f))
+	{
+		Log(TEXT("belts after moving back:") + BeltStatus());
+		Ch->CycleBuildChoice(1);   // 移動 → 撤去
+		Log(TEXT("tool now: ") + ToolName());
+		const FVector G = FindKind(jip::EMachine::Generator) ? FindKind(jip::EMachine::Generator)->GetActorLocation() : BuildTestGen;
+		BuildTestCam = G - Out * 250.f + Side * 200.f + FVector(0.f, 0.f, 200.f);
+		BuildTestLook = G + FVector(0.f, 0.f, 40.f);
+	}
+	if (Once(30.5f))
+	{
+		AutoTestShot(TEXT("demolish_tool"));
+		AJIPMachine* Aimed = Ch->GetAimedMachine();
+		const int32 Before = Machines.Num();
+		Ch->UseHeld(0.f, true);
+		Log(FString::Printf(TEXT("demolish tool: aimed=%s machines %d->%d"), Aimed ? *Aimed->GetDisplayName() : TEXT("none"), Before, Machines.Num()));
+	}
+	if (Once(31.f))
+	{
+		Ch->WheelBuild(1);
+		Log(TEXT("wheel past the end: ") + ToolName());
+	}
+	// ---- BGM: 何曲かを順番に流す ----
+	if (Once(3.5f)) { Log(FString::Printf(TEXT("music: track=%d"), JIPAudio::GetGameMusicTrack())); JIPAudio::SkipGameMusicTrack(); }
+	if (Once(9.5f)) { Log(FString::Printf(TEXT("music: after skip + gap, track=%d"), JIPAudio::GetGameMusicTrack())); JIPAudio::SkipGameMusicTrack(); }
+	if (Once(15.5f)) { Log(FString::Printf(TEXT("music: track=%d"), JIPAudio::GetGameMusicTrack())); JIPAudio::SkipGameMusicTrack(); }
+	if (Once(21.5f)) { Log(FString::Printf(TEXT("music: track=%d"), JIPAudio::GetGameMusicTrack())); JIPAudio::SkipGameMusicTrack(); }
+	if (Once(27.5f)) { Log(FString::Printf(TEXT("music: track=%d (back to the first after all 4)"), JIPAudio::GetGameMusicTrack())); }
+	if (Once(32.f))
+	{
+		AutoTestLogState(TEXT("end"));
 		AutoTestFinish();
 	}
 }

@@ -33,7 +33,7 @@ namespace jip
 			{ "ドローン回収容量", "ドローンが一度に運べる枚数と、カードを吸い込む速さが上がる (60枚 → 360枚)。最大Lv5。" },
 			{ "ドローン箱容量", "ドローンが戻って入れる箱に、入る枚数が増える。最大Lv5。" },
 			// ---- 工場 (コンベアもここ) ----
-			{ "コンベア", "決まった長さで置け、いちばん近い箱やコンベアにくっついてのばせる。電力は要らない。" },
+			{ "コンベア", "回収機を開放すると、いっしょに使えるようになる。始点と終点を選んでのばし、途中で曲げられる。電力は要らない。" },
 			{ "転送速度", "コンベアがカードを運ぶ速さが上がる。最大Lv5。" },
 			{ "カード仕分け機", "仕分け前の箱・本体・仕分け後の箱の3つで1組。仕分け前の箱のカードを仕分けて、仕分け後の箱へ移す。ジョーカーがあると上のパトランプと音で知らせ、本体の中にたまる (手で取り出す)。掃除機やロボットの箱からはジョーカーを自動で見つけない。自動で見つけるのは手でカードを取ったときだけ。" },
 			{ "仕分け速度", "カードを仕分ける速さが上がる。最大Lv10。" },
@@ -81,7 +81,7 @@ namespace jip
 			{ ESkill::DroneCap, EBranch::Collect, 4, 0, "Drone Load", "The drone carries more cards per trip and sucks them in faster (60 up to 360). Max Lv 5.", 55000, ESkill::DroneRange, 5, 1.6f },
 			{ ESkill::DroneBox, EBranch::Collect, 5, 0, "Drone Box", "The box the drone returns to holds more cards. Max Lv 5.", 62500, ESkill::DroneCap, 5, 1.6f },
 			// ---- 工場 (コンベアもここ) ----
-			{ ESkill::Conveyor, EBranch::Factory, 1, 0, "Conveyor", "Place it at a set length; it snaps to the nearest box or conveyor so you can extend it. No power needed.", 2500, NoReq, 1, 1.0f },
+			{ ESkill::Conveyor, EBranch::Factory, 1, 0, "Conveyor", "Comes free with the Collector. Pick a start and an end to lay it, and bend it on the way. No power needed.", 2500, ESkill::Collector, 1, 1.0f },
 			{ ESkill::ConveyorSpeed, EBranch::Factory, 2, 0, "Conveyor Speed", "Cards ride the conveyor faster. Max Lv 5.", 10000, ESkill::Conveyor, 5, 1.8f },
 			{ ESkill::Sorter, EBranch::Factory, 1, 2, "Card Sorter", "A set of three: input box, the machine, output box. Sorts cards from the input box into the output box. If a Joker turns up, a beacon light and a sound warn you and the Joker stays stuck inside the machine until you take it out by hand. Boxes from vacuums and robots never auto-detect Jokers; only cards you pick up by hand do.", 2500, NoReq, 1, 1.0f },
 			{ ESkill::SorterSpeed, EBranch::Factory, 2, 2, "Sorting Speed", "The sorter works faster. Max Lv 10.", 10000, ESkill::Sorter, 10, 1.6f },

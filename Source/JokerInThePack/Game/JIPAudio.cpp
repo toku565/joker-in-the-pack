@@ -110,7 +110,7 @@ namespace
 		TWeakObjectPtr<USoundBase> Sound;
 		float Level = 0.f;
 	};
-	FBgLoop GMusic, GTitleMusic, GAmbient;
+	FBgLoop GTitleMusic, GAmbient;
 
 	void TickLoop(FBgLoop& L, const UObject* Ctx, const TCHAR* Asset, float Target, float Gain, float Dt)
 	{
@@ -132,12 +132,83 @@ namespace
 		}
 		L.Comp->SetVolumeMultiplier(FMath::Max(Vol, 0.0001f));
 	}
+
+	// ---- ゲーム中の BGM: 何曲かを順番に1回ずつ流す (同じ曲のくり返しで単調にならないように) ----
+	const TCHAR* const GameTracks[] = { TEXT("S_Music"), TEXT("S_Music2"), TEXT("S_Music3"), TEXT("S_Music4") };
+	constexpr int32 NumGameTracks = UE_ARRAY_COUNT(GameTracks);
+	constexpr float TrackGapSeconds = 4.f;   // 曲と曲のあいだの静かな時間
+
+	struct FBgPlaylist
+	{
+		TWeakObjectPtr<UAudioComponent> Comp;
+		TWeakObjectPtr<USoundBase> Sounds[NumGameTracks];
+		bool bTried[NumGameTracks] = {};
+		int32 Index = -1;
+		float Level = 0.f;
+		float Gap = 0.f;
+	};
+	FBgPlaylist GPlaylist;
+
+	USoundBase* LoadTrack(FBgPlaylist& P, int32 I)
+	{
+		if (!P.Sounds[I].IsValid() && !P.bTried[I])
+		{
+			P.bTried[I] = true;
+			USoundBase* S = LoadObject<USoundBase>(nullptr, *FString::Printf(TEXT("/Game/JokerInThePack/Sounds/%s.%s"), GameTracks[I], GameTracks[I]));
+			if (S) { S->AddToRoot(); }
+			P.Sounds[I] = S;
+		}
+		return P.Sounds[I].Get();
+	}
+
+	void TickPlaylist(FBgPlaylist& P, const UObject* Ctx, float Target, float Gain, float Dt)
+	{
+		P.Level = FMath::FInterpTo(P.Level, Target, Dt, 1.2f);
+		const float Vol = P.Level * Gain;
+		if (P.Comp.IsValid())
+		{
+			if (P.Comp->IsPlaying())
+			{
+				P.Comp->SetVolumeMultiplier(FMath::Max(Vol, 0.0001f));
+				return;
+			}
+			// 1曲終わった: 少し間をあけて次の曲へ
+			P.Comp->DestroyComponent();
+			P.Comp.Reset();
+			P.Gap = TrackGapSeconds;
+			return;
+		}
+		if (P.Gap > 0.f) { P.Gap -= Dt; return; }
+		if (Vol <= 0.001f) { return; }
+		// 次の曲 (初めはどれから始まるかを変える)。読み込めない曲は飛ばす
+		for (int32 Step = 0; Step < NumGameTracks; ++Step)
+		{
+			const int32 I = P.Index < 0 ? FMath::RandRange(0, NumGameTracks - 1) : (P.Index + 1) % NumGameTracks;
+			P.Index = I;
+			if (USoundBase* S = LoadTrack(P, I))
+			{
+				P.Comp = UGameplayStatics::CreateSound2D(Ctx, S, Vol, 1.f, 0.f, nullptr, true, false);
+				if (P.Comp.IsValid()) { P.Comp->Play(); }
+				return;
+			}
+		}
+	}
+}
+
+int32 JIPAudio::GetGameMusicTrack()
+{
+	return GPlaylist.Comp.IsValid() ? GPlaylist.Index : -1;
+}
+
+void JIPAudio::SkipGameMusicTrack()
+{
+	if (GPlaylist.Comp.IsValid()) { GPlaylist.Comp->Stop(); }
 }
 
 void JIPAudio::TickBackground(const UObject* WorldContext, float DeltaSeconds, float TitleMusicLevel, float GameMusicLevel, float AmbientLevel)
 {
 	if (!WorldContext) { return; }
 	TickLoop(GTitleMusic, WorldContext, TEXT("S_MusicTitle"), TitleMusicLevel, MusicGain(), DeltaSeconds);
-	TickLoop(GMusic, WorldContext, TEXT("S_Music"), GameMusicLevel, MusicGain(), DeltaSeconds);
+	TickPlaylist(GPlaylist, WorldContext, GameMusicLevel, MusicGain(), DeltaSeconds);
 	TickLoop(GAmbient, WorldContext, TEXT("S_Ambient"), AmbientLevel * 0.55f, AmbientGain(), DeltaSeconds);   // 環境音は控えめに (初期の音量を下げた)
 }

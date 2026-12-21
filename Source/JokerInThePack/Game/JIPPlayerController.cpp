@@ -303,7 +303,8 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	float MX = 0.f, MY = 0.f;
 	GetInputMouseDelta(MX, MY);
 	FRotator R = GetControlRotation();
-	const bool bRotatingBuild = Ch->IsBuildSelected() && (IsInputKeyDown(EKeys::LeftMouseButton) || IsInputKeyDown(EKeys::Gamepad_LeftTrigger));
+	// コンベアは始点と終点で向きが決まるので、回さない (左クリックは「続けて置くのを終わる」)
+	const bool bRotatingBuild = Ch->IsBuildSelected() && !Ch->IsConveyorSelected() && (IsInputKeyDown(EKeys::LeftMouseButton) || IsInputKeyDown(EKeys::Gamepad_LeftTrigger));
 	const float Sens = MouseSensitivity * Opt.MouseSens;
 	const float SignX = Opt.bInvertX ? -1.f : 1.f;
 	const float SignY = Opt.bInvertY ? -1.f : 1.f;
@@ -361,6 +362,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	if (Just(EJIPAction::Flip)) { Ch->FlipAimed(); }
 	// 建設中は、左クリックを押したままマウスを左右に動かすと置く向きがまわる (カードは E で拾う)
 	const bool bBuilding = Ch->IsBuildSelected();
+	if (bBuilding && Ch->IsConveyorChaining() && (WasInputKeyJustPressed(EKeys::LeftMouseButton) || WasInputKeyJustPressed(EKeys::Gamepad_LeftTrigger))) { Ch->EndConveyorChain(); }
 	// スロットマシンの画面 (飾ったジョーカー) をクリックしたら、拡大表示を開く
 	if (!bBuilding && WasInputKeyJustPressed(EKeys::LeftMouseButton))
 	{
@@ -370,6 +372,23 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 			return;
 		}
 	}
+	// 建設中は左クリックの長押しが回転なので、スロットマシンを短くクリックして離したときだけ開く
+	if (bBuilding && !Ch->IsConveyorChaining() && !Ch->GetMovingMachine())
+	{
+		const double Now = GetWorld()->GetRealTimeSeconds();
+		if (WasInputKeyJustPressed(EKeys::LeftMouseButton) && GM->GetJokerScreenInView(Ch->GetViewLocation(), Ch->GetViewDirection()) >= 0) { InspectClickTime = Now; }
+		if (WasInputKeyJustReleased(EKeys::LeftMouseButton) && InspectClickTime >= 0.0 && Now - InspectClickTime < 0.3)
+		{
+			InspectClickTime = -1.0;
+			if (GM->TryInspectJokerInView(Ch->GetViewLocation(), Ch->GetViewDirection()))
+			{
+				SetTreeOpen(true);
+				return;
+			}
+		}
+		if (!IsInputKeyDown(EKeys::LeftMouseButton)) { InspectClickTime = -1.0; }
+	}
+	else { InspectClickTime = -1.0; }
 	const bool bPickPressed = (!bBuilding && WasInputKeyJustPressed(EKeys::LeftMouseButton)) || Just(EJIPAction::Pick);
 	const bool bPickHeld = (!bBuilding && IsInputKeyDown(EKeys::LeftMouseButton)) || Held(EJIPAction::Pick);
 	if (bPickPressed)
@@ -393,7 +412,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 		if (!GM->InteractMachines(Ch->GetActorLocation())) { GM->SellHeldAtTray(Ch->GetActorLocation()); }
 	}
 	if (Just(EJIPAction::Demolish)) { Ch->DemolishAimed(); }
-	if (Just(EJIPAction::ConveyorLen)) { Ch->CycleConveyorLength(); }
+	if (Just(EJIPAction::ConveyorLen)) { Ch->ToggleConveyorSnap(); }
 	if (Just(EJIPAction::TogglePower)) { Ch->ToggleAimedMachine(); }
 	if (Just(EJIPAction::Help))
 	{
@@ -411,8 +430,11 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	{
 		if (WasInputKeyJustPressed(Key(static_cast<EJIPAction>(static_cast<int32>(EJIPAction::Hotbar1) + I)))) { Ch->SelectHotbar(I); }
 	}
-	if (JustAny({ EKeys::MouseScrollUp, EKeys::Gamepad_LeftShoulder })) { Ch->CycleHotbar(-1); }
-	if (JustAny({ EKeys::MouseScrollDown, EKeys::Gamepad_RightShoulder })) { Ch->CycleHotbar(1); }
+	// ホイール: 建設中は、置く装置・移動・撤去を順に選ぶ (一覧の端を越えると、となりの道具へ)
+	if (WasInputKeyJustPressed(EKeys::MouseScrollUp)) { Ch->WheelBuild(-1); }
+	if (WasInputKeyJustPressed(EKeys::MouseScrollDown)) { Ch->WheelBuild(1); }
+	if (WasInputKeyJustPressed(EKeys::Gamepad_LeftShoulder)) { Ch->CycleHotbar(-1); }
+	if (WasInputKeyJustPressed(EKeys::Gamepad_RightShoulder)) { Ch->CycleHotbar(1); }
 	if (Just(EJIPAction::SkillTree))
 	{
 		GM->ToggleTree();

@@ -167,13 +167,17 @@ namespace jip
 		return false;
 	}
 
-	bool PileModel::SurfaceJoker(int Cell, Card& Out)
+	bool PileModel::SurfaceJoker(int Cell, Card& Out, int PreferId)
 	{
 		if (Cell < 0 || Cell >= NumCells() || Taken[Cell] >= Initial[Cell]) { return false; }
 		const uint64_t NewKey = JokerKey(Cell, Taken[Cell]);
 		if (JokerLookup.count(NewKey)) { return false; }
 		int Idx = -1;
 		for (size_t I = 0; I < JokerSlots.size(); ++I)
+		{
+			if (!JokerSlots[I].Spawned && JokerSlots[I].JokerId == PreferId) { Idx = static_cast<int>(I); break; }
+		}
+		for (size_t I = 0; I < JokerSlots.size() && Idx < 0; ++I)
 		{
 			if (!JokerSlots[I].Spawned) { Idx = static_cast<int>(I); break; }
 		}

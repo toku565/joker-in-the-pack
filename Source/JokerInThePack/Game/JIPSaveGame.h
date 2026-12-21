@@ -77,7 +77,7 @@ struct FJIPOptions
 	UPROPERTY() int32 WindowMode = 0;        // 0=ウィンドウ 1=ボーダーレス全画面 2=全画面
 	UPROPERTY() int32 ResolutionIndex = 2;   // JIPOptions::Resolutions の番号
 	UPROPERTY() float ResolutionScale = 100.f; // 描画解像度の割合 (%)
-	UPROPERTY() bool bVSync = false;
+	UPROPERTY() bool bVSync = true;          // 初期値は ON (OFF だと fps は高くても画面の書き換えと合わず、動きがガタついて見える)
 	UPROPERTY() int32 FpsLimitIndex = 0;     // JIPOptions::FpsLimits の番号 (0 = 無制限)
 
 	// ---- 色合い ----
@@ -113,7 +113,7 @@ class JOKERINTHEPACK_API UJIPSaveGame : public USaveGame
 	GENERATED_BODY()
 
 public:
-	UPROPERTY() int32 SaveVersion = 1;
+	UPROPERTY() int32 SaveVersion = 2;   // 2: 垂直同期の初期値を ON にした (古いセーブも1回だけ ON にする)
 
 	// キー: "Casino/Normal"
 	UPROPERTY() TMap<FString, FJIPRecord> Records;

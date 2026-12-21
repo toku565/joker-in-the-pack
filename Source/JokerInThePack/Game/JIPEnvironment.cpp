@@ -173,7 +173,8 @@ int32 AJIPEnvironment::FindJokerScreenUnderRay(const FVector& Origin, const FVec
 	const FVector End = Origin + Dir.GetSafeNormal() * MaxDist;
 	for (int32 I = 0; I < Cabinets.Num() && I < JokerOrder.Num(); ++I)
 	{
-		const FBox Screen = FBox::BuildAABB(Cabinets[I] + FVector(-26.f, 0.f, 0.f), FVector(18.f, 32.f, 26.f));
+		// 台の正面ぜんたい (幅 84cm・床から 186cm まで)。画面のくぼみだけだと小さくて、台を狙っても外れていた
+		const FBox Screen = FBox::BuildAABB(Cabinets[I] + FVector(-28.f, 0.f, -22.f), FVector(20.f, 42.f, 88.f));
 		FVector HitLoc, HitNormal;
 		float HitTime = 0.f;
 		if (FMath::LineExtentBoxIntersection(Screen, Origin, End, FVector::ZeroVector, HitLoc, HitNormal, HitTime))

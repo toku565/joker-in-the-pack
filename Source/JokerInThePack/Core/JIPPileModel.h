@@ -118,8 +118,9 @@ namespace jip
 		const std::vector<JokerSlot>& Jokers() const { return JokerSlots; }
 		// 山から出たジョーカーを、山の中のランダムな場所 (表面すぐは避けて、中ほど) へ埋め直す。ロストはさせない。成功したら true
 		bool ReburyJoker(int JokerId, uint64_t Seed);
-		// テスト用: まだ出ていないジョーカーを1枚、このセルの一番上から取り出す (元の場所からは消える)。取り出せたら true
-		bool SurfaceJoker(int Cell, Card& Out);
+		// まだ出ていないジョーカーを1枚、このセルの一番上から取り出す (元の場所からは消える)。取り出せたら true
+		// PreferId: このジョーカーがまだ出ていなければ、それを選ぶ (無ければ、まだ出ていないどれか)
+		bool SurfaceJoker(int Cell, Card& Out, int PreferId = -1);
 
 		// 変更されたセル (メッシュ更新用)。呼ぶとクリアされる
 		void ConsumeDirtyCells(std::vector<int>& Out);

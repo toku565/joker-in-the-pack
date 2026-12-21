@@ -233,8 +233,24 @@ void AJIPCharacter::Tick(float DeltaSeconds)
 	if (!FMath::IsNearlyEqual(CameraZ, TargetZ, 0.01f))
 	{
 		CameraZ = FMath::FInterpTo(CameraZ, TargetZ, DeltaSeconds, CrouchCameraSpeed);
-		Camera->SetRelativeLocation(FVector(0.f, 0.f, CameraZ));
 	}
+	// 床のカードや山の段差を上り下りすると、体は1フレームで数cm跳ねる。視点はその差を残して、なめらかに追いつかせる
+	{
+		const UCharacterMovementComponent* Move = GetCharacterMovement();
+		const bool bOnGround = Move && Move->IsMovingOnGround();
+		const double Z = GetActorLocation().Z;
+		if (bOnGround && bLastOnGround)
+		{
+			const float Dz = static_cast<float>(Z - LastGroundZ);
+			if (FMath::Abs(Dz) > 0.3f && FMath::Abs(Dz) < 40.f) { StepOffsetZ = FMath::Clamp(StepOffsetZ - Dz, -24.f, 24.f); }
+		}
+		else { StepOffsetZ = 0.f; }
+		LastGroundZ = Z;
+		bLastOnGround = bOnGround;
+		StepOffsetZ = FMath::FInterpTo(StepOffsetZ, 0.f, DeltaSeconds, 12.f);
+		if (FMath::Abs(StepOffsetZ) < 0.01f) { StepOffsetZ = 0.f; }
+	}
+	Camera->SetRelativeLocation(FVector(0.f, 0.f, CameraZ + StepOffsetZ));
 
 	// 開放していない枠を持っていたら素手に戻す (ランのやり直しなど)。スコップを買ったら見た目も変える
 	if (!IsHotbarSlotAvailable(HotbarSlot)) { HotbarSlot = 0; }
@@ -321,14 +337,16 @@ void AJIPCharacter::OnStartCrouch(float HalfHeightAdjust, float ScaledHalfHeight
 	Super::OnStartCrouch(HalfHeightAdjust, ScaledHalfHeightAdjust);
 	// カプセルが縮んで中心が下がった分、カメラを持ち上げて一瞬で落ちないようにする (あとは Tick でゆっくり下げる)
 	CameraZ += ScaledHalfHeightAdjust;
-	Camera->SetRelativeLocation(FVector(0.f, 0.f, CameraZ));
+	LastGroundZ = GetActorLocation().Z;   // しゃがみでカプセルが下がった分は、段差として数えない
+	Camera->SetRelativeLocation(FVector(0.f, 0.f, CameraZ + StepOffsetZ));
 }
 
 void AJIPCharacter::OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust)
 {
 	Super::OnEndCrouch(HalfHeightAdjust, ScaledHalfHeightAdjust);
 	CameraZ -= ScaledHalfHeightAdjust;
-	Camera->SetRelativeLocation(FVector(0.f, 0.f, CameraZ));
+	LastGroundZ = GetActorLocation().Z;
+	Camera->SetRelativeLocation(FVector(0.f, 0.f, CameraZ + StepOffsetZ));
 }
 
 void AJIPCharacter::SetCrouchHeld(bool bHeld)
@@ -516,7 +534,9 @@ void AJIPCharacter::SelectHotbar(int32 Slot)
 	Slot = FMath::Clamp(Slot, 0, HotbarSlots - 1);
 	if (!IsHotbarSlotAvailable(Slot)) { return; } // まだ開放していない道具
 	if (Slot == SlotBuild && HotbarSlot == SlotBuild) { CycleBuildChoice(); return; } // 建設中にもう一度 5 を押すと、置く装置が切り替わる
+	if (Slot != HotbarSlot) { EndConveyorChain(false); CancelMove(false); }
 	HotbarSlot = Slot;
+	if (AJIPGameMode* GM = GetGM()) { GM->ClearNewToolSlot(Slot); }   // 新しく使えるようになった道具を持ったら、ホットバーの光を消す
 	UpdateLeftHandVisibility();
 }
 
@@ -542,19 +562,113 @@ void AJIPCharacter::UpdateLeftHandVisibility()
 bool AJIPCharacter::GetBuildChoice(jip::EMachine& Out) const
 {
 	const AJIPGameMode* GM = GetGM();
-	if (!GM) { return false; }
+	if (!GM || BuildTool != EBuildTool::Place) { return false; }
 	const TArray<jip::EMachine> List = GM->GetBuildableMachines();
 	if (List.Num() == 0) { return false; }
 	Out = List[((BuildChoice % List.Num()) + List.Num()) % List.Num()];
 	return true;
 }
 
-void AJIPCharacter::CycleBuildChoice()
+bool AJIPCharacter::GetPlacingKind(jip::EMachine& Out, float& OutLengthCm) const
+{
+	OutLengthCm = GetConveyorLengthCm();
+	if (BuildTool == EBuildTool::Move)
+	{
+		const AJIPMachine* M = MovingMachine.Get();
+		if (!M) { return false; }
+		Out = M->GetKind();
+		if (const AJIPConveyor* Cv = Cast<AJIPConveyor>(M)) { OutLengthCm = Cv->GetLengthCm(); }
+		return true;
+	}
+	return GetBuildChoice(Out);
+}
+
+// 一覧の並び: 開放した装置 (0..N-1) → 移動 (N) → 撤去 (N+1)
+void AJIPCharacter::CycleBuildChoice(int32 Dir)
 {
 	const AJIPGameMode* GM = GetGM();
 	if (!GM || HotbarSlot != SlotBuild) { return; }
 	const int32 N = GM->GetBuildableMachines().Num();
-	if (N > 0) { BuildChoice = (BuildChoice + 1) % N; bYawLocked = false; JIPAudio::Play(this, EJIPSound::UIMove, 0.5f); }
+	if (N <= 0) { return; }
+	const int32 Total = N + 2;
+	int32 Pos = BuildTool == EBuildTool::Move ? N : BuildTool == EBuildTool::Demolish ? N + 1 : ((BuildChoice % N) + N) % N;
+	Pos = ((Pos + Dir) % Total + Total) % Total;
+	EndConveyorChain(false);
+	CancelMove(false);
+	if (Pos < N) { BuildTool = EBuildTool::Place; BuildChoice = Pos; }
+	else { BuildTool = Pos == N ? EBuildTool::Move : EBuildTool::Demolish; }
+	bYawLocked = false;
+	LastBuildCheck = -10.0;
+	JIPAudio::Play(this, EJIPSound::UIMove, 0.5f);
+}
+
+void AJIPCharacter::WheelBuild(int32 Dir)
+{
+	const AJIPGameMode* GM = GetGM();
+	if (!GM || HotbarSlot != SlotBuild) { CycleHotbar(Dir); return; }
+	const int32 N = GM->GetBuildableMachines().Num();
+	const int32 Pos = BuildTool == EBuildTool::Move ? N : BuildTool == EBuildTool::Demolish ? N + 1 : FMath::Clamp(((BuildChoice % FMath::Max(N, 1)) + FMath::Max(N, 1)) % FMath::Max(N, 1), 0, N);
+	// 一覧の端を越えたら、となりの道具へ (建設から抜けられるように)
+	if (N <= 0 || (Dir < 0 && Pos == 0) || (Dir > 0 && Pos == N + 1)) { CycleHotbar(Dir); return; }
+	CycleBuildChoice(Dir);
+}
+
+void AJIPCharacter::CancelMove(bool bSound)
+{
+	const bool bHad = MovingMachine.IsValid();
+	MovingMachine.Reset();
+	if (!bHad) { return; }
+	bYawLocked = false;
+	LastBuildCheck = -10.0;
+	if (bSound) { JIPAudio::Play(this, EJIPSound::UIMove, 0.5f, 0.8f); }
+}
+
+// 移動: 照準を向けた装置を持ち上げる (置き直すまで、元の場所で動き続ける)
+void AJIPCharacter::MoveAimed()
+{
+	AJIPGameMode* GM = GetGM();
+	if (!GM) { return; }
+	if (!AimedMachine)
+	{
+		JIPAudio::Play(this, EJIPSound::Error, 0.5f);
+		GM->AddToast(jip::IsJapanese() ? TEXT("移動する装置に照準を向けよう") : TEXT("Aim at the machine you want to move."), FLinearColor(1.f, 0.6f, 0.4f), 2.f);
+		return;
+	}
+	MovingMachine = AimedMachine;
+	bYawLocked = true;
+	LockedYaw = static_cast<float>(AimedMachine->GetActorRotation().Yaw);
+	BuildYaw = LockedYaw;
+	LastBuildCheck = -10.0;
+	JIPAudio::Play(this, EJIPSound::UIMove, 0.6f, 1.15f);
+}
+
+bool AJIPCharacter::IsConveyorSelected() const
+{
+	jip::EMachine Kind;
+	return HotbarSlot == SlotBuild && GetBuildChoice(Kind) && Kind == jip::EMachine::Conveyor;
+}
+
+void AJIPCharacter::EndConveyorChain(bool bSound)
+{
+	if (!bConvChain) { return; }
+	bConvChain = false;
+	bConvHasPrevYaw = false;
+	LastBuildCheck = -10.0;
+	if (bSound) { JIPAudio::Play(this, EJIPSound::UIMove, 0.5f, 0.8f); }
+}
+
+void AJIPCharacter::ToggleConveyorSnap()
+{
+	const bool bMovingBelt = BuildTool == EBuildTool::Move && Cast<AJIPConveyor>(MovingMachine.Get()) != nullptr;
+	if (!IsConveyorSelected() && !bMovingBelt) { return; }
+	bConvSnap = !bConvSnap;
+	LastBuildCheck = -10.0;
+	JIPAudio::Play(this, EJIPSound::UIMove, 0.5f, bConvSnap ? 1.2f : 0.85f);
+	if (AJIPGameMode* GM = GetGM())
+	{
+		GM->AddToast(jip::IsJapanese() ? (bConvSnap ? TEXT("コンベアの吸着: ON (接続部にくっつく・45度刻み)") : TEXT("コンベアの吸着: OFF (自由に置ける)"))
+			: (bConvSnap ? TEXT("Conveyor snap: ON (sticks to ports, 45-degree steps)") : TEXT("Conveyor snap: OFF (free placement)")), FLinearColor(0.7f, 0.92f, 1.f), 2.f);
+	}
 }
 
 // 照準の線に一番近い装置 (装置の上を通る線は床には当たらず奥の床に当たるので、中心との距離で選ぶ)。建設中でなくても調べる
@@ -599,18 +713,20 @@ void AJIPCharacter::UpdateRangeRing()
 {
 	AJIPGameMode* GM = GetGM();
 	if (!GM) { return; }
-	jip::EMachine Kind;
-	if (HotbarSlot == SlotBuild && bHasBuildLoc && GetBuildChoice(Kind) && Kind == jip::EMachine::Collector)
+	jip::EMachine Kind = jip::EMachine::Generator;
+	float PlacingLen = 0.f;
+	const bool bPlacing = HotbarSlot == SlotBuild && bHasBuildLoc && GetPlacingKind(Kind, PlacingLen);
+	if (bPlacing && Kind == jip::EMachine::Collector)
 	{
 		GM->ShowRangeRing(BuildLoc + FVector(0.f, 0.f, 1.f), jip::CollectorRadiusCm(GM->GetSkills().Level(jip::ESkill::CollectorRange)), false);
 		return;
 	}
-	if (HotbarSlot == SlotBuild && bHasBuildLoc && GetBuildChoice(Kind) && Kind == jip::EMachine::Generator)
+	if (bPlacing && Kind == jip::EMachine::Generator)
 	{
 		GM->ShowRangeRing(BuildLoc + FVector(0.f, 0.f, 1.f), jip::PowerRadiusCm, true);   // 電力の届く範囲 (黄)
 		return;
 	}
-	if (HotbarSlot == SlotBuild && bHasBuildLoc && GetBuildChoice(Kind) && Kind == jip::EMachine::DroneBase)
+	if (bPlacing && Kind == jip::EMachine::DroneBase)
 	{
 		GM->ShowRangeRing(BuildLoc + FVector(0.f, 0.f, 1.f), jip::DroneRangeCm(GM->GetSkills().Level(jip::ESkill::DroneRange)), false);
 		return;
@@ -638,12 +754,15 @@ void AJIPCharacter::UpdateBuildPreview()
 	AJIPGameMode* GM = GetGM();
 	AJIPCardField* Field = GetField();
 	jip::EMachine Kind;
-	if (!GM || !Field || HotbarSlot != SlotBuild || GM->GetPhase() != EJIPPhase::Playing || !GetBuildChoice(Kind))
+	float PlaceLen = GetConveyorLengthCm();
+	if (BuildTool == EBuildTool::Move && MovingMachine.IsStale()) { MovingMachine.Reset(); }
+	if (!GM || !Field || HotbarSlot != SlotBuild || GM->GetPhase() != EJIPPhase::Playing || !GetPlacingKind(Kind, PlaceLen))
 	{
 		if (GM) { GM->HideBuildGhost(); }
 		bBuildLocValid = false;
 		bHasBuildLoc = false;
 		bYawLocked = false;
+		bConvChain = false;
 		return;
 	}
 	FVector Hit;
@@ -657,6 +776,43 @@ void AJIPCharacter::UpdateBuildPreview()
 		return;
 	}
 	BuildLoc = FVector(Hit.X, Hit.Y, Field->GetGroundHeight(static_cast<float>(Hit.X), static_cast<float>(Hit.Y)));
+	if (AJIPMachine* Moving = MovingMachine.Get())
+	{
+		// 移動: 持ち上げた装置を照準の所へ。向きは元のまま (左クリック長押し + マウスで回す)。
+		// コンベアは真ん中を照準に合わせ、吸着が ON なら手前の端を近くの出口にくっつける
+		BuildYaw = bYawLocked ? LockedYaw : static_cast<float>(Moving->GetActorRotation().Yaw);
+		bHasBuildLoc = true;
+		bBuildNoPower = false;
+		if (Kind == jip::EMachine::Conveyor)
+		{
+			const FVector Fwd = FRotator(0.f, BuildYaw, 0.f).Vector();
+			FVector S = BuildLoc - Fwd * (PlaceLen * 0.5f);
+			S.Z = Field->GetPile().Config().FloorZ;
+			FVector P;
+			if (bConvSnap && GM->FindConveyorSnap(S, true, S, P, Moving)) { S = FVector(P.X, P.Y, S.Z); }
+			BuildLoc = S;
+		}
+		else
+		{
+			bBuildNoPower = Kind != jip::EMachine::Generator && !GM->IsInPowerRange(BuildLoc);
+		}
+		const double Now = GetWorld()->GetTimeSeconds();
+		if (Now - LastBuildCheck > 0.05)
+		{
+			LastBuildCheck = Now;
+			BuildReason.Reset();
+			bBuildLocValid = GM->CanBuildAt(Kind, BuildLoc, BuildYaw, BuildReason, PlaceLen, false, Moving);
+		}
+		GM->ShowBuildGhost(Kind, BuildLoc, BuildYaw, bBuildLocValid, PlaceLen);
+		return;
+	}
+	if (Kind == jip::EMachine::Conveyor)
+	{
+		bHasBuildLoc = true;
+		bBuildNoPower = false;
+		UpdateConveyorPreview(GM, Field);
+		return;
+	}
 	// 装置の正面がこちらを向く。コンベアだけは、見ている向きへのびる
 	BuildYaw = bYawLocked ? LockedYaw : GetControlRotation().Yaw + (Kind == jip::EMachine::Conveyor ? 0.f : 180.f);
 	bBuildNoPower = Kind != jip::EMachine::Generator && Kind != jip::EMachine::Conveyor && !GM->IsInPowerRange(BuildLoc);
@@ -672,14 +828,122 @@ void AJIPCharacter::UpdateBuildPreview()
 	GM->ShowBuildGhost(Kind, BuildLoc, BuildYaw, bBuildLocValid, GetConveyorLengthCm());
 }
 
+void AJIPCharacter::UpdateConveyorPreview(AJIPGameMode* GM, AJIPCardField* Field)
+{
+	const float FloorZ = Field->GetPile().Config().FloorZ;
+	const FVector Aim(BuildLoc.X, BuildLoc.Y, FloorZ);
+	const double Now = GetWorld()->GetTimeSeconds();
+	const bool bCheck = Now - LastBuildCheck > 0.05;
+	if (!bConvChain)
+	{
+		// 始点を選ぶ: 吸着が ON なら、近くの出口 (回収機・ドローン基地・仕分け機の OUT・コンベアの奥の端) にくっつく
+		FVector P = Aim;
+		bConvStartSnap = bConvSnap && GM->FindConveyorSnap(Aim, true, Aim, P);
+		P.Z = FloorZ;
+		ConvStartCandidate = P;
+		if (bCheck)
+		{
+			LastBuildCheck = Now;
+			BuildReason.Reset();
+			bBuildLocValid = GM->CanStartConveyorAt(P, BuildReason);
+		}
+		ConvRunLen = 0.f;
+		ConvRunCost = 0;
+		GM->ShowConveyorGhost(P, nullptr, bBuildLocValid, bConvStartSnap, false);
+		return;
+	}
+	// 終点を選ぶ: 吸着が ON なら、近くの入口 (仕分け機の IN・コンベアの手前の端・納品ボックス) にくっつく。無ければ向きを45度刻みにする
+	FVector E = Aim;
+	bConvEndSnap = bConvSnap && GM->FindConveyorSnap(Aim, false, ConvStart, E);
+	if (bConvSnap && !bConvEndSnap)
+	{
+		const FVector2D D(Aim.X - ConvStart.X, Aim.Y - ConvStart.Y);
+		const float Len = static_cast<float>(D.Size());
+		if (Len > 1.f)
+		{
+			const float Base = bConvHasPrevYaw ? ConvPrevYaw : 0.f;
+			float Yaw = FMath::RadiansToDegrees(FMath::Atan2(static_cast<float>(D.Y), static_cast<float>(D.X)));
+			Yaw = Base + FMath::RoundToFloat(FRotator::NormalizeAxis(Yaw - Base) / 45.f) * 45.f;
+			E = ConvStart + FRotator(0.f, Yaw, 0.f).Vector() * Len;
+		}
+	}
+	E.Z = FloorZ;
+	ConvEnd = E;
+	ConvRunLen = static_cast<float>(FVector::Dist2D(ConvStart, E));
+	if (bCheck)
+	{
+		LastBuildCheck = Now;
+		BuildReason.Reset();
+		bBuildLocValid = GM->CanBuildConveyorRun(ConvStart, E, BuildReason, ConvRunCost);
+	}
+	GM->ShowConveyorGhost(ConvStart, &E, bBuildLocValid, bConvStartSnap, bConvEndSnap);
+}
+
 void AJIPCharacter::PlaceMachine()
 {
 	AJIPGameMode* GM = GetGM();
+	if (!GM) { return; }
+	// 撤去: 照準を向けた装置を撤去する
+	if (BuildTool == EBuildTool::Demolish)
+	{
+		if (AimedMachine) { DemolishAimed(); }
+		else
+		{
+			JIPAudio::Play(this, EJIPSound::Error, 0.5f);
+			GM->AddToast(jip::IsJapanese() ? TEXT("撤去する装置に照準を向けよう") : TEXT("Aim at the machine you want to remove."), FLinearColor(1.f, 0.6f, 0.4f), 2.f);
+		}
+		return;
+	}
+	// 移動: 1回目で持ち上げ、2回目でそこへ置き直す
+	if (BuildTool == EBuildTool::Move)
+	{
+		AJIPMachine* Moving = MovingMachine.Get();
+		if (!Moving) { MoveAimed(); return; }
+		if (!bHasBuildLoc) { JIPAudio::Play(this, EJIPSound::Error, 0.5f); return; }
+		if (GM->TryMoveMachine(Moving, BuildLoc, BuildYaw))
+		{
+			MovingMachine.Reset();
+			bYawLocked = false;
+		}
+		LastBuildCheck = -10.0;
+		return;
+	}
 	jip::EMachine Kind;
-	if (!GM || !GetBuildChoice(Kind)) { return; }
+	if (!GetBuildChoice(Kind)) { return; }
 	if (!bHasBuildLoc)
 	{
 		JIPAudio::Play(this, EJIPSound::Error, 0.5f);
+		return;
+	}
+	if (Kind == jip::EMachine::Conveyor)
+	{
+		if (!bConvChain)
+		{
+			// 1回目の右クリック: 始点を決める (まだ置かない・お金もかからない)
+			if (!bBuildLocValid)
+			{
+				JIPAudio::Play(this, EJIPSound::Error, 0.5f);
+				if (!BuildReason.IsEmpty()) { GM->AddToast(BuildReason, FLinearColor(1.f, 0.6f, 0.4f), 2.5f); }
+				return;
+			}
+			bConvChain = true;
+			bConvHasPrevYaw = false;
+			ConvStart = ConvStartCandidate;
+			JIPAudio::Play(this, EJIPSound::UIMove, 0.6f, 1.15f);
+			LastBuildCheck = -10.0;
+			return;
+		}
+		// 2回目からの右クリック: 終点まで置いて、そこから続ける (入口にくっついたら、そこで終わる)
+		const FVector From = ConvStart;
+		if (GM->TryBuildConveyorRun(From, ConvEnd))
+		{
+			ConvPrevYaw = FMath::RadiansToDegrees(FMath::Atan2(static_cast<float>(ConvEnd.Y - From.Y), static_cast<float>(ConvEnd.X - From.X)));
+			bConvHasPrevYaw = true;
+			ConvStart = ConvEnd;
+			bConvStartSnap = true;
+			if (bConvEndSnap) { EndConveyorChain(false); }
+		}
+		LastBuildCheck = -10.0;
 		return;
 	}
 	GM->TryBuildMachine(Kind, BuildLoc, BuildYaw, GetConveyorLengthCm());   // 置けなければ理由をトーストで出す
@@ -690,15 +954,6 @@ void AJIPCharacter::ToggleAimedMachine()
 {
 	AJIPGameMode* GM = GetGM();
 	if (GM && AimedMachine) { GM->ToggleMachineEnabled(AimedMachine); }
-}
-
-void AJIPCharacter::CycleConveyorLength()
-{
-	jip::EMachine Kind;
-	if (HotbarSlot != SlotBuild || !GetBuildChoice(Kind) || Kind != jip::EMachine::Conveyor) { return; }
-	BuildConveyorThirds = BuildConveyorThirds % 3 + 1;
-	LastBuildCheck = -10.0;
-	JIPAudio::Play(this, EJIPSound::UIMove, 0.5f);
 }
 
 void AJIPCharacter::RotateBuildBy(float DeltaDegrees)
@@ -713,7 +968,9 @@ void AJIPCharacter::RotateBuildBy(float DeltaDegrees)
 void AJIPCharacter::DemolishAimed()
 {
 	AJIPGameMode* GM = GetGM();
-	if (!GM || HotbarSlot != SlotBuild || !AimedMachine) { return; }
+	if (!GM || HotbarSlot != SlotBuild) { return; }
+	if (MovingMachine.IsValid()) { CancelMove(); return; }   // 移動中の V は「やめる」
+	if (!AimedMachine) { return; }
 	GM->TryDemolish(AimedMachine);
 	AimedMachine = nullptr;
 }

@@ -29,8 +29,8 @@ namespace jip
 
 	const MachineDef& GetMachineDef(EMachine Id);
 
-	// 同じ種類の機械を n 台持っているとき、次の1台の建設費の倍率 (台数が増えるほど高くなる。コンベアはゆるやか)
-	inline double MachineCostGrowth(EMachine Id) { return Id == EMachine::Conveyor ? 1.03 : 1.15; }
+	// 同じ種類の機械を n 台持っているとき、次の1台の建設費の倍率 (台数が増えるほど高くなる。コンベアは長さで払うので、上がらない)
+	inline double MachineCostGrowth(EMachine Id) { return Id == EMachine::Conveyor ? 1.0 : 1.15; }
 	int64_t MachineCostCents(EMachine Id, int Owned, float ConveyorLengthCmArg);
 
 	// ---- 電力 ----
@@ -81,7 +81,8 @@ namespace jip
 	PowerResult SolvePower(const std::vector<PowerNode>& Nodes, float RadiusCm = PowerRadiusCm);
 
 	// ---- コンベア (電力は要らない) ----
-	constexpr float ConveyorLengthCm = 300.f;      // 最大の長さ。1/3 (100cm)・2/3 (200cm)・3/3 (300cm) から選ぶ。LvUPで最大を伸ばす予定
+	constexpr float ConveyorLengthCm = 300.f;      // 1本の最大の長さ。置くときは始点と終点を選び、長い区間は 300cm 以下の本数に分けて置く
+	constexpr float ConveyorMinLengthCm = 60.f;    // 1本の最小の長さ
 	// 長さ (1〜3 = 1/3〜3/3) を cm に。範囲外は丸める
 	inline float ConveyorLengthForThirds(int Thirds)
 	{
@@ -90,7 +91,7 @@ namespace jip
 	}
 	// カードが運ばれる距離 (両端の接続部のぶんを引く)
 	inline float ConveyorTravelCm(float LengthCm) { return LengthCm - 20.f; }
-	// 建設費: 最大の長さが $50、短いほど安い
+	// 建設費: 長さ 1m あたり $10 (300cm で $30)
 	inline int64_t ConveyorCostCents(float LengthCm) { return static_cast<int64_t>(3000.0 * static_cast<double>(LengthCm) / static_cast<double>(ConveyorLengthCm) + 0.5); }
 	constexpr float ConnectorLinkCm = 45.f;        // 接続部の中心どうしがこの距離以内 (= 接続部が重なっている) ならつながる
 	constexpr float ConveyorSpacingCm = 9.f;        // 載せるカードの間隔 (1秒に約15枚)

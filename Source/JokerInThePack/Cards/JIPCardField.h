@@ -56,6 +56,8 @@ struct FJIPLiveCard
 	// 前回描画に渡した位置 (動きベクトル用)
 	FVector3f PrevPos = FVector3f::ZeroVector;
 	FQuat4f PrevRot = FQuat4f::Identity;
+	// 診断用: 1 = 表面を埋めるために置いたカード, 2 = 一度でも動いた (飛ばされた・投げた) カード
+	uint8 Origin = 0;
 };
 
 // 表面の被覆計算用: カード1枚を真上から見た形 (平行四辺形) と、かかる小区画の範囲
@@ -172,7 +174,10 @@ public:
 	void SetObstacles(const TArray<FJIPObstacle>& InObstacles) { Obstacles = InObstacles; }
 	// 半径 Radius の中が床だけ (山のカードも地上のカードも無い) か
 	// BoundsMargin: 部屋の壁からこの距離 (cm) までは置ける。省略 (負) なら Radius。壁との細かい確認は呼び出し側で行う
-	bool IsAreaBare(const FVector& Center, float Radius, float BoundsMargin = -1.f) const;
+	// bCheckLoose = false なら、地上に散らかったカードは数えない (山だけを見る)
+	bool IsAreaBare(const FVector& Center, float Radius, float BoundsMargin = -1.f, bool bCheckLoose = true) const;
+	// 装置を置く所に散らかった地上のカードを、半径 Radius の外へよける
+	void ClearLooseCards(const FVector& Center, float Radius);
 	// Center の周り Radius の中で、カードがいちばん集まっている所 (地上のカードが無ければ山のいちばん高い所)。無ければ false
 	bool FindCollectPoint(const FVector& Center, float Radius, FVector& OutPoint) const;
 	// 確認用: 範囲内の生きているカードの数・起きている数・床からの高さの最大 / 中心からの距離の最小と最大
@@ -210,6 +215,12 @@ public:
 	bool ReburyJoker(int32 JokerId);
 	// テスト用: まだ出ていないジョーカーを1枚、プレイヤーの前方の山の表面に出す。出した位置を OutPos に返す
 	bool DropTestJoker(const FVector& From, const FVector2D& Dir, FVector& OutPos);
+	// From から Dir の向きにある山の表面に、ジョーカーを1枚表向きで出す。PreferId のジョーカーがまだ出ていなければそれを出す
+	bool DropJokerOnPile(const FVector& From, const FVector2D& Dir, int32 PreferId, FVector& OutPos);
+	// 地上に本物のジョーカーが転がっているか
+	bool HasLiveJoker() const;
+	// 地上の本物のジョーカーの位置 (最初の1枚)
+	bool FindLiveJoker(FVector& OutPos) const;
 
 	// まだ見つかっていないジョーカーのうち一番近いもの (山の中・地上の両方)
 	bool FindNearestJoker(const FVector& From, float MaxDist, FVector& OutPos, float& OutDist) const;
@@ -229,6 +240,8 @@ public:
 	int32 GetCoverCulledCards() const { return CoverRemovedTotal; }
 	// 地上のカードを種類別に数えた文字列 (計測用): 動いている / 表面 / 表面の下 (予備) / 積もっている / 床の上
 	FString DebugClassifyLive() const;
+	// 重なったカードの組を数える (計測用): 向きがほぼ同じで面が重なっている組のうち、面どうしの間がほとんどない (ちらつく) 組
+	FString DebugOverlapStats(const FVector& Center, float Radius, int32* OutCoplanar = nullptr) const;
 	// 地上のカードの上限。超えたらカードを描く距離を自動で縮めて、山に戻す (少なくなったら少しずつ戻す)
 	void SetCardBudget(int32 MaxCards) { LiveBudget = FMath::Max(5000, MaxCards); }
 	float GetRangeScale() const { return RangeScale; }
@@ -407,7 +420,12 @@ protected:
 	TObjectPtr<UInstancedStaticMeshComponent> ShadowInstances;
 
 	UPROPERTY(VisibleAnywhere)
-	TObjectPtr<UProceduralMeshComponent> PileMesh;
+	TObjectPtr<UProceduralMeshComponent> PileMesh;   // ブロックの親 (高さの位置合わせ用。これ自体には形を持たせない)
+
+	// 山の塊は 32x32 セルのブロックごとに別のコンポーネントにする。
+	// 1つのコンポーネントにまとめると、一部を作り直すたびに山全体の当たり判定 (2億枚で約6万三角形、50〜60ms) を作り直して、カクついていた
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UProceduralMeshComponent>> PileChunks;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UStaticMesh> CardMesh;
@@ -446,7 +464,7 @@ private:
 	TArray<int32> GridPrev;  // 双方向リスト (カードがセルをまたいだときだけ付け替える。毎ステップ全カードで作り直さない)
 	TArray<int32> CardCell;  // 各カードが今入っているセル
 
-	// ---- 山の塊のメッシュ (32x32 セルごとのセクション。細かくすると当たり判定の再構築が増えて逆に遅い) ----
+	// ---- 山の塊のメッシュ (32x32 セルごとのブロック。ブロックごとに別のコンポーネントで、当たり判定もブロックごとに作り直す) ----
 	static constexpr int32 ChunkCells = 32;
 	int32 ChunksX = 0;
 	int32 ChunksY = 0;
@@ -460,6 +478,19 @@ private:
 	void GridEnsure();
 	void GridLink(int32 I);
 	void GridUnlink(int32 I);
+	// 止まったカードが、止まっている他のカードと同じ高さで重なっていたら、上に乗せ直す (重なった所がちらつかないように)
+	void SettleOnSleep(int32 I, int32 Depth = 0);
+	// 表面に置くカードが、近くの止まっているカードと面どうしで交わらないように、上下にずらす量 (Z, cm) を求める
+	// bUnder: 相手の下にもぐらせる (下へずらす) / false: 相手の上に乗せる (上へずらす)。重なる相手が無ければ 0
+	float ShellClearance(const FVector3f& Pos, const FQuat4f& Rot, bool bUnder, int32 Skip = INDEX_NONE) const;
+	bool bShellClearFix = true;
+	int32 ShellUnderKept = 0;
+	// 小区画ごとに「交わらずに置けなかったので、この時刻まで試し直さない」
+	TArray<float> ShellNoRoomUntil;
+	double ShellClockBase = FPlatformTime::Seconds();
+	int32 ShellRejected = 0; // 診断: 交わらずに置けなかった枚数
+	bool bOverlapFix = true;   // 重なったカードのちらつき止め (十字の重なりの判定・同じ高さなら上に乗る・止まるときに乗せ直す)。-JIPNoOverlapFix で切って比べられる
+	TArray<int32> SettledMoved;   // SettleOnSleep で持ち上げた、止まっているカード (次の描画で位置を直す)
 public:
 	// 近傍グリッドの整合性検査。食い違いの数を返す (0 なら正常)
 	int32 GridValidate() const;
@@ -574,6 +605,8 @@ private:
 	float ShadowTimer = 0.f;
 	// 影を落とすカードの組み直しの間隔 (秒)。短いと GPU の影のページが毎回作り直される
 	float ShadowUpdateInterval = 0.2f;
+	float ShadowProxyScale = 1.f;   // 影を落とすカードの写しの大きさ (縦横)
+	float ShadowProxyLift = 0.f;    // 影を落とすカードの写しを、面の向きにずらす量 (cm)
 	FVector LastShadowFocus = FVector(1.0e9);
 	int32 ShadowCount = 0;
 	void UpdateShadowCasters(float DeltaSeconds);

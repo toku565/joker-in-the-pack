@@ -72,7 +72,7 @@ FString JIPInput::ActionName(EJIPAction A, bool bJa)
 		{ TEXT("Jump"), TEXT("ジャンプ") }, { TEXT("Sprint"), TEXT("ダッシュ") }, { TEXT("Crouch"), TEXT("しゃがむ") },
 		{ TEXT("Pick up a card"), TEXT("カードを拾う") }, { TEXT("Flip a card"), TEXT("カードをめくる") },
 		{ TEXT("Use machines / Discard Tray"), TEXT("装置・納品ボックスを操作") }, { TEXT("Machine power ON/OFF"), TEXT("装置の電源 ON/OFF") },
-		{ TEXT("Remove a machine"), TEXT("装置を撤去") }, { TEXT("Conveyor length"), TEXT("コンベアの長さ") }, { TEXT("Next machine (build)"), TEXT("装置の切り替え (建設)") },
+		{ TEXT("Remove a machine"), TEXT("装置を撤去") }, { TEXT("Conveyor snap ON/OFF"), TEXT("コンベアの吸着 ON/OFF") }, { TEXT("Next machine (build)"), TEXT("装置の切り替え (建設)") },
 		{ TEXT("Skill tree"), TEXT("スキルツリー") }, { TEXT("Joker codex"), TEXT("ジョーカー図鑑") }, { TEXT("Options"), TEXT("オプション") },
 		{ TEXT("Pause"), TEXT("一時停止") }, { TEXT("Command list"), TEXT("コマンド一覧の表示切り替え") },
 		{ TEXT("Hotbar slot 1"), TEXT("ホットバー 1") }, { TEXT("Hotbar slot 2"), TEXT("ホットバー 2") }, { TEXT("Hotbar slot 3"), TEXT("ホットバー 3") },

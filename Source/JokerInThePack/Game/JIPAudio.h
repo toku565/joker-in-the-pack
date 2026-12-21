@@ -44,6 +44,10 @@ namespace JIPAudio
 	float AmbientGain();
 	// BGM と環境音 (ループ)。毎フレーム呼ぶ。TitleMusicLevel / GameMusicLevel / AmbientLevel = 0..1 の目標 (なめらかに近づく。設定の音量はここで掛ける)
 	void TickBackground(const UObject* WorldContext, float DeltaSeconds, float TitleMusicLevel, float GameMusicLevel, float AmbientLevel);
+	// ゲーム中の BGM は何曲かを順に流す (1曲終わると少し間をあけて次へ)。いまの曲の番号 (0..)。鳴らしていなければ -1
+	int32 GetGameMusicTrack();
+	// 自動テスト用: いまの曲を終わったことにする (間をあけて次の曲へ)
+	void SkipGameMusicTrack();
 	// 読み込めた効果音の数 (自動テストの確認用)
 	int32 CountAvailable();
 }

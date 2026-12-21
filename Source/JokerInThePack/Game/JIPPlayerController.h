@@ -42,5 +42,6 @@ private:
 	bool bSprintToggled = false;
 	bool bCrouchToggled = false;
 	float PickRepeat = 0.f;
+	double InspectClickTime = -1.0;   // 建設中: スロットマシンを左クリックした時刻 (短く押して離したら拡大表示。長押しは回転)
 	float OptRepeat = 0.f; // オプション画面で左右キーを押し続けたときの連続入力
 };

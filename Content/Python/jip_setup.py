@@ -209,15 +209,16 @@ def import_sounds(raw_dir, force):
     if tasks:
         AT.import_asset_tasks(tasks)
         _log("imported %d sounds" % len(tasks))
-    # BGM と環境音はループ再生
-    for name in ("S_Music", "S_MusicTitle", "S_Ambient"):
+    # タイトルの曲と環境音はループ再生。ゲーム中の曲 (S_Music, S_Music2..) は1回ずつ流して、次の曲へ移る
+    loop = {"S_MusicTitle": True, "S_Ambient": True, "S_Music": False, "S_Music2": False, "S_Music3": False, "S_Music4": False}
+    for name, want in loop.items():
         path = dest + "/" + name
         if _exists(path):
             wave = EAL.load_asset(path)
-            if wave and not wave.get_editor_property("looping"):
-                wave.set_editor_property("looping", True)
+            if wave and bool(wave.get_editor_property("looping")) != want:
+                wave.set_editor_property("looping", want)
                 EAL.save_loaded_asset(wave)
-                _log("looping on " + name)
+                _log("looping %s %s" % ("on" if want else "off", name))
 
 
 def new_material(name, force):

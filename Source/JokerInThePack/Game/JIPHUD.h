@@ -134,12 +134,17 @@ private:
 	void DrawHotbarAndGauges();
 	void DrawStack();
 	void DrawBuildInfo();
+	void DrawMoveDemolishInfo();
+	float BuildListBottom = 0.f;   // 建設の一覧の下端 (コマンド一覧をその下に出す)
 	void DrawTrayInfo();
 	void DrawMissionCard();
 	// 文字の大きさの倍率 (ゲーム中の HUD は大きめ。メニュー画面は 1)
 	float TextBoost = 1.f;
 	void DrawCommandHelp();
 	void DrawJokerReveal();
+	void DrawHandReveal();
+	// ゲーム中の文字の後ろに、半透明の黒い帯を敷く (背景が明るくても読めるように)
+	bool bLabelBg = false;
 	void DrawLeftHand();
 	void DrawCrosshair();
 	void DrawToasts();

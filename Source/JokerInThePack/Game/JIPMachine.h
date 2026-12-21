@@ -16,6 +16,7 @@ class UStaticMeshComponent;
 class UProceduralMeshComponent;
 class UInstancedStaticMeshComponent;
 class UTextRenderComponent;
+struct FJIPConveyorSeg;
 
 /**
  * 建設して置く装置の共通の土台。電力の状態・操作 (Q)・HUD に出す文字を持つ。
@@ -235,10 +236,12 @@ public:
 
 	FVector GetStartPort() const;
 	FVector GetEndPort() const;
-	// 長さ (cm)。置くときに 1/3・2/3・3/3 から選ぶ (置いたあとは変えない)
+	// 長さ (cm)。60〜300。長い区間は何本かに分けて置く (置いたあとは変えない)
 	void SetLengthCm(float InLengthCm);
 	float GetLengthCm() const { return LengthCm; }
 	int32 NumItems() const { return Items.Num(); }
+	// 装置を動かしたあと、つなぎ先をすぐ調べ直す
+	void ForceRelink() { LinkTimer = 0.f; }
 
 private:
 	// ベルトの上のカード1枚。S は運ばれた距離 (cm、0 = 手前の端)。先頭 (奥にいるもの) が配列の先頭
@@ -253,6 +256,7 @@ private:
 	TWeakObjectPtr<AJIPMachine> Source;
 	TWeakObjectPtr<AJIPMachine> Sink;
 	bool bSinkIsTray = false;
+	int32 LinkVisual = -1;   // 両端の接続部の色 (bit0 = 手前がつながっている / bit1 = 奥がつながっている)
 	float LinkTimer = 0.f;
 	float StripePhase = 0.f;
 	float StripeSpeed = 0.f;
@@ -528,9 +532,16 @@ public:
 	void Show(jip::EMachine Kind, const FVector& Location, float YawDeg, bool bValid, float LengthCm = jip::ConveyorLengthCm);
 	// 床に半径 Radius の輪を出す。bPower = 電力範囲 (黄)、そうでなければ回収範囲 (水色)
 	void ShowRing(const FVector& Center, float Radius, bool bPower);
+	// コンベアの区間: 始点の印と、置く予定の何本かのコンベア (Segs が空なら始点の印だけ)。bSnap* = 接続部に吸着している (二重の輪)
+	void ShowConveyorRun(const FVector& Start, const TArray<FJIPConveyorSeg>& Segs, bool bValid, bool bSnapStart, bool bSnapEnd);
 	void Hide();
 
 private:
+	UPROPERTY(Transient) TArray<TObjectPtr<AJIPMachine>> RunPreviews;
+	TArray<bool> RunPreviewValid;
+	void HideRunPreviews(int32 From = 0);
+	AJIPMachine* SpawnPreviewActor(jip::EMachine Kind, const FTransform& T);
+	void ApplyGhostTo(AJIPMachine* Target, bool bValid);
 	// 置く場所の立体の見本 (本物の装置を、動かさず・当たり判定なしで、半透明の緑/赤で出す)
 	UPROPERTY(Transient) TObjectPtr<AJIPMachine> Preview;
 	jip::EMachine PreviewKind = jip::EMachine::Generator;

@@ -750,6 +750,19 @@ void AJIPConveyor::RefreshLinks()
 	{
 		bSinkIsTray = FVector::Dist2D(GM->GetTray()->GetDeliveryPoint(), EP) < 160.f;
 	}
+	// 両端の接続部の色: つながっていれば緑、つながっていなければ赤 (つないだつもりで離れているのに気づける)
+	const int32 Vis = (Source.IsValid() ? 1 : 0) | ((Sink.IsValid() || bSinkIsTray) ? 2 : 0);
+	if (Vis != LinkVisual)
+	{
+		LinkVisual = Vis;
+		auto PaintCollar = [this](UStaticMeshComponent* C, bool bOn)
+		{
+			Paint(C, bOn ? FLinearColor(0.08f, 0.6f, 0.15f) : FLinearColor(0.75f, 0.12f, 0.04f), 0.3f, 0.6f,
+				bOn ? FLinearColor(0.f, 0.5f, 0.08f) : FLinearColor(0.9f, 0.1f, 0.f));
+		};
+		PaintCollar(CollarStart, (Vis & 1) != 0);
+		PaintCollar(CollarEnd, (Vis & 2) != 0);
+	}
 }
 
 void AJIPConveyor::Tick(float DeltaSeconds)
@@ -891,9 +904,8 @@ FString AJIPConveyor::GetStatus() const
 	const AJIPGameMode* GM = GetGM();
 	const float Speed = jip::ConveyorSpeedCm(GM ? GM->GetSkills().Level(jip::ESkill::ConveyorSpeed) : 0) * (GM ? GM->GetBuffs().MachineSpeed : 1.f);
 	const FString OutName = bSinkIsTray ? MachineTr("delivery box", "納品ボックス") : MachineTr("linked", "つながっている");
-	const int32 Thirds = FMath::RoundToInt(LengthCm / (jip::ConveyorLengthCm / 3.f));
-	return jip::IsJapanese() ? FString::Printf(TEXT("コンベア %d/3  入口 %s   出口 %s   速さ %.0f枚/秒   運搬中 %d枚"), Thirds, bIn ? TEXT("つながっている") : TEXT("なし"), bOut ? *OutName : TEXT("なし"), Speed / jip::ConveyorSpacingCm, Items.Num())
-		: FString::Printf(TEXT("Conveyor %d/3  input %s   output %s   %.0f/s   carrying %d"), Thirds, bIn ? TEXT("linked") : TEXT("none"), bOut ? *OutName : TEXT("none"), Speed / jip::ConveyorSpacingCm, Items.Num());
+	return jip::IsJapanese() ? FString::Printf(TEXT("コンベア %.1fm  入口 %s   出口 %s   速さ %.0f枚/秒   運搬中 %d枚"), LengthCm / 100.f, bIn ? TEXT("つながっている") : TEXT("なし (赤い印)"), bOut ? *OutName : TEXT("なし (赤い印)"), Speed / jip::ConveyorSpacingCm, Items.Num())
+		: FString::Printf(TEXT("Conveyor %.1f m  input %s   output %s   %.0f/s   carrying %d"), LengthCm / 100.f, bIn ? TEXT("linked") : TEXT("none (red mark)"), bOut ? *OutName : TEXT("none (red mark)"), Speed / jip::ConveyorSpacingCm, Items.Num());
 }
 
 // ============================================================================
@@ -2079,6 +2091,7 @@ void AJIPBuildGhost::Hide()
 {
 	SetActorHiddenInGame(true);
 	if (Preview) { Preview->SetActorHiddenInGame(true); }
+	HideRunPreviews();
 	LastKind = -1;
 	LastRingRadius = -1.f;
 }
@@ -2090,23 +2103,8 @@ void AJIPBuildGhost::UpdatePreview(jip::EMachine Kind, const FVector& Location, 
 	{
 		if (Preview) { Preview->Destroy(); Preview = nullptr; }
 		const FTransform T(FRotator(0.f, YawDeg, 0.f), Location);
-		AJIPMachine* M = GetWorld()->SpawnActorDeferred<AJIPMachine>(AJIPMachine::ClassForKind(Kind), T, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+		AJIPMachine* M = SpawnPreviewActor(Kind, T);
 		if (!M) { return; }
-		M->FinishSpawning(T);
-		M->SetActorTickEnabled(false);
-		TInlineComponentArray<UPrimitiveComponent*> Prims;
-		M->GetComponents(Prims);
-		for (UPrimitiveComponent* P : Prims)
-		{
-			P->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-			P->SetCastShadow(false);
-		}
-		TInlineComponentArray<ULightComponent*> Lights;
-		M->GetComponents(Lights);
-		for (ULightComponent* L : Lights) { L->SetVisibility(false); }
-		TInlineComponentArray<UTextRenderComponent*> Texts;
-		M->GetComponents(Texts);
-		for (UTextRenderComponent* TR : Texts) { TR->SetVisibility(false); }
 		Preview = M;
 		PreviewKind = Kind;
 		PreviewLength = 0.f;
@@ -2125,17 +2123,110 @@ void AJIPBuildGhost::UpdatePreview(jip::EMachine Kind, const FVector& Location, 
 	}
 }
 
+AJIPMachine* AJIPBuildGhost::SpawnPreviewActor(jip::EMachine Kind, const FTransform& T)
+{
+	AJIPMachine* M = GetWorld()->SpawnActorDeferred<AJIPMachine>(AJIPMachine::ClassForKind(Kind), T, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+	if (!M) { return nullptr; }
+	M->FinishSpawning(T);
+	M->SetActorTickEnabled(false);
+	TInlineComponentArray<UPrimitiveComponent*> Prims;
+	M->GetComponents(Prims);
+	for (UPrimitiveComponent* P : Prims)
+	{
+		P->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		P->SetCastShadow(false);
+	}
+	TInlineComponentArray<ULightComponent*> Lights;
+	M->GetComponents(Lights);
+	for (ULightComponent* L : Lights) { L->SetVisibility(false); }
+	TInlineComponentArray<UTextRenderComponent*> Texts;
+	M->GetComponents(Texts);
+	for (UTextRenderComponent* TR : Texts) { TR->SetVisibility(false); }
+	return M;
+}
+
 void AJIPBuildGhost::ApplyGhostMaterials(bool bValid)
 {
+	ApplyGhostTo(Preview, bValid);
+}
+
+void AJIPBuildGhost::ApplyGhostTo(AJIPMachine* Target, bool bValid)
+{
 	UMaterialInterface* M = bValid ? GhostGreen.Get() : GhostRed.Get();
-	if (!Preview || !M) { return; }   // M_Glass が無いときは、輪郭だけ
+	if (!Target || !M) { return; }   // M_Glass が無いときは、輪郭だけ
 	TInlineComponentArray<UStaticMeshComponent*> Parts;
-	Preview->GetComponents(Parts);
+	Target->GetComponents(Parts);
 	for (UStaticMeshComponent* P : Parts)
 	{
 		if (!P->IsVisible()) { continue; }
 		P->SetMaterial(0, M);
 	}
+}
+
+void AJIPBuildGhost::HideRunPreviews(int32 From)
+{
+	for (int32 I = From; I < RunPreviews.Num(); ++I)
+	{
+		if (RunPreviews[I]) { RunPreviews[I]->SetActorHiddenInGame(true); }
+	}
+}
+
+void AJIPBuildGhost::ShowConveyorRun(const FVector& Start, const TArray<FJIPConveyorSeg>& Segs, bool bValid, bool bSnapStart, bool bSnapEnd)
+{
+	if (Preview) { Preview->SetActorHiddenInGame(true); }
+	SetActorLocationAndRotation(FVector(0.f, 0.f, Start.Z), FRotator::ZeroRotator);
+	LastKind = -3;   // 次に普通の装置を出すときは、輪郭を作り直す
+	LastRingRadius = -1.f;
+	ClearSegments();
+	// 始点の印 (吸着していれば二重の輪)
+	const FVector2D S0(Start.X, Start.Y);
+	AddCircle(S0, 17.f, 12, 4.f);
+	if (bSnapStart) { AddCircle(S0, 28.f, 16, 4.f); }
+	FVector2D EndPt = S0;
+	for (const FJIPConveyorSeg& S : Segs)
+	{
+		const FVector2D A(S.Start.X, S.Start.Y);
+		const FVector2D D(FMath::Cos(FMath::DegreesToRadians(S.Yaw)), FMath::Sin(FMath::DegreesToRadians(S.Yaw)));
+		const FVector2D N(-D.Y, D.X);
+		const FVector2D B = A + D * S.Length;
+		AddSegment(A + N * 17.f, B + N * 17.f, 3.f);
+		AddSegment(A - N * 17.f, B - N * 17.f, 3.f);
+		AddSegment(A + N * 17.f, A - N * 17.f, 3.f);
+		AddSegment(B + N * 17.f, B - N * 17.f, 3.f);
+		const FVector2D Mid = A + D * (S.Length * 0.5f);
+		AddArrowTo(Mid - D * 25.f, Mid + D * 25.f);   // 流れる向き
+		EndPt = B;
+	}
+	if (Segs.Num() > 0)
+	{
+		AddCircle(EndPt, 17.f, 12, 4.f);
+		if (bSnapEnd) { AddCircle(EndPt, 28.f, 16, 4.f); }
+	}
+	RebuildMesh();
+	SetAllMaterial(bValid ? Green.Get() : Red.Get());
+	bLastValid = bValid;
+	Light->SetIntensity(Segs.Num() > 0 ? 2.f : 0.f);
+	Light->SetLightColor(bValid ? FLinearColor(0.2f, 1.f, 0.3f) : FLinearColor(0.2f, 0.2f, 0.1f));
+
+	// 立体の見本: 1本ずつ、本物のコンベアを半透明で出す
+	while (RunPreviews.Num() < Segs.Num())
+	{
+		AJIPMachine* M = SpawnPreviewActor(jip::EMachine::Conveyor, FTransform::Identity);
+		if (!M) { break; }
+		RunPreviews.Add(M);
+		RunPreviewValid.Add(!bValid);
+	}
+	for (int32 I = 0; I < Segs.Num() && I < RunPreviews.Num(); ++I)
+	{
+		AJIPMachine* M = RunPreviews[I];
+		if (!M) { continue; }
+		M->SetActorLocationAndRotation(Segs[I].Start, FRotator(0.f, Segs[I].Yaw, 0.f));
+		if (AJIPConveyor* Cv = Cast<AJIPConveyor>(M)) { Cv->SetLengthCm(Segs[I].Length); }
+		M->SetActorHiddenInGame(false);
+		if (RunPreviewValid[I] != bValid) { RunPreviewValid[I] = bValid; ApplyGhostTo(M, bValid); }
+	}
+	HideRunPreviews(Segs.Num());
+	SetActorHiddenInGame(false);
 }
 
 void AJIPBuildGhost::ClearSegments()
@@ -2247,6 +2338,7 @@ void AJIPBuildGhost::ShowRing(const FVector& Center, float Radius, bool bPower)
 
 void AJIPBuildGhost::Show(jip::EMachine Kind, const FVector& Location, float YawDeg, bool bValid, float LengthCm)
 {
+	HideRunPreviews();
 	SetActorLocationAndRotation(Location, FRotator(0.f, YawDeg, 0.f));
 	if (LastKind != static_cast<int32>(Kind) || (Kind == jip::EMachine::Conveyor && !FMath::IsNearlyEqual(LastLength, LengthCm)))
 	{
