@@ -397,14 +397,15 @@ def make_casino_material(force):
 
 
 def fix_solid_usage():
-    """M_Solid を ISM (インスタンス描画) でも使えるようにする (使用フラグが無いと、実行時に仮のマテリアルに置き換わる)"""
-    mat = unreal.load_asset(ROOT + "/Materials/M_Solid")
-    if mat is None or mat.get_editor_property("used_with_instanced_static_meshes"):
-        return
-    mat.set_editor_property("used_with_instanced_static_meshes", True)
-    MEL.recompile_material(mat)
-    EAL.save_loaded_asset(mat)
-    _log("M_Solid: enabled instanced static mesh usage")
+    """M_Solid と M_Glass を ISM (インスタンス描画) でも使えるようにする (使用フラグが無いと、実行時に仮のマテリアルに置き換わる)"""
+    for name in ("M_Solid", "M_Glass"):
+        mat = unreal.load_asset(ROOT + "/Materials/" + name)
+        if mat is None or mat.get_editor_property("used_with_instanced_static_meshes"):
+            continue
+        mat.set_editor_property("used_with_instanced_static_meshes", True)
+        MEL.recompile_material(mat)
+        EAL.save_loaded_asset(mat)
+        _log(name + ": enabled instanced static mesh usage")
 
 
 def make_glass_material(force):

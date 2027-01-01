@@ -1872,12 +1872,98 @@ void AJIPGameMode::TickAutoTest(float DeltaSeconds)
 		}
 		FRotator Look = (Ctr - Ch->GetViewLocation()).Rotation();
 		Look.Pitch = -22.f;
+		if (T > 16.f && T < 21.5f) { Look.Yaw += 12.f * FMath::Sin(3.f * (T - 16.f)); }   // 持ったまま見回す (チラつきの確認。連写 burst_*)
 		PC->SetControlRotation(Look);
 		if (T < 6.f) { Ch->AddMovementInput((Ctr - Ch->GetActorLocation()).GetSafeNormal2D(), 1.f); }
-		if (T > 6.5f) { Ch->UseHeld(DeltaSeconds, false); }
-		const float ShotAt[] = { 6.2f, 7.2f, 8.4f, 9.6f };
-		if (MenuShotStep <= 4 && T >= ShotAt[MenuShotStep - 1]) { AutoTestShot(FString::Printf(TEXT("tool_%d"), MenuShotStep)); ++MenuShotStep; }
-		if (T >= 11.f && MenuShotStep < 99) { MenuShotStep = 99; AutoTestLogState(TEXT("end")); AutoTestFinish(); }
+		if (T > 6.5f && (T < 10.f || (T > 14.5f && T < 15.5f))) { Ch->UseHeld(DeltaSeconds, false); }
+		if (FParse::Param(FCommandLine::Get(), TEXT("JIPSeerRange")))
+		{
+			// 山の上のジョーカーから 1m と 2m の間に立って、The Seer の有無で反応が変わるかを確かめる (seer_0 = なし、seer_1 = あり)
+			static FVector Joker;
+			float Dist = 0.f;
+			if (T < 7.f) { return; }
+			if (MenuShotStep == 1) { SpawnTestJoker(); MenuShotStep = 2; }
+			if (T < 9.f) { return; }
+			if (MenuShotStep == 2)
+			{
+				Field->FindNearestJoker(Ch->GetActorLocation(), 1.0e7f, Joker, Dist);
+				MenuShotStep = 3;
+			}
+			const bool bSeer = T >= 12.f;
+			Buffs = jip::ComputeBuffs(bSeer ? std::vector<int>{ 9 } : std::vector<int>{});
+			Ch->SelectHotbar(bSeer ? AJIPCharacter::SlotBlower : AJIPCharacter::SlotBat);
+			Look.Pitch = -30.f;
+			PC->SetControlRotation(Look);
+			if (MenuShotStep == 3 || (MenuShotStep == 4 && bSeer)) { ++MenuShotStep; }
+			{
+				// 山は急でずり落ちるので、毎コマ同じ場所に置き直す
+				const FVector Ahead = FRotator(0.f, Look.Yaw, 0.f).RotateVector(FVector(40., -30., 0.));
+				Ch->SetActorLocation(FVector(Joker.X - Ahead.X, Joker.Y - Ahead.Y, Field->GetGroundHeight(Joker.X - Ahead.X, Joker.Y - Ahead.Y) + 160.f), false, nullptr, ETeleportType::TeleportPhysics);
+			}
+			const int32 Want = bSeer ? 5 : 4;
+			if (T >= (bSeer ? 14.f : 11.f) && MenuShotStep == Want && !(bSeer && MenuShotStep > 5))
+			{
+				static int32 Done = 0;
+				if (Done == (bSeer ? 1 : 0))
+				{
+					++Done;
+					const bool bIn = Field->FindNearestJoker(Ch->GetViewLocation(), Skills.BatRange() + Buffs.BatRange + 60.f, Joker, Dist);
+					AutoTestReport += FString::Printf(TEXT("seer=%d range=%.0f eye_to_joker=%.0f found=%d signal=%.2f\n"), bSeer, Skills.BatRange() + Buffs.BatRange, Dist, bIn, Ch->GetBatSignal01());
+					AutoTestShot(FString::Printf(TEXT("seer_%d"), bSeer));
+				}
+			}
+			if (T >= 15.f && MenuShotStep < 99) { MenuShotStep = 99; AutoTestLogState(TEXT("end")); AutoTestFinish(); }
+			return;
+		}
+		if (FParse::Param(FCommandLine::Get(), TEXT("JIPGlowShots")))
+		{
+			// コウモリの光り方を、ジョーカーの近さごとに撮る (gl_<fly|hand>_<近さ%>_<コマ>)
+			static const float Part[] = { 0.f, 0.05f, 0.4f, 0.9f };
+			const int32 K = FMath::FloorToInt((T - 7.f) / 1.2f);
+			if (T < 7.f || K >= 8) { if (K >= 8 && MenuShotStep < 99) { MenuShotStep = 99; AutoTestFinish(); } return; }
+			const bool bFly = K < 4;
+			Buffs.BatAlways = bFly;
+			Ch->SelectHotbar(bFly ? AJIPCharacter::SlotBlower : AJIPCharacter::SlotBat);
+			Ch->TestBatSignal = Part[K % 4];
+			const float In = T - 7.f - 1.2f * K;
+			static int32 Last = -1;
+			const int32 Frame = In < 0.6f ? -1 : FMath::FloorToInt((In - 0.6f) / 0.15f);
+			if (Frame >= 0 && Last != K * 10 + Frame) { Last = K * 10 + Frame; AutoTestShot(FString::Printf(TEXT("gl_%s_%d_%d"), bFly ? TEXT("fly") : TEXT("hand"), FMath::RoundToInt(Part[K % 4] * 100.f), Frame)); }
+			return;
+		}
+		if (FParse::Param(FCommandLine::Get(), TEXT("JIPBlowShots")))
+		{
+			// ブロアーの風だけを連写する (blow_*)
+			if (MenuShotStep < 31 && T >= 6.6f + 0.09f * MenuShotStep) { AutoTestShot(FString::Printf(TEXT("blow_%02d"), MenuShotStep - 1)); ++MenuShotStep; }
+			if (MenuShotStep >= 31 && MenuShotStep < 99) { MenuShotStep = 99; AutoTestFinish(); }
+			return;
+		}
+		// 続けて、コウモリ (5, 6) と掃除機 (7, 8)
+		if (T > 10.f && T < 21.f) { Ch->SelectHotbar(T < 13.f || T > 15.6f ? AJIPCharacter::SlotBat : AJIPCharacter::SlotVacuum); }
+		const float ShotAt[] = { 6.2f, 7.2f, 8.4f, 9.6f, 11.2f, 12.8f, 14.2f, 15.4f };
+		if (MenuShotStep <= 8 && T >= ShotAt[MenuShotStep - 1]) { AutoTestShot(FString::Printf(TEXT("tool_%d"), MenuShotStep)); ++MenuShotStep; }
+		if (MenuShotStep >= 9 && MenuShotStep < 21 && T >= 17.f + 0.12f * (MenuShotStep - 9)) { AutoTestShot(FString::Printf(TEXT("burst_%02d"), MenuShotStep - 9)); ++MenuShotStep; }
+		// ジョーカーのすぐ上へ移って、目が光り耳が向くところ (glow_*)
+		if (MenuShotStep >= 21 && MenuShotStep < 30 && T >= 19.f)
+		{
+			FVector Joker;
+			float Dist = 0.f;
+			if (MenuShotStep == 21)
+			{
+				ChipsCents = 500000000000;
+				for (int32 I = 0; I < 5; ++I) { TryBuySkill(jip::ESkill::BatRange); }
+				TryBuySkill(jip::ESkill::BatEars);
+				if (Field->FindNearestJoker(Ch->GetActorLocation(), 1.0e7f, Joker, Dist)) { Ch->SetActorLocation(Joker + FVector(-50.f, 30.f, 60.f), false, nullptr, ETeleportType::TeleportPhysics); }
+				++MenuShotStep;
+			}
+			else if (T >= 19.8f + 0.15f * (MenuShotStep - 22)) { AutoTestShot(FString::Printf(TEXT("glow_%d"), MenuShotStep - 22)); ++MenuShotStep; }
+		}
+		// The Seer: 道具を持ったまま、横をコウモリが飛ぶ (fly_*)
+		if (MenuShotStep == 30 && T >= 21.5f) { Buffs.BatAlways = true; Ch->SelectHotbar(AJIPCharacter::SlotBlower); ++MenuShotStep; }
+		if (MenuShotStep >= 31 && MenuShotStep < 45 && T >= 22.5f + 0.08f * (MenuShotStep - 31)) { AutoTestShot(FString::Printf(TEXT("fly_%d"), MenuShotStep - 31)); ++MenuShotStep; }
+		if (MenuShotStep == 45 && T >= 24.5f) { Ch->SelectHotbar(AJIPCharacter::SlotBat); ++MenuShotStep; }
+		if (MenuShotStep == 46 && T >= 25.5f) { AutoTestShot(TEXT("fly_bat")); ++MenuShotStep; }
+		if (T >= 26.5f && MenuShotStep < 99) { MenuShotStep = 99; AutoTestLogState(TEXT("end")); AutoTestFinish(); }
 		return;
 	}
 	if (FParse::Param(FCommandLine::Get(), TEXT("JIPMenuShots"))) { TickMenuShots(DeltaSeconds); return; }

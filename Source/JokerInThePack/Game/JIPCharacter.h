@@ -27,7 +27,6 @@ public:
 	AJIPCharacter();
 
 	virtual void BeginPlay() override;
-	virtual void CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult) override;
 	virtual void Tick(float DeltaSeconds) override;
 	virtual void OnStartCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
 	virtual void OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
@@ -92,11 +91,9 @@ public:
 	bool IsExhausted() const { return bExhausted; }
 	int32 GetAimedCard() const { return AimedCard; }
 	bool IsDigging() const;
-	// ブロアーの風の筋 (HUD が線で描く)。始まり・終わり (世界の位置) と濃さ
-	struct FWindStreak { FVector Tail; FVector Head; float Alpha; };
-	void GetWindStreaks(TArray<FWindStreak>& Out) const;
 	AJIPMachine* GetInspectedMachine() const;
 	float GetBatSignal01() const { return BatSignal; }
+	float TestBatSignal = -1.f;   // 自動テストの撮影用: 0 以上なら、ジョーカーの近さをこの値とみなす
 	FVector GetViewLocation() const;
 	FVector GetViewDirection() const;
 	// 右手 (カードの扇) のワールド位置と右方向
@@ -165,19 +162,25 @@ protected:
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatBody;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEarL;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEarR;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatWingL;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEyes;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatHand;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatWings;   // 小さな羽 (手に持つとき)
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatWingL;   // 大きな羽 (飛ぶとき)
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatWingR;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEyeL;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatEyeR;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BatHalo[3];   // 0, 1 = 目、2 = 体の後ろ
+	UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> HaloMaterial[3];
+	UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> WingMaterial;
+	void UpdateBatHalo(float Intensity);
+	float BatShine = 0.f;
+	float BatFlap = 0.f;
+	float BatHover = 0.f;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UPointLightComponent> BatGlow;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UPointLightComponent> HandLight;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> BlowerRoot;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BlowerBody;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BlowerTube;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BlowerNozzle;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<class UJIPBlowFx> BlowFx;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> VacuumRoot;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> VacuumBody;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> VacuumTube;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> VacuumNozzle;
 	UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> EyeMaterial;
 
 private:
@@ -197,7 +200,7 @@ private:
 	bool bDisableToolMotion = false;
 	FRotator PreviousView = FRotator::ZeroRotator;
 	FVector ToolLag = FVector::ZeroVector;
-	float BlowRoll = 0.f;
+	float BlowKick = 0.f;
 	void UpdateToolMotion(float DeltaSeconds);
 	float BatSignal = 0.f;
 	float BatPhase = 0.f;
@@ -211,8 +214,13 @@ private:
 	void UpdateMovement(float DeltaSeconds);
 	void UpdateBat(float DeltaSeconds);
 	void UpdateLeftHandVisibility();
+	bool IsBatFlying() const;
+	void UpdateBatFlight(float DeltaSeconds);
+	void UpdateBlowFx(float DeltaSeconds);
 	bool IsBatActive() const;
 	double LastBlowSoundTime = -10.0;
+	bool bBlowHit = false;                    // 風がカードや床に当たっているか
+	FVector BlowHit = FVector::ZeroVector;    // その場所
 	double LastThrowTime = -10.0;
 	void Blow(float DeltaSeconds);
 	void Vacuum(float DeltaSeconds);

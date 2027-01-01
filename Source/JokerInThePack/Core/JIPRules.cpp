@@ -373,7 +373,7 @@ namespace jip
 			{ 6, "The Gambler", ERarity::Uncommon, EBuff::HandBonus, 0.50f, "Poker hand bonus +50%", "ポーカー役ボーナス +50%" },
 			{ 7, "The Packer", ERarity::Uncommon, EBuff::PackedSetPrice, 0.15f, "Banded / boxed sets sell for +15%", "帯付き・箱入りセットの買取額 +15%" },
 			{ 8, "The Foreman", ERarity::Rare, EBuff::MachineSpeed, 0.20f, "Collectors, conveyors and sorters work 20% faster", "回収機・コンベア・仕分け機などの速さ +20%" },
-			{ 9, "The Seer", ERarity::Rare, EBuff::BatAlways, 1.0f, "The Bat Plush works while you hold any other tool", "ほかの道具を持っていても、コウモリのぬいぐるみが使える" },
+			{ 9, "The Seer", ERarity::Rare, EBuff::BatAlways, 1.0f, "The Bat Plush takes wing at your side. Joker range +1 m", "コウモリが羽を広げて、いつも横を飛ぶ。探知範囲 +1m" },
 			{ 10, "The Dealer", ERarity::Legendary, EBuff::ToolBoost, 0.20f, "Vacuum capacity +50%, vacuum and blower range +20%", "掃除機の容量 +50%、掃除機とブロアーの範囲 +20%" },
 		} };
 		return Catalog;
@@ -414,7 +414,7 @@ namespace jip
 			case EBuff::HandBonus: B.HandBonus += V; break;
 			case EBuff::PackedSetPrice: B.PackedSetPrice += V; break;
 			case EBuff::MachineSpeed: B.MachineSpeed += V; break;
-			case EBuff::BatAlways: B.BatAlways = true; break;
+			case EBuff::BatAlways: B.BatAlways = true; B.BatRange += 100.f * V; break;
 			case EBuff::ToolBoost: B.ToolRange += V; B.VacuumCapacity += 0.5f; break;
 			}
 		}

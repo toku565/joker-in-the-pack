@@ -337,6 +337,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Cards")
 	int32 ShellMaxSpawnPerPass = 6000;
 
+	// 遊んでいる間に 1 コマで敷く枚数の上限。残りは次のコマで続ける (1000 枚で約 4ms)
+	UPROPERTY(EditAnywhere, Category = "Cards")
+	int32 ShellMaxSpawnPerFrame = 1000;
+
 	UPROPERTY(EditAnywhere, Category = "Cards")
 	bool bAutoAbsorb = true;
 
@@ -562,7 +566,8 @@ private:
 	bool bShellClearFix = true;
 	int32 ShellUnderKept = 0;
 	// 小区画ごとに「交わらずに置けなかったので、この時刻まで試し直さない」
-	TArray<float> ShellNoRoomUntil;
+	TArray<float> ShellNoRoomUntil;    // 見える穴
+	TArray<float> ShellNoUnderUntil;   // 見えない下敷き (2枚目から下)
 	TSet<int32> RetryOnSleep; // 動いている間に見える穴が残ったブロック
 	TSet<int32> StillBlocked; // 静止中に置けなかった小区画。表と下層は別に扱う
 	double ShellClockBase = FPlatformTime::Seconds();
@@ -611,6 +616,7 @@ private:
 	TArray<int32> CellCardCount;
 	TArray<float> CellDigTime;
 	float ShellTimer = 0.f;
+	bool bShellBacklog = false;   // 前のコマで敷ききれなかった
 	void MarkShellRegion(const FVector& Center, float Radius, bool bDigging);
 	void RefillShell();
 	int32 SpawnOnCells(const TArray<int32>& Picks, bool bAwake);

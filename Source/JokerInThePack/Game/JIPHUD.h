@@ -5,6 +5,7 @@
 #include "GameFramework/HUD.h"
 #include "InputCoreTypes.h"
 #include "Game/JIPSaveGame.h"
+#include "Fonts/SlateFontInfo.h"
 #include "JIPHUD.generated.h"
 
 class UTexture2D;
@@ -133,6 +134,12 @@ private:
 	TArray<int32> OptionsItemsInTab(int32 Tab) const;
 	void OptionsApplied(int32 ItemIndex);
 
+	static FSlateFontInfo SharpFont(const UFont* Font, float Scale);
+	void SharpSize(const FString& Str, float& OutW, float& OutH, const UFont* Font, float Scale) const;
+	void SharpText(const FString& Str, const FLinearColor& Color, float X, float Y, const UFont* Font, float Scale);
+	float SteadyPower(float Now);
+	float PowerShown = 0.f, PowerPeak = 0.f;
+	double PowerUntil = 0.0;
 	void Label(const FString& Str, float X, float Y, const FLinearColor& Color, UFont* Font, float Scale = 1.f, int32 Align = 0, float MaxWidth = 0.f, float MaxHeight = 0.f, bool bTranslate = true);
 	void Box(float X, float Y, float W, float H, const FLinearColor& Color);
 	void Frame(float X, float Y, float W, float H, const FLinearColor& Color, float Thickness = 2.f);
@@ -164,7 +171,6 @@ private:
 	// ゲーム中の文字の後ろに、半透明の黒い帯を敷く (背景が明るくても読めるように)
 	bool bLabelBg = false;
 	void DrawLeftHand();
-	void DrawWind();
 	void DrawCrosshair(float HintScale);
 	void DrawToasts(float Desired);
 	void DrawSaveNotices(AJIPGameMode* GM, float Dt);

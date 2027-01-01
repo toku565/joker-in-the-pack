@@ -243,7 +243,7 @@ bool FJIPPlayBot::Check(const AJIPGameMode& Game, const TCHAR* Label)
 		&& Actual.HeldCapacity == Expected.HeldCapacity && Actual.PickRange == Expected.PickRange
 		&& Actual.AllIncome == Expected.AllIncome && Actual.HandBonus == Expected.HandBonus
 		&& Actual.PackedSetPrice == Expected.PackedSetPrice && Actual.MachineSpeed == Expected.MachineSpeed
-		&& Actual.BatAlways == Expected.BatAlways && Actual.ToolRange == Expected.ToolRange && Actual.VacuumCapacity == Expected.VacuumCapacity;
+		&& Actual.BatAlways == Expected.BatAlways && Actual.BatRange == Expected.BatRange && Actual.ToolRange == Expected.ToolRange && Actual.VacuumCapacity == Expected.VacuumCapacity;
 	auto CountList = [&](const TArray<jip::Card>& List)
 	{
 		int64 Sum = 0;

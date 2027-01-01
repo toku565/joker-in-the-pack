@@ -355,6 +355,7 @@ void AJIPCardField::InitField(const jip::PileConfig& Config, int32 InitialSurfac
 	Pile.Build(Config);
 	EnsureShellBlocks();
 	ShellNoRoomUntil.Reset();
+	ShellNoUnderUntil.Reset();
 	RetryOnSleep.Reset();
 	StillBlocked.Reset();
 	RangeScale = 1.f;
@@ -514,9 +515,10 @@ void AJIPCardField::Tick(float DeltaSeconds)
 	}
 
 	ShellTimer += DeltaSeconds;
-	if (ShellTimer >= 0.15f)
+	if (ShellTimer >= 0.15f || bShellBacklog)
 	{
 		ShellTimer = 0.f;
+		bShellBacklog = false;
 		if (bAutoAbsorb) // ベンチマーク中は止める
 		{
 			FProfScope P(ProfMs[ProfRefill]);
@@ -1800,6 +1802,7 @@ void AJIPCardField::DigStep(const FVector& Point, const FVector& ViewDir, float 
 		FillShellLocal(Point, R + 6.f, true);
 	}
 	MarkShellRegion(Point, R + 10.f, true);
+
 }
 
 static int64 GVacDbgCands = 0, GVacDbgLifted = 0, GVacDbgAbsorbed = 0, GVacDbgCalls = 0;
@@ -3514,13 +3517,14 @@ void AJIPCardField::RefillShellBlocks()
 
 	{
 		FProfScope P(ProfMs[ProfShellFill]);
-		LastShellSpawned = FillShellGaps(ShellMaxSpawnPerPass, false, true);
+		LastShellSpawned = FillShellGaps(ShellMaxSpawnPerFrame, false, true);
 	}
 	// 1回で出し切れなかったときは、対象のブロックを次回も調べる (被覆は変わっていないので埋め直しだけ)
-	if (LastShellSpawned >= ShellMaxSpawnPerPass)
+	if (LastShellSpawned >= ShellMaxSpawnPerFrame)
 	{
 		for (int32 B = 0; B < NumBlocks; ++B) { if (ShellBlockWork[B]) { ShellBlockFill[B] = 1; } }
 		bShellDirty = true;
+		bShellBacklog = true;   // 残りは、次のコマですぐ続ける (急に向きを変えても、1 コマに固まらないように)
 	}
 	// 山のメッシュのマスク: カードで覆っていない所を明るく描くため、触ったブロックの覆い具合を書き直す
 	for (int32 B = 0; B < NumBlocks; ++B) { if (ShellBlockWork[B]) { UpdateFarMaskForBlock(B); } }
@@ -4273,7 +4277,7 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 		{
 			if (StillBlocked.Contains(BlockedKey)) { continue; }
 		}
-		else if (bShellClearFix && ShellNoRoomUntil.IsValidIndex(Idx) && ShellNoRoomUntil[Idx] > NowSec)
+		else if (TArray<float>& Wait = Have == 0 ? ShellNoRoomUntil : ShellNoUnderUntil; bShellClearFix && Wait.IsValidIndex(Idx) && Wait[Idx] > NowSec)
 		{
 			RetryVisible();
 			continue;
@@ -4454,8 +4458,10 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 			else
 			{
 				RetryVisible();
-				if (ShellNoRoomUntil.Num() != SubX * SubY) { ShellNoRoomUntil.Init(0.f, SubX * SubY); }
-				ShellNoRoomUntil[Idx] = NowSec + (Have > 0 ? 6.f : 1.5f);
+				// 見える穴と、見えない下敷きの待ちは分ける (下敷きを置けなかっただけで、表の穴まで待たせない)
+				TArray<float>& Wait = Have > 0 ? ShellNoUnderUntil : ShellNoRoomUntil;
+				if (Wait.Num() != SubX * SubY) { Wait.Init(0.f, SubX * SubY); }
+				Wait[Idx] = NowSec + (Have > 0 ? 6.f : 0.15f);
 			}
 			if (Have > 0) { ++ShellUnderKept; } else { ++ShellRejected; }
 			continue;

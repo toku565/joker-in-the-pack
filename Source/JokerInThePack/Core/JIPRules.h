@@ -154,6 +154,7 @@ namespace jip
 		float RestoreChance = 0.f;
 		bool NightVision = false;
 		bool BatAlways = false;
+		float BatRange = 0.f;         // コウモリの探知範囲に足す長さ (cm)。The Seer: +1m
 		float VacuumCapacity = 1.f;   // 掃除機で吸い込める枚数の上限 (所持の容量に対する倍率)
 		float ToolRange = 1.f;        // 掃除機とブロアーの範囲
 		// 生産ライン系 (M3 で使う)

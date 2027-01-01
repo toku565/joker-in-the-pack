@@ -5,6 +5,7 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Cards/JIPCardField.h"
+#include "Game/JIPBlowFx.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
@@ -25,7 +26,12 @@
 
 namespace
 {
-	const FVector BlowerMount(38., -24., -28.);
+	const FVector BatMount(46., -25., -9.);
+	const FVector BatSense(42., -24., -21.);   // 探知の起点 (カメラから)。見た目の持ち位置を変えても、探知の範囲は変えない
+	const FVector BatSenseCompanion(44., -37., -9.);   // ほかの道具を持っているときの探知の起点
+	const FVector BatFly(56., -37., -6.);              // The Seer: 横を飛ぶときの真ん中の位置
+	const FVector BatShoulder(-1.5, 3.9, 0.3);         // 大きな羽の付け根 (右)
+	const FVector BlowerMount(40., -25., -21.);
 	const FRotator BlowerAngle(-6., 10., 0.);
 	const FVector VacuumMount(30., -18., -15.);
 	const FRotator VacuumAngle = (FVector(200., 0., 0.) - VacuumMount).Rotation();
@@ -40,8 +46,20 @@ namespace
 		C->SetRelativeScale3D(Scale);
 		C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		C->CastShadow = false;
+		C->LightingChannels.bChannel1 = true;   // 手元の明かり (HandLight) も受ける
 		return C;
 	}
+
+	// Blender で作ったモデル (Tools/models)
+	UStaticMesh* FindModel(const TCHAR* Model, const TCHAR* Part)
+	{
+		const FString Asset = FString::Printf(TEXT("SM_%s_%s"), Model, Part);
+		const ConstructorHelpers::FObjectFinder<UStaticMesh> Finder(*FString::Printf(TEXT("/Game/JokerInThePack/Models/%s/%s.%s"), Model, *Asset, *Asset));
+		return Finder.Object;
+	}
+
+	constexpr float BlowerScale = 0.62f;     // 画面に収まる大きさ。筒の先は BlowerRoot から 52cm のまま
+	const FVector VacuumTip(45., 0., 0.);   // T字の吸い込み口の中心 (VacuumRoot から)
 }
 
 AJIPCharacter::AJIPCharacter()
@@ -77,51 +95,74 @@ AJIPCharacter::AJIPCharacter()
 	HandCards->CastShadow = false;
 	HandCards->SetMobility(EComponentMobility::Movable);
 
-	// 左手: コウモリのぬいぐるみ (仮の形。本番モデルは後で差し替え)
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> SphereFinder(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> ConeFinder(TEXT("/Engine/BasicShapes/Cone.Cone"));
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> CubeFinder(TEXT("/Engine/BasicShapes/Cube.Cube"));
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> CylinderFinder(TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
-
-	// 左手: カードブロワー (スキルツリーで開放。仮の形: 本体 + 前に伸びる筒)
+	// 左手: カードブロワー (スキルツリーで開放)
 	BlowerRoot = CreateDefaultSubobject<USceneComponent>(TEXT("BlowerRoot"));
 	BlowerRoot->SetupAttachment(Camera);
 	BlowerRoot->SetRelativeLocationAndRotation(BlowerMount, BlowerAngle);
-	BlowerBody = MakePart(this, TEXT("BlowerBody"), BlowerRoot, CubeFinder.Object, FVector(-6.f, -3.f, -2.f), FVector(0.12f, 0.08f, 0.09f));
-	BlowerTube = MakePart(this, TEXT("BlowerTube"), BlowerRoot, CylinderFinder.Object, FVector(24.f, 0.f, 0.f), FVector(0.04f, 0.04f, 0.5f), FRotator(-90.f, 0.f, 0.f));
-	BlowerNozzle = MakePart(this, TEXT("BlowerNozzle"), BlowerRoot, CylinderFinder.Object, FVector(49.f, 0.f, 0.f), FVector(0.055f, 0.055f, 0.05f), FRotator(-90.f, 0.f, 0.f));
+	BlowerBody = MakePart(this, TEXT("BlowerBody"), BlowerRoot, FindModel(TEXT("Blower"), TEXT("Body")), FVector(52.f * (1.f - BlowerScale), 0.f, 0.f), FVector(BlowerScale));
 
-	// 左手: 業務用掃除機 (仮の形: 円筒の本体 + まっすぐなパイプ + 先端のT字の吸い込み口)
-	// パイプは画面中央 (クロスヘア) の先 2m ほどを向くように、取り付け位置から角度を決める
+	BlowFx = CreateDefaultSubobject<UJIPBlowFx>(TEXT("BlowFx"));
+	BlowFx->SetupAttachment(GetCapsuleComponent());
+
+	// 左手: 業務用掃除機 (まっすぐな管 + 先端のT字の吸い込み口)
+	// 管は画面中央 (クロスヘア) の先 2m ほどを向くように、取り付け位置から角度を決める
 	VacuumRoot = CreateDefaultSubobject<USceneComponent>(TEXT("VacuumRoot"));
 	VacuumRoot->SetupAttachment(Camera);
 	VacuumRoot->SetRelativeLocationAndRotation(VacuumMount, VacuumAngle);
-	// 本体は画面の外 (手元より後ろ) に置き、パイプは画面の端の外から伸びてくるように長くする (途中で切れて見えないように)
-	VacuumBody = MakePart(this, TEXT("VacuumBody"), VacuumRoot, CylinderFinder.Object, FVector(-40.f, -6.f, -8.f), FVector(0.11f, 0.11f, 0.16f), FRotator(-90.f, 0.f, 0.f));
-	VacuumTube = MakePart(this, TEXT("VacuumTube"), VacuumRoot, CylinderFinder.Object, FVector(8.f, 0.f, 0.f), FVector(0.03f, 0.03f, 0.74f), FRotator(-90.f, 0.f, 0.f));
-	// T字の吸い込み口 (パイプの先に直角に付いた横長の平たい口)
-	VacuumNozzle = MakePart(this, TEXT("VacuumNozzle"), VacuumRoot, CubeFinder.Object, FVector(45.f, 0.f, 0.f), FVector(0.05f, 0.3f, 0.028f));
+	VacuumBody = MakePart(this, TEXT("VacuumBody"), VacuumRoot, FindModel(TEXT("Vacuum"), TEXT("Body")), FVector::ZeroVector, FVector::OneVector);
 
+	// 左手: コウモリのぬいぐるみ
 	LeftHand = CreateDefaultSubobject<USceneComponent>(TEXT("LeftHand"));
 	LeftHand->SetupAttachment(Camera);
-	LeftHand->SetRelativeLocation(FVector(42.f, -24.f, -21.f));
-	LeftHand->SetRelativeScale3D(FVector(0.7f));
+	LeftHand->SetRelativeLocation(BatMount);
+	LeftHand->SetRelativeScale3D(FVector(0.95f));
 	LeftHand->SetRelativeRotation(FRotator(0.f, 160.f, 0.f));
 
-	BatBody = MakePart(this, TEXT("BatBody"), LeftHand, SphereFinder.Object, FVector::ZeroVector, FVector(0.085f));
-	BatEarL = MakePart(this, TEXT("BatEarL"), LeftHand, ConeFinder.Object, FVector(0.f, -2.6f, 4.6f), FVector(0.025f, 0.025f, 0.04f));
-	BatEarR = MakePart(this, TEXT("BatEarR"), LeftHand, ConeFinder.Object, FVector(0.f, 2.6f, 4.6f), FVector(0.025f, 0.025f, 0.04f));
-	BatWingL = MakePart(this, TEXT("BatWingL"), LeftHand, CubeFinder.Object, FVector(-1.f, -6.5f, 0.5f), FVector(0.012f, 0.07f, 0.045f), FRotator(0.f, 0.f, -20.f));
-	BatWingR = MakePart(this, TEXT("BatWingR"), LeftHand, CubeFinder.Object, FVector(-1.f, 6.5f, 0.5f), FVector(0.012f, 0.07f, 0.045f), FRotator(0.f, 0.f, 20.f));
-	BatEyeL = MakePart(this, TEXT("BatEyeL"), LeftHand, SphereFinder.Object, FVector(3.7f, -1.5f, 1.3f), FVector(0.014f));
-	BatEyeR = MakePart(this, TEXT("BatEyeR"), LeftHand, SphereFinder.Object, FVector(3.7f, 1.5f, 1.3f), FVector(0.014f));
+	auto Bat = [this](const TCHAR* Name, USceneComponent* Parent, const TCHAR* Part, const FVector& Loc)
+	{
+		return MakePart(this, Name, Parent, FindModel(TEXT("Bat"), Part), Loc, FVector::OneVector);
+	};
+	BatBody = Bat(TEXT("BatBody"), LeftHand, TEXT("Body"), FVector::ZeroVector);
+	BatEarL = Bat(TEXT("BatEarL"), LeftHand, TEXT("EarL"), FVector(0.f, -2.75f, 3.3f));
+	BatEarR = Bat(TEXT("BatEarR"), LeftHand, TEXT("EarR"), FVector(0.f, 2.75f, 3.3f));
+	BatEyes = Bat(TEXT("BatEyes"), LeftHand, TEXT("Eyes"), FVector::ZeroVector);
+	BatWings = Bat(TEXT("BatWings"), LeftHand, TEXT("Wings"), FVector::ZeroVector);
+	// The Seer を取ると、この大きな羽に替わって飛ぶ (Tools/models/batwings.py)
+	BatWingL = MakePart(this, TEXT("BatWingL"), LeftHand, FindModel(TEXT("BatWings"), TEXT("L")), FVector(BatShoulder.X, -BatShoulder.Y, BatShoulder.Z), FVector::OneVector);
+	BatWingR = MakePart(this, TEXT("BatWingR"), LeftHand, FindModel(TEXT("BatWings"), TEXT("R")), BatShoulder, FVector::OneVector);
+	// 光の輪: 目の前に 2 つ、体の後ろに大きいのを 1 つ (M_FxHalo)
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> HaloQuad(TEXT("/Game/JokerInThePack/Models/Fx/SM_Fx_Quad.SM_Fx_Quad"));
+	static ConstructorHelpers::FObjectFinder<UMaterialInterface> HaloMat(TEXT("/Game/JokerInThePack/Materials/M_FxHalo.M_FxHalo"));
+	for (int32 I = 0; I < 3; ++I)
+	{
+		BatHalo[I] = MakePart(this, *FString::Printf(TEXT("BatHalo%d"), I), LeftHand, HaloQuad.Object, FVector::ZeroVector, FVector::OneVector);
+		BatHalo[I]->SetMaterial(0, HaloMat.Object);
+		BatHalo[I]->SetUsingAbsoluteRotation(true);
+	}
+	// 下から支える、革手袋と長袖の左手 (Tools/models/hand.py)
+	BatHand = MakePart(this, TEXT("BatHand"), LeftHand, FindModel(TEXT("Hand"), TEXT("Body")), FVector::ZeroVector, FVector::OneVector);
+
+	// 手に持つ物だけを照らす明かり (部屋やカードは照らさない)。カメラのすぐ前は暗く、形が見えないため
+	HandLight = CreateDefaultSubobject<UPointLightComponent>(TEXT("HandLight"));
+	HandLight->SetupAttachment(Camera);
+	HandLight->SetRelativeLocation(FVector(12.f, 8.f, 22.f));
+	HandLight->SetIntensityUnits(ELightUnits::Candelas);
+	HandLight->SetIntensity(16.f);
+	HandLight->SetLightColor(FLinearColor(1.f, 0.9f, 0.76f));
+	HandLight->SetAttenuationRadius(160.f);
+	HandLight->SetSourceRadius(6.f);
+	HandLight->SetCastShadows(false);
+	HandLight->SetVolumetricScatteringIntensity(0.f);   // 部屋の霧と透明な物は照らさない
+	HandLight->SetAffectTranslucentLighting(false);
+	HandLight->LightingChannels.bChannel0 = false;
+	HandLight->LightingChannels.bChannel1 = true;
 
 	BatGlow = CreateDefaultSubobject<UPointLightComponent>(TEXT("BatGlow"));
 	BatGlow->SetupAttachment(LeftHand);
 	BatGlow->SetRelativeLocation(FVector(7.f, 0.f, 1.5f));
 	BatGlow->SetIntensityUnits(ELightUnits::Candelas);
 	BatGlow->SetIntensity(0.f);
-	BatGlow->SetLightColor(FLinearColor(1.f, 0.25f, 0.1f));
+	BatGlow->SetLightColor(FLinearColor(1.f, 0.5f, 0.15f));
 	BatGlow->SetAttenuationRadius(120.f);
 	BatGlow->SetCastShadows(false);
 }
@@ -138,28 +179,10 @@ void AJIPCharacter::BeginPlay()
 
 void AJIPCharacter::SetupBatMaterials()
 {
-	UMaterialInstanceDynamic* Fur = AJIPEnvironment::MakeSolid(this, FLinearColor(0.035f, 0.03f, 0.04f), 0.95f);
-	UMaterialInstanceDynamic* Inner = AJIPEnvironment::MakeSolid(this, FLinearColor(0.12f, 0.05f, 0.07f), 0.9f);
-	EyeMaterial = AJIPEnvironment::MakeSolid(this, FLinearColor(0.15f, 0.02f, 0.02f), 0.2f);
-	BatBody->SetMaterial(0, Fur);
-	BatEarL->SetMaterial(0, Inner);
-	BatEarR->SetMaterial(0, Inner);
-	BatWingL->SetMaterial(0, Fur);
-	BatWingR->SetMaterial(0, Fur);
-	BatEyeL->SetMaterial(0, EyeMaterial);
-	BatEyeR->SetMaterial(0, EyeMaterial);
-
-	UMaterialInstanceDynamic* Orange = AJIPEnvironment::MakeSolid(this, FLinearColor(0.8f, 0.25f, 0.03f), 0.45f);
-	UMaterialInstanceDynamic* Tube = AJIPEnvironment::MakeSolid(this, FLinearColor(0.12f, 0.12f, 0.13f), 0.6f);
-	UMaterialInstanceDynamic* Black = AJIPEnvironment::MakeSolid(this, FLinearColor(0.03f, 0.03f, 0.03f), 0.8f);
-	BlowerBody->SetMaterial(0, Orange);
-	BlowerTube->SetMaterial(0, Tube);
-	BlowerNozzle->SetMaterial(0, Black);
-
-	UMaterialInstanceDynamic* Steel = AJIPEnvironment::MakeSolid(this, FLinearColor(0.45f, 0.47f, 0.5f), 0.3f);
-	VacuumBody->SetMaterial(0, Steel);
-	VacuumTube->SetMaterial(0, Steel);
-	VacuumNozzle->SetMaterial(0, Black);
+	WingMaterial = BatWingL->CreateDynamicMaterialInstance(0);
+	BatWingR->SetMaterial(0, WingMaterial);
+	for (int32 I = 0; I < 3; ++I) { HaloMaterial[I] = BatHalo[I]->CreateDynamicMaterialInstance(0); }
+	EyeMaterial = BatEyes->CreateDynamicMaterialInstance(0);   // 刺しゅうの目。琥珀色の所が光る (M_Plush の Glow)
 }
 
 AJIPGameMode* AJIPCharacter::GetGM() const
@@ -270,6 +293,9 @@ void AJIPCharacter::Tick(float DeltaSeconds)
 	UpdateRangeRing();
 	UpdateBat(DeltaSeconds);
 	UpdateToolMotion(DeltaSeconds);
+	UpdateBatFlight(DeltaSeconds);
+	UpdateBatHalo(BatShine);   // 位置が決まってから重ねる
+	UpdateBlowFx(DeltaSeconds);
 	UpdateHands();
 
 	// 走っているときだけ足元のカードを蹴散らす (歩きでは散らさない)
@@ -446,8 +472,10 @@ void AJIPCharacter::Blow(float DeltaSeconds)
 	if (!Field || !GM || GM->GetSkills().BlowerLevel() <= 0) { return; }
 
 	FVector Hit;
-	if (Field->TraceSurface(GetViewLocation(), GetViewDirection(), Reach, Hit))
+	bBlowHit = Field->TraceSurface(GetViewLocation(), GetViewDirection(), Reach, Hit);
+	if (bBlowHit)
 	{
+		BlowHit = Hit;
 		// 吹き飛ばす速さ・範囲はカードブロワーのレベルで決まる (Lv2 = 以前の素手で掘る速さ)
 		const float Speed = GM->GetBuffs().DigSpeed * GM->GetSkills().DigSpeedPassive() * GM->GetSkills().BlowerPower();
 		Field->DigAt(Hit, GetViewDirection(), DeltaSeconds, Speed, GM->GetSkills().BlowerRadius() * GM->GetBuffs().ToolRange, true);
@@ -490,8 +518,8 @@ void AJIPCharacter::Vacuum(float DeltaSeconds)
 	const bool bHit = Field->TraceSurface(GetViewLocation(), Dir, Reach, Hit);
 	if (!bHit) { Hit = GetViewLocation() + Dir * Reach; }
 	// 吸引の終点は見た目の揺れを除いた位置
-	const FVector Tip = VacuumMount + VacuumAngle.RotateVector(VacuumNozzle->GetRelativeLocation());
-	const FVector Nozzle = (bDisableToolMotion ? VacuumNozzle->GetComponentLocation() : Camera->GetComponentTransform().TransformPosition(Tip)) + Dir * 4.f;
+	const FVector Tip = VacuumMount + VacuumAngle.RotateVector(VacuumTip);
+	const FVector Nozzle = (bDisableToolMotion ? VacuumRoot->GetComponentTransform().TransformPosition(VacuumTip) : Camera->GetComponentTransform().TransformPosition(Tip)) + Dir * 4.f;
 	if (DeltaSeconds > 0.f)
 	{
 		Field->AimVacuum(Hit, Nozzle, VacuumRate * GM->GetSkills().VacuumRateMul(), VacuumRadius * GM->GetSkills().VacuumRadiusMul() * GM->GetBuffs().ToolRange);
@@ -579,19 +607,11 @@ bool AJIPCharacter::IsBatActive() const
 	return GM && GM->GetBuffs().BatAlways && GM->GetSkills().Has(jip::ESkill::BatPlush) && HotbarSlot != SlotBuild;
 }
 
-// 視線を変えず、描画するカメラだけをわずかに傾ける
-void AJIPCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
-{
-	Super::CalcCamera(DeltaTime, OutResult);
-	const AJIPGameMode* GM = GetGM();
-	if (!GM || !GM->GetSave() || GM->GetSave()->Options.bScreenShake) { OutResult.Rotation.Roll += BlowRoll; }
-}
-
 // 設定画面では Tick が止まるので、OFF にした時点で姿勢を戻す
 void AJIPCharacter::ResetToolMotion()
 {
-	BlowRoll = 0.f;
 	ToolLag = FVector::ZeroVector;
+	BlowKick = 0.f;
 	BlowerRoot->SetRelativeLocationAndRotation(BlowerMount, BlowerAngle);
 	VacuumRoot->SetRelativeLocationAndRotation(VacuumMount, VacuumAngle);
 	UpdateLeftHandVisibility();
@@ -602,11 +622,9 @@ void AJIPCharacter::UpdateToolMotion(float DeltaSeconds)
 	const AJIPGameMode* GM = GetGM();
 	const bool bPlaying = GM && GM->GetPhase() == EJIPPhase::Playing;
 	const bool bBlowing = bPlaying && HotbarSlot == SlotBlower && IsDigging();
-	const float T = static_cast<float>(GetWorld()->GetTimeSeconds());
 	const FRotator View = GetControlRotation();
 	const FRotator Turn = (View - PreviousView).GetNormalized();
 	PreviousView = View;
-	BlowRoll = 0.f;
 	if (!bDisableToolMotion)
 	{
 		const bool bMotion = !GM || !GM->GetSave() || GM->GetSave()->Options.bScreenShake;
@@ -615,13 +633,9 @@ void AJIPCharacter::UpdateToolMotion(float DeltaSeconds)
 		const FVector Target = (Walk - FVector(0., Turn.Yaw, Turn.Pitch) * Rate).GetClampedToMaxSize(2.);
 		ToolLag = bMotion && bPlaying ? FMath::VInterpTo(ToolLag, Target, DeltaSeconds, 11.f) : FVector::ZeroVector;
 		const FRotator Tilt(ToolLag.Z, ToolLag.Y, 0.);
-		FVector Kick = FVector::ZeroVector;
-		if (bMotion && bBlowing)
-		{
-			const float Strength = FMath::Min(0.15f, 0.05f + 0.018f * GM->GetSkills().BlowerLevel());
-			BlowRoll = Strength * FMath::Sin(T * 49.f);
-			Kick = FVector(-1.2 + 0.16 * FMath::Sin(T * 94.f), 0.10 * FMath::Sin(T * 78.f), 0.12 * FMath::Cos(T * 89.f));
-		}
+		// 吹いている間は、手元へ少し押し戻されるだけ。画面も道具も震わせない (うるさいと言われたのでやめた)
+		BlowKick = bMotion ? FMath::FInterpTo(BlowKick, bBlowing ? -1.2f : 0.f, DeltaSeconds, 14.f) : 0.f;
+		const FVector Kick(BlowKick, 0.f, 0.f);
 		BlowerRoot->SetRelativeLocationAndRotation(BlowerMount + ToolLag + Kick, BlowerAngle + Tilt);
 		VacuumRoot->SetRelativeLocationAndRotation(VacuumMount + ToolLag, VacuumAngle + Tilt);
 		// 探知を済ませてから、ぬいぐるみの表示だけをずらす
@@ -632,43 +646,102 @@ void AJIPCharacter::UpdateToolMotion(float DeltaSeconds)
 	}
 }
 
-void AJIPCharacter::GetWindStreaks(TArray<FWindStreak>& Out) const
+bool AJIPCharacter::IsBatFlying() const
 {
-	Out.Reset();
 	const AJIPGameMode* GM = GetGM();
-	if (!GM || GM->GetPhase() != EJIPPhase::Playing || HotbarSlot != SlotBlower || !IsDigging()) { return; }
-	const FTransform Nozzle = BlowerRoot->GetComponentTransform();
-	const FVector Tip = Nozzle.TransformPosition(FVector(52., 0., 0.));
-	// 照準の少し先 (約2m) へ向かって、広がりながら流れて消える
-	const FVector Aim = GetViewLocation() + GetViewDirection() * 200.;
-	const FVector Dir = (Aim - Tip).GetSafeNormal();
-	FVector Side, Up;
-	Dir.FindBestAxisVectors(Side, Up);
-	const float T = static_cast<float>(GetWorld()->GetTimeSeconds());
-	constexpr int32 Num = 14;
-	for (int32 I = 0; I < Num; ++I)
+	return IsBatActive() && GM && GM->GetBuffs().BatAlways;
+}
+
+// 目と体のまわりの光の輪。カメラの方を向けて、目は手前に、大きい輪は体の後ろに置く
+void AJIPCharacter::UpdateBatHalo(float Intensity)
+{
+	const bool bOn = Intensity > 0.01f && LeftHand->IsVisible();
+	const FVector Eye = GetViewLocation();
+	const FTransform& Hand = LeftHand->GetComponentTransform();
+	for (int32 I = 0; I < 3; ++I)
 	{
-		const float U = FMath::Frac(T * 2.6f + 0.382f * I);
-		const float Angle = I * 2.4f;   // 間があかないように散らす
-		const FVector Ray = Dir + (Side * FMath::Cos(Angle) + Up * FMath::Sin(Angle)) * (0.03f + 0.012f * I);
-		const float D = 6.f + 130.f * U;
-		Out.Add({ Tip + Ray * D, Tip + Ray * (D + 20.f + 40.f * U), FMath::Sin(PI * U) });
+		if (BatHalo[I]->IsVisible() != bOn) { BatHalo[I]->SetVisibility(bOn); }
+		if (!bOn || !HaloMaterial[I]) { continue; }
+		const bool bBack = I == 2;
+		const FVector Center = Hand.TransformPosition(bBack ? FVector(0., 0., 0.6) : FVector(4.4, I == 0 ? -2.02 : 2.02, 0.1));
+		const FVector ToEye = (Eye - Center).GetSafeNormal();
+		BatHalo[I]->SetWorldLocationAndRotation(Center + ToEye * (bBack ? -9.f : 1.6f), ToEye.Rotation());
+		const float Size = bBack ? 44.f + 20.f * Intensity : 5.5f + 5.f * Intensity;
+		BatHalo[I]->SetWorldScale3D(FVector(1.f, Size, Size));
+		HaloMaterial[I]->SetScalarParameterValue(TEXT("Strength"), (bBack ? 28.f : 34.f) * Intensity);
 	}
+}
+
+// The Seer のコウモリ: 羽ばたきながら、横でゆっくり浮き沈みする (動くのはコウモリだけ。画面は動かさない)
+void AJIPCharacter::UpdateBatFlight(float DeltaSeconds)
+{
+	if (!IsBatFlying()) { return; }
+	const AJIPGameMode* GM = GetGM();
+	// 近くにジョーカーがいると、少し早く羽ばたく
+	BatFlap = FMath::Fmod(BatFlap + DeltaSeconds * (2.1f + 1.6f * BatSignal), 1.f);
+	BatHover = FMath::Fmod(BatHover + DeltaSeconds, 200.f * PI);   // 下の速さはどれも 0.01 の倍数なので、ここで戻っても跳ねない
+	// 打ち下ろしは速く、持ち上げはゆっくり
+	const float Phase = 2.f * PI * BatFlap;
+	const float Beat = FMath::Sin(Phase + 0.45f * FMath::Sin(Phase));
+	const float Lift = 8.f + 30.f * Beat;
+	const float Twist = 12.f * FMath::Cos(Phase);
+	BatWingL->SetRelativeRotation(FRotator(Twist, 0.f, Lift));
+	BatWingR->SetRelativeRotation(FRotator(Twist, 0.f, -Lift));
+
+	// 設定「道具の揺れ」が OFF なら、羽ばたくだけで位置は動かさない
+	if (GM->GetSave() && !GM->GetSave()->Options.bScreenShake) { return; }
+	const float T = BatHover;
+	const FVector Float(0.9f * FMath::Sin(T * 0.83f), 1.5f * FMath::Sin(T * 1.07f), 1.7f * FMath::Sin(T * 1.9f) - 0.45f * Beat);
+	const FRotator Sway(3.f * FMath::Sin(T * 1.31f), 9.f * FMath::Sin(T * 0.71f), 5.f * FMath::Sin(T * 1.07f + 0.6f));
+	LeftHand->AddRelativeLocation(Float);
+	LeftHand->AddRelativeRotation(Sway);
+}
+
+// ブロアーの風の見た目 (画面に描くのではなく、空間の中に出す)
+void AJIPCharacter::UpdateBlowFx(float DeltaSeconds)
+{
+	const AJIPGameMode* GM = GetGM();
+	UJIPBlowFx::FState State;
+	State.bBlowing = GM && GM->GetPhase() == EJIPPhase::Playing && HotbarSlot == SlotBlower && IsDigging();
+	State.Tip = BlowerRoot->GetComponentTransform().TransformPosition(FVector(52., 0., 0.));
+	State.Camera = GetViewLocation();
+	State.bHit = bBlowHit;
+	State.End = bBlowHit ? BlowHit : GetViewLocation() + GetViewDirection() * 230.;
+	if (const AJIPCardField* Field = GetField(); Field && bBlowHit)
+	{
+		constexpr float D = 30.f;
+		const float X = static_cast<float>(BlowHit.X), Y = static_cast<float>(BlowHit.Y);
+		State.Normal = FVector(Field->GetGroundHeight(X - D, Y) - Field->GetGroundHeight(X + D, Y), Field->GetGroundHeight(X, Y - D) - Field->GetGroundHeight(X, Y + D), 2.f * D).GetSafeNormal();
+	}
+	if (GM)
+	{
+		State.Radius = GM->GetSkills().BlowerRadius() * GM->GetBuffs().ToolRange;
+		State.Power = FMath::Clamp(GM->GetSkills().BlowerLevel() / 5.f, 0.f, 1.f);
+	}
+	if (HotbarSlot != SlotBlower) { BlowFx->Cut(); }
+	BlowFx->Advance(DeltaSeconds, State);
 }
 
 void AJIPCharacter::UpdateLeftHandVisibility()
 {
 	const bool bBatActive = IsBatActive();
-	LeftHand->SetVisibility(bBatActive, true);
-	// ほかの道具と一緒に持つときは、少し上・左にずらして、重ならないようにする
-	const bool bCompanion = bBatActive && HotbarSlot != SlotBat;
-	LeftHand->SetRelativeLocationAndRotation(bCompanion ? FVector(44.f, -37.f, -9.f) : FVector(42.f, -24.f, -21.f), FRotator(0., 160., 0.));
+	// 変わったときだけ切り替える (毎フレーム呼ぶと、子の部品まで描き直しの対象になる)
+	if (LeftHand->IsVisible() != bBatActive) { LeftHand->SetVisibility(bBatActive, true); }
+	// The Seer を取ると、大きな羽で横を飛ぶ (どの道具を持っていても)。取るまでは、左手に乗せて持つ
+	const bool bFly = IsBatFlying();
+	LeftHand->SetRelativeLocationAndRotation(bFly ? BatFly : BatMount, FRotator(0., 160., 0.));
+	LeftHand->SetRelativeScale3D(FVector(bFly ? 0.85f : 0.95f));
+	auto Show = [](UStaticMeshComponent* C, bool bOn) { if (C->IsVisible() != bOn) { C->SetVisibility(bOn); } };
+	Show(BatHand, bBatActive && !bFly);
+	Show(BatWings, bBatActive && !bFly);
+	Show(BatWingL, bFly);
+	Show(BatWingR, bFly);
 	const bool bShowBlower = HotbarSlot == SlotBlower;
 	BlowerRoot->SetVisibility(bShowBlower);
 	BlowerBody->SetVisibility(bShowBlower);
-	BlowerTube->SetVisibility(bShowBlower);
-	BlowerNozzle->SetVisibility(bShowBlower);
-	VacuumRoot->SetVisibility(HotbarSlot == SlotVacuum, true);
+	const bool bShowVacuum = HotbarSlot == SlotVacuum;
+	if (VacuumRoot->IsVisible() != bShowVacuum) { VacuumRoot->SetVisibility(bShowVacuum, true); }
+	HandLight->SetVisibility(bBatActive || bShowBlower || bShowVacuum);
 }
 
 bool AJIPCharacter::GetBuildChoice(jip::EMachine& Out) const
@@ -1188,16 +1261,18 @@ void AJIPCharacter::UpdateBat(float DeltaSeconds)
 	{
 		FVector Pos;
 		float Dist = 0.f;
-		const float Range = GM ? GM->GetSkills().BatRange() : BatRange;
-		if (Field->FindNearestJoker(BatBody->GetComponentLocation(), Range, Pos, Dist))
+		const float Range = GM ? GM->GetSkills().BatRange() + GM->GetBuffs().BatRange : BatRange;
+		const FVector Sense = Camera->GetComponentTransform().TransformPosition(HotbarSlot == SlotBat ? BatSense : BatSenseCompanion);
+		if (Field->FindNearestJoker(Sense, Range, Pos, Dist))
 		{
 			Target = 1.f - Dist / Range;
 			// コウモリの耳 (スキル): 耳がいちばん近いジョーカーの方 (地中なら下向き) を向く
 			if (GM && GM->GetSkills().Has(jip::ESkill::BatEars))
 			{
-				const FVector WorldDir = (Pos - BatBody->GetComponentLocation()).GetSafeNormal();
+				const FVector WorldDir = (Pos - Sense).GetSafeNormal();
 				const FVector LocalDir = LeftHand->GetComponentTransform().InverseTransformVectorNoScale(WorldDir);
-				EarTarget = FQuat::FindBetweenNormals(FVector::UpVector, LocalDir);
+				// 耳が頭に埋まらないよう、倒す角度は 3 割にする (向きと、深いほど大きく倒れることは同じ)
+				EarTarget = FQuat::Slerp(FQuat::Identity, FQuat::FindBetweenNormals(FVector::UpVector, LocalDir), 0.3f);
 			}
 		}
 	}
@@ -1208,17 +1283,22 @@ void AJIPCharacter::UpdateBat(float DeltaSeconds)
 		BatEarL->SetRelativeRotation(EarQuat);
 		BatEarR->SetRelativeRotation(EarQuat);
 	}
+	if (TestBatSignal >= 0.f) { Target = TestBatSignal; }
 	BatSignal = FMath::FInterpTo(BatSignal, Target, DeltaSeconds, 6.f);
 
 	// 近いほど強く・速く点滅する。距離の数字は出さない
 	BatPhase += DeltaSeconds * (1.2f + 9.f * BatSignal);
 	const float Blink = GM && GM->GetSave() && GM->GetSave()->Options.bReduceFlashing ? 0.5f : 0.5f + 0.5f * FMath::Sin(BatPhase * 2.f * PI);
-	const float Intensity = BatSignal > 0.01f ? BatSignal * (0.35f + 0.65f * Blink) : 0.f;
+	// 範囲に入ったら、端でもはっきり分かる強さから始める (弱すぎると、光っているのに気づけない)
+	const float Near = BatSignal > 0.01f ? FMath::SmoothStep(0.f, 0.06f, BatSignal) * (0.45f + 0.55f * BatSignal) : 0.f;
+	const float Intensity = Near * (0.30f + 0.70f * Blink);
 	if (EyeMaterial)
 	{
-		EyeMaterial->SetVectorParameterValue(TEXT("Emissive"), FLinearColor(40.f, 5.f, 1.5f) * Intensity);
+		EyeMaterial->SetScalarParameterValue(TEXT("Glow"), 750.f * Intensity);
 	}
-	BatGlow->SetIntensity(4.f * Intensity);
+	BatGlow->SetIntensity(0.5f * Intensity);
+	if (WingMaterial) { WingMaterial->SetScalarParameterValue(TEXT("Glow"), 6.f + 260.f * Intensity); }   // 羽の下の縁。ふだんもうっすら光る
+	BatShine = Intensity;
 }
 
 // ============================================================================

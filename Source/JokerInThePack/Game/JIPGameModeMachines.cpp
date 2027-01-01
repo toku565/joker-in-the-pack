@@ -905,14 +905,26 @@ void AJIPGameMode::TickShowcase(float DeltaSeconds, APlayerController* PC, AJIPC
 		{
 			const FVector Loc(X, Sp.Y, 0.f);
 			AJIPMachine* M = GetWorld()->SpawnActor<AJIPMachine>(ClassFor(Sp.Kind), Loc, FRotator(0.f, Sp.Yaw, 0.f), P);
-			if (M) { Machines.Add(M); }
+			if (M)
+			{
+				Machines.Add(M);
+				// 樽の中身と、止まったジョーカーの見え方も撮る
+				for (int32 I = 0; I < 400; ++I)
+				{
+					jip::Card C;
+					C.Suit = static_cast<uint8>(I % 4); C.Rank = static_cast<uint8>(1 + I % 13); C.Back = static_cast<uint8>(I % 4);
+					if (I < 2) { C.Kind = static_cast<uint8>(jip::ECardKind::Joker); C.JokerId = static_cast<uint8>(1 + I * 4); }
+					M->AcceptInput(C, {});
+				}
+			}
 			ShowViews.Add({ FString(Sp.Name) + TEXT("_front"), Loc + FVector(330.f, 0.f, 150.f), Loc + FVector(0.f, 0.f, 45.f) });
 			ShowViews.Add({ FString(Sp.Name) + TEXT("_angle"), Loc + FVector(230.f, 250.f, 130.f), Loc + FVector(0.f, 0.f, 45.f) });
+			if (Sp.Kind == jip::EMachine::Sorter || Sp.Kind == jip::EMachine::SortBander) { ShowViews.Add({ FString(Sp.Name) + TEXT("_close"), Loc + FVector(125.f, -60.f, 125.f), Loc + FVector(0.f, -18.f, 42.f) }); }
 		}
-		// コンベアは長いので、横から
-		const FVector ConvLoc(X + 450.f, -300.f, 0.f);
+		const FVector ConvLoc(X, 760.f, 0.f);
 		if (AJIPMachine* Cv = GetWorld()->SpawnActor<AJIPMachine>(ClassFor(jip::EMachine::Conveyor), ConvLoc, FRotator(0.f, 90.f, 0.f), P)) { Machines.Add(Cv); }
-		ShowViews.Add({ TEXT("Conveyor_side"), ConvLoc + FVector(-260.f, 150.f, 110.f), ConvLoc + FVector(0.f, 150.f, 15.f) });
+		ShowViews.Add({ TEXT("Conveyor_side"), ConvLoc + FVector(190.f, 110.f, 120.f), ConvLoc + FVector(0.f, 120.f, 15.f) });
+		ShowViews.Add({ TEXT("Conveyor_end"), ConvLoc + FVector(70.f, -70.f, 90.f), ConvLoc + FVector(0.f, 60.f, 15.f) });
 		if (Tray)
 		{
 			const FVector T = Tray->GetActorLocation();
@@ -1128,6 +1140,18 @@ void AJIPGameMode::TickSmoothTest(float DeltaSeconds, APlayerController* PC, AJI
 	R.Yaw += 35.f * FMath::Sin((T - 3.f) * 1.1f);
 	R.Pitch = -10.f;
 	PC->SetControlRotation(R);
+	if (FParse::Param(FCommandLine::Get(), TEXT("JIPSaveShots")))
+	{
+		// セーブの場所を歩いた様子を 2 秒ごとに撮り、覆われていない小区画も記録する (save_*)
+		static int32 Shot = 0;
+		if (T >= 4.f + 2.f * Shot && Shot < 7)
+		{
+			const FJIPFieldStats St = Field->GetStats(true);
+			Log(FString::Printf(TEXT("save_%d t=%.1f near=%d bare=%d thin=%d awake=%d at=%s"), Shot, T, St.NearSubs, St.NearBare, St.NearThin, St.AwakeCards, *Cam.ToCompactString()));
+			AutoTestShot(FString::Printf(TEXT("save_%d"), Shot));
+			++Shot;
+		}
+	}
 	if (T < 17.f) { Ch->AddMovementInput(ToPile, 1.f); }
 	if (T > 3.5f && T < 17.f && DeltaSeconds > 0.f && SmoothPrevDt > 0.f)
 	{

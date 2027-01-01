@@ -108,18 +108,12 @@ protected:
 	FJIPObstacle BoxObstacle(const FVector& LocalCenter, float HalfX, float HalfY, float Height) const;
 	FJIPObstacle RoundObstacle(const FVector& LocalCenter, float Radius, float Height) const;
 	UStaticMeshComponent* MakePart(const TCHAR* Name, USceneComponent* Parent, UStaticMesh* Mesh, const FVector& Loc, const FVector& Scale, const FRotator& Rot = FRotator::ZeroRotator, bool bCollide = true);
-	// ---- 見た目の細部 (ボルト・通気口・フランジなど。コンストラクタから呼ぶ。影は落とさない) ----
-	// 円周上に小さなボルト (球) を並べる (XY 平面)
-	void AddBolts(const TCHAR* Prefix, USceneComponent* Parent, const FVector& Center, float Radius, int32 Count, float BoltRadius = 2.f);
-	void AddBolt(const TCHAR* Name, USceneComponent* Parent, const FVector& Loc, float BoltRadius = 2.f);
-	// 通気口のスリット (細い板) を Step ずつずらして Count 本
-	void AddLouvers(const TCHAR* Prefix, USceneComponent* Parent, const FVector& First, const FVector& Step, int32 Count, const FVector& SizeCm);
-	// 黄と黒の警告縞を Step ずつずらして Count 本
-	void AddHazardStrip(const TCHAR* Prefix, USceneComponent* Parent, const FVector& First, const FVector& Step, int32 Count, const FVector& SizeCm);
-	// パイプなどの継ぎ目のフランジ (薄い円盤)。Rot で向きを変える
-	void AddFlange(const TCHAR* Name, USceneComponent* Parent, const FVector& Loc, float DiameterCm, float HeightCm, const FRotator& Rot = FRotator::ZeroRotator);
-	// 名前 (Bolt / Flange / Louver / Haz / Roller / Antenna / Dial / Lens) で、細部の色を決める
-	void ApplyDetailStyle();
+	// 当たる形だけの部品 (見えない)。設置できるかの判定にも使う
+	UStaticMeshComponent* MakeBlock(const TCHAR* Name, UStaticMesh* Mesh, const FVector& Loc, const FVector& Scale, const FRotator& Rot = FRotator::ZeroRotator);
+	// Blender で作った見た目の部品 (/Game/JokerInThePack/Models/<Model>/SM_<Model>_<Part>)。当たり判定なし
+	static UStaticMesh* FindModel(const TCHAR* Model, const TCHAR* Part);
+	void PaintCovers(UStaticMeshComponent* A, UStaticMeshComponent* B);
+	UStaticMeshComponent* MakeModel(const TCHAR* Name, USceneComponent* Parent, const TCHAR* Model, const TCHAR* Part, const FVector& Loc = FVector::ZeroVector, bool bShadow = true);
 
 	UMaterialInstanceDynamic* Paint(UStaticMeshComponent* Part, const FLinearColor& Color, float Roughness = 0.6f, float Metallic = 0.f, const FLinearColor& Emissive = FLinearColor::Black);
 	static void SetEmissive(UMaterialInstanceDynamic* Mat, const FLinearColor& Emissive);
@@ -129,6 +123,7 @@ protected:
 	bool bEnabled = true;
 	float PowerFactor = 0.f;
 	int32 LastPowerLabel = -3;   // -2: OFF、-1: 電力なし、0以上: 供給率 (%)
+	double LastPowerLabelTime = -10.0;
 
 	UPROPERTY(Transient) TObjectPtr<UStaticMesh> CubeMesh;
 	UPROPERTY(Transient) TObjectPtr<UStaticMesh> CylinderMesh;
@@ -163,10 +158,7 @@ private:
 	float DrawKw = 0.f;
 	float Shake = 0.f;
 
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Body;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Engine;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Hopper;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Pipe;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Lamp;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Gauge;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UPointLightComponent> Glow;
@@ -215,15 +207,7 @@ private:
 
 	FVector GetIntake() const;
 
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Base;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Body;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> FanRoot;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BladeA;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BladeB;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PipeUp;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PipeAcross;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PipeDown;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PortBall;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Lamp;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Lamp2;   // 目は2つ (顔)
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Gauge;   // 口 (箱の量)
@@ -297,11 +281,10 @@ private:
 	static constexpr int32 NumStripes = 8;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Belt;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Lid;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> RailL;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> RailR;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> FrameL;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> FrameR;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> FrameX[3];
+	static constexpr float SegmentCm = 30.f;   // 見た目の1区間
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UInstancedStaticMeshComponent> Segments;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> RingStart;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> RingEnd;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> CollarStart;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> CollarEnd;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Stripes[NumStripes];
@@ -352,6 +335,7 @@ public:
 	static constexpr float BinOffsetCm = 37.5f;    // 本体の中心から箱の中心まで (2つの箱はほぼくっついている。本体はその上に浮いている)
 	static constexpr float BinRadiusCm = 35.f;     // 丸い箱 (樽) の半径
 	static constexpr float BinHeightCm = 26.f;     // 樽の高さ
+	static constexpr float CoverZ = 28.9f;         // 樽の透明なカバーの高さ
 
 private:
 	virtual void GatherPacks(jip::Packages& Out) const override { Out.Append(Model.InPacks, 0); Out.Append(Model.OutPacks, Model.InputCount()); }
@@ -364,15 +348,17 @@ private:
 	EPart NearestPart(const FVector& PlayerLocation) const;
 	FVector PartLocation(EPart Part) const;
 
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> InBin;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> InFill;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> OutBin;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> OutFill;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> LidIn;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> LidOut;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Machine;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Hover;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Panel;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PipeInV;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PipeOutV;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Roller;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UInstancedStaticMeshComponent> JokerShow;
+	TArray<jip::Card, TInlineAllocator<3>> ShownJokers;
+	void UpdateJokerShow();
+	float RollerAngle = 0.f;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> BeaconRoot;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BeaconDome;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BeaconBar;
@@ -434,17 +420,9 @@ private:
 	int32 CargoCap() const;
 	FString StateText() const;
 
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Pad;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PadRing;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BoxBody;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BoxLid;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PortBall;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Lamp;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Gauge;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> DroneRoot;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> DroneBody;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> ArmA;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> ArmB;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Rotors[4];
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UPointLightComponent> DroneLight;
 	UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> LampMat;
@@ -502,16 +480,18 @@ private:
 	bool IsSortBander() const { return Kind == jip::EMachine::SortBander || Kind == jip::EMachine::Packer; }   // 帯掛け仕分け機と、箱詰め仕分け機
 	bool IsBoxing() const { return Kind == jip::EMachine::Packer; }   // 箱詰め仕分け機 (帯掛けのあと、箱に詰める)
 
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> InBin;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> InFill;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> OutBin;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> OutFill;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> LidIn;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> LidOut;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Machine;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Hover;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Panel;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Mark;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PipeInV;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> PipeOutV;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> BaseModel;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Reel;     // 帯のロール (帯掛け)
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Roller;   // 帯を送るローラー (帯掛け)
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Press;    // 箱へ押し込む板 (箱詰め)
+	FVector PressHome = FVector::ZeroVector;
+	float RollerAngle = 0.f;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UTextRenderComponent> InLabel;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UTextRenderComponent> OutLabel;
 	// 帯付け仕分け機: 裏柄ごとの、52枚への進み具合の棒 (そろうと緑) と、ジョーカーのパトランプ

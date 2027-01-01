@@ -1,5 +1,4 @@
 #include "Game/JIPHUD.h"
-#include "CanvasItem.h"
 #include "RenderUtils.h"
 #include "Game/JIPOptions.h"
 #include "Misc/App.h"
@@ -8,6 +7,9 @@
 #include "Cards/JIPCardField.h"
 #include "Core/JIPRules.h"
 #include "Camera/PlayerCameraManager.h"
+#include "CanvasItem.h"
+#include "EngineFontServices.h"
+#include "Fonts/FontMeasure.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/Font.h"
@@ -181,12 +183,42 @@ FString AJIPHUD::CardName(const jip::Card& C)
 // ============================================================================
 // 描画の部品
 // ============================================================================
+// 文字は、出す大きさそのもので字の形を作って描く。
+// (エンジンの DrawText は、決まった大きさの字を画像として引き伸ばすので、にじむ)
+FSlateFontInfo AJIPHUD::SharpFont(const UFont* Font, float Scale)
+{
+	if (!Font || Font->FontCacheType != EFontCacheType::Runtime) { Font = GEngine->GetMediumFont(); }
+	FSlateFontInfo Info = Font->GetLegacySlateFontInfo();
+	const float Size = Info.Size * Scale;
+	// 大きさの種類が増えすぎないように刻む (動きながら大きさが変わる文字があるため)
+	const float Step = Size < 24.f ? 0.5f : (Size < 60.f ? 1.f : 2.f);
+	Info.Size = FMath::Max(1.f, FMath::RoundToFloat(Size / Step) * Step);
+	return Info;
+}
+
+void AJIPHUD::SharpSize(const FString& Str, float& OutW, float& OutH, const UFont* Font, float Scale) const
+{
+	OutW = OutH = 0.f;
+	const TSharedPtr<FSlateFontMeasure> Measure = FEngineFontServices::Get().GetFontMeasure();
+	if (!Measure.IsValid()) { return; }
+	const FVector2D Size(Measure->Measure(Str, SharpFont(Font, Scale)));
+	OutW = static_cast<float>(Size.X);
+	OutH = static_cast<float>(Size.Y);
+}
+
+void AJIPHUD::SharpText(const FString& Str, const FLinearColor& Color, float X, float Y, const UFont* Font, float Scale)
+{
+	FCanvasTextItem Item(FVector2D(X, Y), FText::FromString(Str), SharpFont(Font, Scale), Color);
+	Item.BlendMode = SE_BLEND_Translucent;
+	Canvas->DrawItem(Item);
+}
+
 void AJIPHUD::Label(const FString& RawStr, float X, float Y, const FLinearColor& Color, UFont* Font, float Scale, int32 Align, float MaxWidth, float MaxHeight, bool bTranslate)
 {
 	const FString Str = bTranslate ? JIPLoc::Localize(RawStr) : RawStr;   // 中国語のときだけ、ここで置き換わる
 	float Sc = Scale * S * TextBoost;
 	float W = 0.f, H = 0.f;
-	GetTextSize(Str, W, H, Font, Sc);
+	SharpSize(Str, W, H, Font, Sc);
 	if (bLabelBg && Align == 1 && X == Canvas->ClipX * 0.5f && MaxWidth <= 0.f)
 	{
 		MaxWidth = CenterWidth;
@@ -207,8 +239,12 @@ void AJIPHUD::Label(const FString& RawStr, float X, float Y, const FLinearColor&
 		const float PadX = 7.f * S, PadY = 2.f * S;
 		Box(X - PadX, Y - PadY, W + PadX * 2.f, H + PadY * 2.f, FLinearColor(0.f, 0.f, 0.f, 0.5f * Color.A));
 	}
-	DrawText(Str, FLinearColor(0.f, 0.f, 0.f, 0.8f * Color.A), X + 2.f * S, Y + 2.f * S, Font, Sc);
-	DrawText(Str, Color, X, Y, Font, Sc);
+	// 字の形がぼやけて見えないよう、影は近くに、位置は画面のドットに合わせる
+	X = FMath::RoundToFloat(X);
+	Y = FMath::RoundToFloat(Y);
+	const float Drop = FMath::Max(1.f, FMath::RoundToFloat(1.4f * S));
+	SharpText(Str, FLinearColor(0.f, 0.f, 0.f, 0.8f * Color.A), X + Drop, Y + Drop, Font, Sc);
+	SharpText(Str, Color, X, Y, Font, Sc);
 }
 
 void AJIPHUD::Box(float X, float Y, float W, float H, const FLinearColor& Color)
@@ -345,7 +381,6 @@ void AJIPHUD::DrawHUD()
 	NoticeX = FMath::Max(ScreenW * 0.5f, (NoticeLeft + NoticeRight) * 0.5f);
 	NoticeWidth = FMath::Min(CenterWidth, 2.f * (NoticeRight - NoticeX));
 
-	DrawWind();   // パネルや文字より後ろに
 	TextBoost = 1.3f;
 	if (!HO.bHideHud)
 	{
@@ -406,15 +441,36 @@ static const AJIPMachine* JokerInteractionTarget(const AJIPCharacter* Ch)
 }
 
 // ---- 右上 ----
+// 使っている電力の数字を落ち着かせる。装置は 1 秒に何度も動いたり休んだりするので、直近 4 秒でいちばん多かった値を出す
+// (増えたときはすぐ、減ったときは少し待ってから変わる)
+float AJIPHUD::SteadyPower(float Now)
+{
+	constexpr double Hold = 4.0;
+	const double Time = FPlatformTime::Seconds();
+	if (Now >= PowerShown)
+	{
+		PowerShown = Now;
+		PowerPeak = 0.f;
+		PowerUntil = Time + Hold;
+	}
+	else
+	{
+		PowerPeak = FMath::Max(PowerPeak, Now);
+		if (Time >= PowerUntil)
+		{
+			PowerShown = PowerPeak;
+			PowerPeak = 0.f;
+			PowerUntil = Time + Hold;
+		}
+	}
+	return PowerShown;
+}
+
 void AJIPHUD::DrawStats()
 {
 	const AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
 	UFont* Big = GEngine->GetLargeFont();
 	UFont* Mid = GEngine->GetMediumFont();
-	// 大きく拡大する文字 (所持金) は、拡大しても滲まない距離場フォントで描く
-	static TWeakObjectPtr<UFont> CrispFont;
-	if (!CrispFont.IsValid()) { CrispFont = LoadObject<UFont>(nullptr, TEXT("/Engine/EngineFonts/RobotoDistanceField.RobotoDistanceField")); }
-	UFont* Money_ = CrispFont.IsValid() ? CrispFont.Get() : Big;
 
 	struct FStatRow { FString Text; FLinearColor Color; UFont* Font; float Scale; float Height; };
 	TArray<FStatRow, TInlineAllocator<24>> Rows;
@@ -423,13 +479,13 @@ void AJIPHUD::DrawStats()
 	{
 		if (!Face) { Face = Mid; }
 		float TW = 0.f, TH = 0.f;
-		GetTextSize(JIPLoc::Localize(Text), TW, TH, Face, Scale * S * TextBoost);
+		SharpSize(JIPLoc::Localize(Text), TW, TH, Face, Scale * S * TextBoost);
 		Width = FMath::Max(Width, TW);
 		TH += 5.f * S;
 		Height += TH;
 		Rows.Add({ MoveTemp(Text), Color, Face, Scale, TH });
 	};
-	Add(Money(static_cast<int64>(ShownChips)), HudGold, 1.6f, Money_);
+	Add(Money(static_cast<int64>(ShownChips)), HudGold, 2.5f, Big);
 	Add(FString::Printf(TEXT("%s  %d / %d"), JIP_TR("Jokers", "ジョーカー"), GM->GetFoundJokers().Num(), GM->GetJokersTotal()), HudGold, 1.28f);
 	Add(FString::Printf(TEXT("%s  %s"), JIP_TR("Cards left", "残り枚数"), *Num(GM->GetRemainingCards())), FLinearColor::White);
 	Add(FString::Printf(TEXT("%s  %s"), JIP_TR("Per minute", "毎分"), *Money(GM->GetCentsPerMinute())), FLinearColor::White);
@@ -443,6 +499,7 @@ void AJIPHUD::DrawStats()
 	Add(FString::Printf(TEXT("%s  %s"), JIP_TR("Time", "時間"), *Clock(GM->GetElapsedSeconds())), FLinearColor::White);
 	float Demand = 0.f, Supply = 0.f;
 	GM->GetPowerSummary(Demand, Supply);
+	Demand = SteadyPower(Demand);
 	if (Demand > 0.f || Supply > 0.f)
 	{
 		Add(FString::Printf(TEXT("%s  %s / %s kW"), JIP_TR("Power", "電力"), *FString::SanitizeFloat(Demand, 0), *FString::SanitizeFloat(Supply, 0)),
@@ -971,13 +1028,13 @@ TArray<FString> AJIPHUD::WrapLines(const FString& Text, UFont* Font, float Scale
 	{
 		int32 Low = Start + 1, High = Text.Len();
 		float RemainingW = 0.f, RemainingH = 0.f;
-		GetTextSize(Text.Mid(Start), RemainingW, RemainingH, Font, Scale * S * TextBoost);
+		SharpSize(Text.Mid(Start), RemainingW, RemainingH, Font, Scale * S * TextBoost);
 		if (RemainingW <= Width) { Lines.Add(Text.Mid(Start)); break; }
 		while (Low < High)
 		{
 			const int32 Probe = (Low + High + 1) / 2;
 			float TW = 0.f, TH = 0.f;
-			GetTextSize(Text.Mid(Start, Probe - Start), TW, TH, Font, Scale * S * TextBoost);
+			SharpSize(Text.Mid(Start, Probe - Start), TW, TH, Font, Scale * S * TextBoost);
 			if (TW <= Width) { Low = Probe; }
 			else { High = Probe - 1; }
 		}
@@ -1368,35 +1425,6 @@ FJIPCrosshair* AJIPHUD::GetCrosshair() const
 	const AJIPGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<AJIPGameMode>() : nullptr;
 	UJIPSaveGame* Save = GM ? GM->GetSave() : nullptr;
 	return Save ? &Save->Crosshair : nullptr;
-}
-
-// ブロアーの風: 先へ行くほど白い、細い三角の筋
-void AJIPHUD::DrawWind()
-{
-	const AJIPCharacter* Ch = Cast<AJIPCharacter>(GetOwningPawn());
-	if (!Ch) { return; }
-	TArray<AJIPCharacter::FWindStreak> Streaks;
-	Ch->GetWindStreaks(Streaks);
-	TArray<FCanvasUVTri> Tris;
-	for (const AJIPCharacter::FWindStreak& W : Streaks)
-	{
-		const FVector A = Project(W.Tail), B = Project(W.Head);
-		if (A.Z <= 0. || B.Z <= 0.) { continue; }   // カメラの後ろ
-		const FVector2D P0(A.X, A.Y), P1(B.X, B.Y);
-		const FVector2D Dir = (P1 - P0).GetSafeNormal();
-		const FVector2D N = FVector2D(-Dir.Y, Dir.X) * (3.4f * S);
-		FCanvasUVTri Tri;
-		Tri.V0_Pos = P0;
-		Tri.V1_Pos = P1 + N;
-		Tri.V2_Pos = P1 - N;
-		Tri.V0_Color = FLinearColor(1.f, 1.f, 1.f, 0.f);
-		Tri.V1_Color = Tri.V2_Color = FLinearColor(0.93f, 0.98f, 1.f, 0.7f * W.Alpha);
-		Tris.Add(Tri);
-	}
-	if (Tris.IsEmpty()) { return; }
-	FCanvasTriangleItem Item(Tris, GWhiteTexture);
-	Item.BlendMode = SE_BLEND_Translucent;
-	Canvas->DrawItem(Item);
 }
 
 void AJIPHUD::HudLine(float X1, float Y1, float X2, float Y2, const FLinearColor& Color, float Thickness)
@@ -2857,13 +2885,36 @@ int32 AJIPHUD::GetTreeSkillUnderMouse() const
 // 円 (横に細く切った帯で塗る)
 void AJIPHUD::FillDisc(float CX, float CY, float R, const FLinearColor& Col)
 {
-	const float Step = FMath::Max(FMath::Max(2.f, 3.f * S), R / 60.f);
-	for (float Dy = -R; Dy < R; Dy += Step)
+	if (R <= 0.f) { return; }
+	// 三角を並べた円。縁の 1.5 ドットは透明へぼかして、ギザギザを消す
+	const int32 N = FMath::Clamp(FMath::CeilToInt(R * 0.9f), 20, 96);
+	const float Soft = FMath::Min(1.5f, R * 0.5f);
+	FLinearColor Clear = Col;
+	Clear.A = 0.f;
+	TArray<FCanvasUVTri> Tris;
+	Tris.Reserve(N * 3);
+	auto Add = [&Tris](const FVector2D& A, const FVector2D& B, const FVector2D& C, const FLinearColor& CA, const FLinearColor& CB, const FLinearColor& CC)
 	{
-		const float Mid = FMath::Min(R, FMath::Abs(Dy) + Step * 0.5f);
-		const float Hw = FMath::Sqrt(FMath::Max(0.f, R * R - Mid * Mid));
-		DrawRect(Col, FMath::RoundToFloat(CX - Hw), FMath::RoundToFloat(CY + Dy), FMath::Max(1.f, FMath::RoundToFloat(Hw * 2.f)), Step);
+		FCanvasUVTri T;
+		T.V0_Pos = A; T.V1_Pos = B; T.V2_Pos = C;
+		T.V0_Color = CA; T.V1_Color = CB; T.V2_Color = CC;
+		Tris.Add(T);
+	};
+	const FVector2D Mid(CX, CY);
+	FVector2D Prev(1., 0.);
+	for (int32 I = 1; I <= N; ++I)
+	{
+		const float A = 2.f * PI * I / N;
+		const FVector2D Dir(FMath::Cos(A), FMath::Sin(A));
+		const FVector2D P0 = Mid + Prev * (R - Soft), P1 = Mid + Dir * (R - Soft), Q0 = Mid + Prev * R, Q1 = Mid + Dir * R;
+		Add(Mid, P0, P1, Col, Col, Col);
+		Add(P0, Q0, Q1, Col, Clear, Clear);
+		Add(P0, Q1, P1, Col, Clear, Col);
+		Prev = Dir;
 	}
+	FCanvasTriangleItem Item(Tris, GWhiteTexture);
+	Item.BlendMode = SE_BLEND_Translucent;
+	Canvas->DrawItem(Item);
 }
 
 void AJIPHUD::DrawSkillGlow(float CX, float CY, float Size, const FLinearColor& Col, float Pulse, float Flash)
@@ -3045,8 +3096,8 @@ void AJIPHUD::DrawTree()
 	const float L = 40.f * S;
 	Label(JIP_TR("SKILL TREE", "スキルツリー"), L, 34.f * S, HudGold, Big, 1.6f, 0, Canvas->ClipX * 0.45f, 46.f * S);
 	Label(JIP_TR("Spend chips to unlock along the lines. Everything resets when the run ends.",
-		"稼いだチップで、線でつながった先へ開放していきます。ランが終わるとすべてリセットされます。"), L, 84.f * S, HudDim, Mid, 1.f, 0, Canvas->ClipX - 2.f * L - 630.f * S, 38.f * S);
-	Label(Money(static_cast<int64>(ShownChips)), Canvas->ClipX - L, 34.f * S, HudGold, Big, 1.6f, 2, Canvas->ClipX * 0.45f, 46.f * S);
+		"稼いだチップで、線でつながった先へ開放していきます。ランが終わるとすべてリセットされます。"), L, 82.f * S, HudDim, Mid, 1.2f, 0, Canvas->ClipX - 2.f * L - 630.f * S, 38.f * S);
+	Label(Money(static_cast<int64>(ShownChips)), Canvas->ClipX - L, 10.f * S, HudGold, Big, 3.2f, 2, Canvas->ClipX * 0.45f, 68.f * S);
 
 	// ---- 木: 行 = 系統、列 = 左から右へ開放が進む。線は「前提のスキル」から引く ----
 	const float LabelW = 140.f * S;
@@ -3243,7 +3294,7 @@ void AJIPHUD::DrawTree()
 		const bool bSel = (Id == TreeSel);
 		Frame(R.X, R.Y, R.W, R.H, bMissionNode ? FLinearColor(1.f, 0.85f, 0.35f, 0.6f + 0.4f * MPulse) : (bSel ? FLinearColor(1.f, 0.82f, 0.35f) : Edge), (bSel || bMissionNode) ? 3.5f : EdgeW);
 		if (bSel) { Frame(R.X + 4.f * S, R.Y + 4.f * S, R.W - 8.f * S, R.H - 8.f * S, FLinearColor::White, 1.f); }
-		const float TextScale = R.H < 34.f * S ? 0.9f : 1.05f;
+		const float TextScale = R.H < 34.f * S ? 1.f : 1.3f;
 		// アイコン: 開放済みは系統の色で光る / 買えるものは白 / ほかは暗く
 		const float IconSize = FMath::Min(R.H - 12.f * S, 30.f * S);
 		const float IconCX = R.X + 9.f * S + IconSize * 0.5f;
@@ -3263,13 +3314,13 @@ void AJIPHUD::DrawTree()
 		const float NameX = R.X + IconSize + 16.f * S;
 		const float Available = R.W - IconSize - 34.f * S;
 		float PriceW = 0.f, PriceH = 0.f;
-		GetTextSize(JIPLoc::Localize(Right), PriceW, PriceH, Mid, TextScale * S);
+		SharpSize(JIPLoc::Localize(Right), PriceW, PriceH, Mid, TextScale * S);
 		PriceW = FMath::Min(PriceW + 2.f * S, Available * 0.49f);
-		const float TextY = R.Y + R.H * 0.5f - 10.f * S * TextScale;
+		const float TextY = R.Y + (R.H - FMath::Min(PriceH, R.H - 4.f * S)) * 0.5f;   // 枠の上下の真ん中
 		const FString Name = Sk == jip::ESkill::BatPlush ? FString(JIP_TR("Bat plush", "コウモリ")) :
 			FString(UTF8_TO_TCHAR(jip::SkillName(Sk))).Replace(TEXT("ブロワー"), TEXT("ブロアー"));
-		Label(Name, NameX, TextY, Text, Mid, TextScale, 0, Available - PriceW, R.H - 16.f * S);
-		Label(Right, R.X + R.W - 10.f * S, TextY, PriceColor, Mid, TextScale, 2, PriceW, R.H - 16.f * S);
+		Label(Name, NameX, TextY, Text, Mid, TextScale, 0, Available - PriceW, R.H - 4.f * S);
+		Label(Right, R.X + R.W - 10.f * S, TextY, PriceColor, Mid, TextScale, 2, PriceW, R.H - 4.f * S);
 		TreeHits.Add({ Id, R.X, R.Y, R.W, R.H });
 	}
 
@@ -3284,10 +3335,10 @@ void AJIPHUD::DrawTree()
 		Frame(L, TY, Canvas->ClipX - L * 2.f, TipH, BC, 1.f);
 		const float DetailW = Canvas->ClipX - 2.f * L - 180.f * S;
 		const FString Name = FString(UTF8_TO_TCHAR(jip::SkillName(Sk))).Replace(TEXT("ブロワー"), TEXT("ブロアー"));
-		Label(Name, L + 20.f * S, TY + 10.f * S, BC, Big, 1.1f, 0, DetailW * 0.6f, 34.f * S);
+		Label(Name, L + 20.f * S, TY + 10.f * S, BC, Big, 1.5f, 0, DetailW * 0.6f, 36.f * S);
 		const FString Branch = UTF8_TO_TCHAR(jip::BranchName(D.Branch));
 		const FString Caption = TreeSel == GM->GetMissionSkill() ? FString(JIP_TR("MISSION", "ミッション")) : Branch;
-		Label(Caption, L + 20.f * S + DetailW, TY + 15.f * S, HudGold, Mid, 1.f, 2, DetailW * 0.38f, 28.f * S);
+		Label(Caption, L + 20.f * S + DetailW, TY + 15.f * S, HudGold, Mid, 1.2f, 2, DetailW * 0.38f, 30.f * S);
 		FString Desc = UTF8_TO_TCHAR(jip::SkillDesc(Sk));
 		switch (Sk)
 		{
@@ -3336,11 +3387,11 @@ void AJIPHUD::DrawTree()
 			Desc.ReplaceInline(TEXT("トレイの買い取り額"), TEXT("納品ボックスの買取額"));
 			break;
 		}
-		const TArray<FString> Lines = WrapLines(Controls(GM, Desc), Mid, 1.15f, DetailW);
-		const float LineH = FMath::Min(29.f, 78.f / FMath::Max(1, Lines.Num())) * S;
+		const TArray<FString> Lines = WrapLines(Controls(GM, Desc), Mid, 1.35f, DetailW);
+		const float LineH = FMath::Min(33.f, 78.f / FMath::Max(1, Lines.Num())) * S;
 		for (int32 I = 0; I < Lines.Num(); ++I)
 		{
-			Label(Lines[I], L + 20.f * S, TY + 47.f * S + I * LineH, FLinearColor::White, Mid, 1.15f, 0, DetailW, LineH - S, false);
+			Label(Lines[I], L + 20.f * S, TY + 50.f * S + I * LineH, FLinearColor::White, Mid, 1.35f, 0, DetailW, LineH - S, false);
 		}
 		FString Status = UTF8_TO_TCHAR(jip::BuyCheckText(C));
 		if (UsesGamepad() && C == jip::EBuyCheck::Ok) { Status = JIP_TR("[A] Unlock", "[A] 開放"); }
@@ -3358,7 +3409,7 @@ void AJIPHUD::DrawTree()
 			Status = FString::Printf(TEXT("%s   -   %s"), *TreePriceText(Tree.NextPrice(Sk)), *Status);
 		}
 		const FLinearColor SC = C == jip::EBuyCheck::Ok ? HudGold : (C == jip::EBuyCheck::Owned || C == jip::EBuyCheck::MaxLevel ? BC : FLinearColor(1.f, 0.6f, 0.45f));
-		Label(Status, L + 20.f * S, TY + 129.f * S, SC, Mid, 1.1f, 0, DetailW, 30.f * S);
+		Label(Status, L + 20.f * S, TY + 129.f * S, SC, Mid, 1.35f, 0, DetailW, 34.f * S);
 		// 右端に大きなアイコン
 		{
 			const float IS = 84.f * S;

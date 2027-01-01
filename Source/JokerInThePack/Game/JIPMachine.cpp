@@ -80,9 +80,13 @@ void AJIPMachine::Tick(float DeltaSeconds)
 	PowerLabel->SetVisibility(bVisible);
 	if (!bVisible) { return; }
 	const int32 LabelCode = !bEnabled ? -2 : (!bPowered ? -1 : FMath::RoundToInt(PowerFactor * 100.f));
-	if (LastPowerLabel != LabelCode)
+	// 割合の数字は、読めるように 1 秒に 1 回までしか変えない
+	const double LabelNow = GetWorld()->GetTimeSeconds();
+	const bool bHold = LabelCode >= 0 && LastPowerLabel >= 0 && LabelNow - LastPowerLabelTime < 1.0;
+	if (LastPowerLabel != LabelCode && !bHold)
 	{
 		LastPowerLabel = LabelCode;
+		LastPowerLabelTime = LabelNow;
 		const FString LabelText = !bEnabled ? FString(TEXT("OFF")) : (!bPowered ? FString(TEXT("NO POWER")) : FString::Printf(TEXT("LOW POWER %d%%"), LabelCode));
 		PowerLabel->SetText(FText::FromString(LabelText));
 		PowerLabel->SetTextRenderColor(!bEnabled ? FColor(170, 170, 175) : (!bPowered ? FColor(255, 70, 50) : FColor(255, 190, 40)));
@@ -155,67 +159,38 @@ UClass* AJIPMachine::ClassForKind(jip::EMachine InKind)
 void AJIPMachine::BeginPlay()
 {
 	Super::BeginPlay();
-	ApplyDetailStyle();
 }
 
-void AJIPMachine::AddBolt(const TCHAR* Name, USceneComponent* Parent, const FVector& Loc, float BoltRadius)
+void AJIPMachine::PaintCovers(UStaticMeshComponent* A, UStaticMeshComponent* B)
 {
-	MakePart(Name, Parent, SphereMesh, Loc, FVector(BoltRadius * 2.f / 100.f), FRotator::ZeroRotator, false);
-}
-
-void AJIPMachine::AddBolts(const TCHAR* Prefix, USceneComponent* Parent, const FVector& Center, float Radius, int32 Count, float BoltRadius)
-{
-	for (int32 I = 0; I < Count; ++I)
+	UMaterialInstanceDynamic* Glass = AJIPEnvironment::MakeGlass(this, FLinearColor(0.35f, 0.5f, 0.55f), 0.09f);
+	for (UStaticMeshComponent* C : { A, B })
 	{
-		const float A = 2.f * PI * I / Count;
-		AddBolt(*FString::Printf(TEXT("%sBolt%d"), Prefix, I), Parent, Center + FVector(FMath::Cos(A) * Radius, FMath::Sin(A) * Radius, 0.f), BoltRadius);
+		if (Glass) { C->SetMaterial(0, Glass); }
+		else { C->SetVisibility(false); }
 	}
 }
 
-void AJIPMachine::AddLouvers(const TCHAR* Prefix, USceneComponent* Parent, const FVector& First, const FVector& Step, int32 Count, const FVector& SizeCm)
+UStaticMeshComponent* AJIPMachine::MakeBlock(const TCHAR* Name, UStaticMesh* Mesh, const FVector& Loc, const FVector& Scale, const FRotator& Rot)
 {
-	for (int32 I = 0; I < Count; ++I)
-	{
-		MakePart(*FString::Printf(TEXT("%sLouver%d"), Prefix, I), Parent, CubeMesh, First + Step * static_cast<float>(I), SizeCm / 100.f, FRotator::ZeroRotator, false);
-	}
+	UStaticMeshComponent* C = MakePart(Name, Root, Mesh, Loc, Scale, Rot, true);
+	C->SetVisibility(false);
+	C->CastShadow = false;
+	return C;
 }
 
-void AJIPMachine::AddHazardStrip(const TCHAR* Prefix, USceneComponent* Parent, const FVector& First, const FVector& Step, int32 Count, const FVector& SizeCm)
+UStaticMesh* AJIPMachine::FindModel(const TCHAR* Model, const TCHAR* Part)
 {
-	for (int32 I = 0; I < Count; ++I)
-	{
-		MakePart(*FString::Printf(TEXT("%sHaz%c%d"), Prefix, (I % 2 == 0) ? TEXT('A') : TEXT('B'), I), Parent, CubeMesh, First + Step * static_cast<float>(I), SizeCm / 100.f, FRotator::ZeroRotator, false);
-	}
+	const FString Asset = FString::Printf(TEXT("SM_%s_%s"), Model, Part);
+	const ConstructorHelpers::FObjectFinder<UStaticMesh> Finder(*FString::Printf(TEXT("/Game/JokerInThePack/Models/%s/%s.%s"), Model, *Asset, *Asset));
+	return Finder.Object;
 }
 
-void AJIPMachine::AddFlange(const TCHAR* Name, USceneComponent* Parent, const FVector& Loc, float DiameterCm, float HeightCm, const FRotator& Rot)
+UStaticMeshComponent* AJIPMachine::MakeModel(const TCHAR* Name, USceneComponent* Parent, const TCHAR* Model, const TCHAR* Part, const FVector& Loc, bool bShadow)
 {
-	MakePart(*FString::Printf(TEXT("%sFlange"), Name), Parent, CylinderMesh, Loc, FVector(DiameterCm / 100.f, DiameterCm / 100.f, HeightCm / 100.f), Rot, false);
-}
-
-void AJIPMachine::ApplyDetailStyle()
-{
-	TInlineComponentArray<UStaticMeshComponent*> Parts;
-	GetComponents(Parts);
-	for (UStaticMeshComponent* P : Parts)
-	{
-		const FString N = P->GetName();
-		if (N.Contains(TEXT("Bolt")) || N.Contains(TEXT("Flange")) || N.Contains(TEXT("Roller")) || N.Contains(TEXT("Antenna")))
-		{
-			Paint(P, FLinearColor(0.5f, 0.5f, 0.54f), 0.35f, 0.9f);
-		}
-		else if (N.Contains(TEXT("Louver"))) { Paint(P, FLinearColor(0.02f, 0.02f, 0.025f), 0.7f, 0.3f); }
-		else if (N.Contains(TEXT("Skid"))) { Paint(P, FLinearColor(0.05f, 0.05f, 0.055f), 0.6f, 0.6f); }
-		else if (N.Contains(TEXT("GenFin"))) { Paint(P, FLinearColor(0.16f, 0.16f, 0.18f), 0.4f, 0.8f); }
-		else if (N.Contains(TEXT("BoxPost"))) { Paint(P, FLinearColor(0.12f, 0.3f, 0.42f), 0.45f, 0.4f); }
-		else if (N.Contains(TEXT("Hinge"))) { Paint(P, FLinearColor(0.5f, 0.5f, 0.54f), 0.35f, 0.9f); }
-		else if (N.Contains(TEXT("HazA"))) { Paint(P, FLinearColor(0.9f, 0.62f, 0.02f), 0.5f, 0.1f); }
-		else if (N.Contains(TEXT("HazB"))) { Paint(P, FLinearColor(0.03f, 0.03f, 0.03f), 0.6f, 0.1f); }
-		else if (N.Contains(TEXT("Dial"))) { Paint(P, FLinearColor::Black, 0.3f, 0.f, FLinearColor(0.5f, 0.8f, 1.f)); }
-		else if (N.Contains(TEXT("Lens"))) { Paint(P, FLinearColor::Black, 0.1f, 0.f, FLinearColor(0.2f, 0.8f, 3.f)); }
-		else if (N.Contains(TEXT("PadMark"))) { Paint(P, FLinearColor(0.9f, 0.7f, 0.05f), 0.5f, 0.f, FLinearColor(0.5f, 0.35f, 0.f)); }
-		else if (N.Contains(TEXT("PadLight"))) { Paint(P, FLinearColor::Black, 0.2f, 0.f, FLinearColor(3.f, 2.2f, 0.4f)); }
-	}
+	UStaticMeshComponent* C = MakePart(Name, Parent, FindModel(Model, Part), Loc, FVector::OneVector, FRotator::ZeroRotator, false);
+	C->CastShadow = bShadow;
+	return C;
 }
 
 UStaticMeshComponent* AJIPMachine::MakePart(const TCHAR* Name, USceneComponent* Parent, UStaticMesh* Mesh, const FVector& Loc, const FVector& Scale, const FRotator& Rot, bool bCollide)
@@ -308,30 +283,26 @@ void AJIPMachine::SetEmissive(UMaterialInstanceDynamic* Mat, const FLinearColor&
 // ============================================================================
 // 発電機
 // ============================================================================
+namespace
+{
+	const FVector LampAt(56.5, 24., 48.);   // 操作盤の受け皿
+	constexpr float GaugeWidth = 47.f;      // 出力ゲージの窓の中の幅
+}
+
 AJIPGenerator::AJIPGenerator()
 {
 	Kind = jip::EMachine::Generator;
 
-	Body = MakePart(TEXT("Body"), Root, CubeMesh, FVector(0.f, 0.f, 36.f), FVector(1.1f, 0.8f, 0.72f));
-	Engine = MakePart(TEXT("Engine"), Root, CubeMesh, FVector(-18.f, 0.f, 92.f), FVector(0.55f, 0.62f, 0.4f));
-	Hopper = MakePart(TEXT("Hopper"), Root, CubeMesh, FVector(26.f, 0.f, 90.f), FVector(0.4f, 0.5f, 0.36f));
-	Pipe = MakePart(TEXT("Pipe"), Root, CylinderMesh, FVector(-40.f, -22.f, 132.f), FVector(0.1f, 0.1f, 0.5f), FRotator::ZeroRotator, false);
-	Lamp = MakePart(TEXT("Lamp"), Root, SphereMesh, FVector(57.f, 0.f, 52.f), FVector(0.12f), FRotator::ZeroRotator, false);
-	Gauge = MakePart(TEXT("Gauge"), Root, CubeMesh, FVector(56.f, 0.f, 28.f), FVector(0.02f, 0.5f, 0.07f), FRotator::ZeroRotator, false);
+	// 当たる形 (見えない)
+	MakeBlock(TEXT("BodyBlock"), CubeMesh, FVector(0.f, 0.f, 36.f), FVector(1.1f, 0.8f, 0.72f));
+	MakeBlock(TEXT("EngineBlock"), CubeMesh, FVector(-18.f, 0.f, 92.f), FVector(0.55f, 0.62f, 0.4f));
+	MakeBlock(TEXT("TankBlock"), CubeMesh, FVector(26.f, 0.f, 90.f), FVector(0.4f, 0.5f, 0.36f));
 
-	// ---- 細部: 土台・警告縞・通気口・冷却フィン・ボルト・排気口のふた ----
-	MakePart(TEXT("GenSkid"), Root, CubeMesh, FVector(0.f, 0.f, 2.5f), FVector(1.2f, 0.9f, 0.05f), FRotator::ZeroRotator, false);
-	AddHazardStrip(TEXT("Gen"), Root, FVector(56.4f, -36.f, 9.f), FVector(0.f, 9.f, 0.f), 9, FVector(0.6f, 9.f, 8.f));
-	AddLouvers(TEXT("GenL"), Root, FVector(0.f, -40.7f, 26.f), FVector(0.f, 0.f, 6.f), 6, FVector(62.f, 1.2f, 2.2f));
-	AddLouvers(TEXT("GenR"), Root, FVector(0.f, 40.7f, 26.f), FVector(0.f, 0.f, 6.f), 6, FVector(62.f, 1.2f, 2.2f));
-	AddLouvers(TEXT("GenF"), Root, FVector(55.8f, 0.f, 36.f), FVector(0.f, 0.f, 5.f), 5, FVector(1.2f, 44.f, 2.f));
-	for (int32 I = 0; I < 6; ++I)
-	{
-		MakePart(*FString::Printf(TEXT("GenFin%d"), I), Root, CubeMesh, FVector(-38.f + I * 7.5f, 0.f, 118.f), FVector(0.015f, 0.56f, 0.12f), FRotator::ZeroRotator, false);
-	}
-	AddFlange(TEXT("GenPipeBase"), Root, FVector(-40.f, -22.f, 108.f), 15.f, 3.f);
-	AddFlange(TEXT("GenPipeCap"), Root, FVector(-40.f, -22.f, 158.f), 15.f, 4.f);
-	for (float X : { -48.f, 48.f }) { for (float Y : { -34.f, 34.f }) { AddBolt(*FString::Printf(TEXT("GenTop%d%dBolt"), X > 0, Y > 0), Root, FVector(X, Y, 73.f), 2.5f); } }
+	// 見た目 (Tools/models/generator.py)。エンジンは震えるので別の部品
+	MakeModel(TEXT("Body"), Root, TEXT("Generator"), TEXT("Body"));
+	Engine = MakeModel(TEXT("Engine"), Root, TEXT("Generator"), TEXT("Engine"));
+	Lamp = MakePart(TEXT("Lamp"), Root, SphereMesh, LampAt, FVector(0.066f), FRotator::ZeroRotator, false);
+	Gauge = MakePart(TEXT("Gauge"), Root, CubeMesh, FVector(56.f, 0.f, 28.f), FVector(0.008f, GaugeWidth / 100.f, 0.045f), FRotator::ZeroRotator, false);
 
 	Glow = CreateDefaultSubobject<UPointLightComponent>(TEXT("Glow"));
 	Glow->SetupAttachment(Root);
@@ -346,10 +317,6 @@ AJIPGenerator::AJIPGenerator()
 void AJIPGenerator::BeginPlay()
 {
 	Super::BeginPlay();
-	Paint(Body, FLinearColor(0.07f, 0.16f, 0.09f), 0.55f, 0.3f);
-	Paint(Engine, FLinearColor(0.22f, 0.22f, 0.24f), 0.4f, 0.7f);
-	Paint(Hopper, FLinearColor(0.75f, 0.4f, 0.04f), 0.5f, 0.2f);
-	Paint(Pipe, FLinearColor(0.05f, 0.05f, 0.05f), 0.6f, 0.5f);
 	LampMat = Paint(Lamp, FLinearColor::Black, 0.3f, 0.f, FLinearColor(0.3f, 3.f, 0.5f));
 	Paint(Gauge, FLinearColor::Black, 0.4f, 0.f, FLinearColor(3.f, 1.5f, 0.1f));
 }
@@ -362,13 +329,13 @@ void AJIPGenerator::Tick(float DeltaSeconds)
 	const bool bRunning = DrawKw > 0.01f;
 	SetEmissive(LampMat, bRunning ? FLinearColor(0.3f, 3.f, 0.5f) : FLinearColor(0.1f, 0.6f, 0.2f));
 	const float F = FMath::Clamp(DrawKw / jip::GeneratorOutputKw, 0.f, 1.f);
-	Gauge->SetRelativeScale3D(FVector(0.02f, FMath::Max(0.001f, 0.5f * F), 0.07f));
-	Gauge->SetRelativeLocation(FVector(56.f, -25.f + 25.f * F, 28.f));
+	Gauge->SetRelativeScale3D(FVector(0.008f, FMath::Max(0.001f, GaugeWidth / 100.f * F), 0.045f));
+	Gauge->SetRelativeLocation(FVector(56.f, GaugeWidth * 0.5f * (F - 1.f), 28.f));
 
 	// 動いているあいだは震える
 	Shake = FMath::FInterpTo(Shake, bRunning ? 1.f : 0.f, DeltaSeconds, 4.f);
 	const float T = GetWorld()->GetTimeSeconds();
-	Engine->SetRelativeLocation(FVector(-18.f + 0.5f * Shake * FMath::Sin(T * 90.f), 0.3f * Shake * FMath::Sin(T * 73.f), 92.f));
+	Engine->SetRelativeLocation(FVector(0.3f * Shake * FMath::Sin(T * 90.f), 0.2f * Shake * FMath::Sin(T * 73.f), 0.f));
 	const AJIPGameMode* GM = GetGM();
 	const bool bSteady = GM && GM->GetSave() && GM->GetSave()->Options.bReduceFlashing;
 	Glow->SetIntensity(bRunning ? (bSteady ? 3.f : 3.f + 0.6f * FMath::Sin(T * 13.f)) : 0.f);
@@ -398,64 +365,30 @@ AJIPCollector::AJIPCollector()
 {
 	Kind = jip::EMachine::Collector;
 
-	// 本体は4本の脚で床から22cm浮かせて、下から吸い込める隙間を作る
-	Base = MakePart(TEXT("Base"), Root, CylinderMesh, FVector(0.f, 0.f, 24.f), FVector(0.9f, 0.9f, 0.04f));
-	MakePart(TEXT("LegA"), Root, CubeMesh, FVector(30.f, 30.f, 11.f), FVector(0.08f, 0.08f, 0.22f));
-	MakePart(TEXT("LegB"), Root, CubeMesh, FVector(-30.f, 30.f, 11.f), FVector(0.08f, 0.08f, 0.22f));
-	MakePart(TEXT("LegC"), Root, CubeMesh, FVector(30.f, -30.f, 11.f), FVector(0.08f, 0.08f, 0.22f));
-	MakePart(TEXT("LegD"), Root, CubeMesh, FVector(-30.f, -30.f, 11.f), FVector(0.08f, 0.08f, 0.22f));
-	Body = MakePart(TEXT("Body"), Root, CylinderMesh, FVector(0.f, 0.f, 48.f), FVector(0.76f, 0.76f, 0.44f));
+	// 当たる形 (見えない)。本体は4本の脚で床から22cm浮かせて、下から吸い込める隙間を作る
+	MakeBlock(TEXT("BaseBlock"), CylinderMesh, FVector(0.f, 0.f, 24.f), FVector(0.9f, 0.9f, 0.04f));
+	MakeBlock(TEXT("LegA"), CubeMesh, FVector(30.f, 30.f, 11.f), FVector(0.08f, 0.08f, 0.22f));
+	MakeBlock(TEXT("LegB"), CubeMesh, FVector(-30.f, 30.f, 11.f), FVector(0.08f, 0.08f, 0.22f));
+	MakeBlock(TEXT("LegC"), CubeMesh, FVector(30.f, -30.f, 11.f), FVector(0.08f, 0.08f, 0.22f));
+	MakeBlock(TEXT("LegD"), CubeMesh, FVector(-30.f, -30.f, 11.f), FVector(0.08f, 0.08f, 0.22f));
+	MakeBlock(TEXT("BodyBlock"), CylinderMesh, FVector(0.f, 0.f, 48.f), FVector(0.76f, 0.76f, 0.44f));
 
-	// 下の吸い込みファン (すき間から見える)
+	// 見た目 (Tools/models/collector.py)。出口の継手は (-60, 0, 24) で、コンベアの端が重なる
+	MakeModel(TEXT("Body"), Root, TEXT("Collector"), TEXT("Body"));
 	FanRoot = CreateDefaultSubobject<USceneComponent>(TEXT("FanRoot"));
 	FanRoot->SetupAttachment(Root);
-	FanRoot->SetRelativeLocation(FVector(0.f, 0.f, 8.f));
-	BladeA = MakePart(TEXT("BladeA"), FanRoot, CubeMesh, FVector::ZeroVector, FVector(0.7f, 0.06f, 0.02f), FRotator::ZeroRotator, false);
-	BladeB = MakePart(TEXT("BladeB"), FanRoot, CubeMesh, FVector::ZeroVector, FVector(0.06f, 0.7f, 0.02f), FRotator::ZeroRotator, false);
+	FanRoot->SetRelativeLocation(FVector(0.f, 0.f, 18.5f));
+	MakeModel(TEXT("Fan"), FanRoot, TEXT("Collector"), TEXT("Fan"), FVector::ZeroVector, false);
 
-	// 上の黄色い出口パイプ: 上へ → 後ろへ → 下へ。先端に接続部のボール (コンベアの端の接続部を重ねる)
-	PipeUp = MakePart(TEXT("PipeUp"), Root, CylinderMesh, FVector(0.f, 0.f, 85.f), FVector(0.14f, 0.14f, 0.3f), FRotator::ZeroRotator, false);
-	PipeAcross = MakePart(TEXT("PipeAcross"), Root, CylinderMesh, FVector(-30.f, 0.f, 100.f), FVector(0.14f, 0.14f, 0.6f), FRotator(90.f, 0.f, 0.f), false);
-	PipeDown = MakePart(TEXT("PipeDown"), Root, CylinderMesh, FVector(-60.f, 0.f, 63.f), FVector(0.14f, 0.14f, 0.74f), FRotator::ZeroRotator, false);
-	PortBall = MakePart(TEXT("PortBall"), Root, SphereMesh, FVector(-60.f, 0.f, 24.f), FVector(0.28f), FRotator::ZeroRotator, false);
-
-	// 前面の顔: 目 (ランプ) が2つ、口 (箱の量のゲージ)
-	// ---- 細部: 本体のバンド・吸い込み口のふち・パイプのフランジ・圧力計・ボルト ----
-	AddFlange(TEXT("ColBandA"), Root, FVector(0.f, 0.f, 32.f), 80.f, 2.5f);
-	AddFlange(TEXT("ColBandB"), Root, FVector(0.f, 0.f, 48.f), 80.f, 2.5f);
-	AddFlange(TEXT("ColBandC"), Root, FVector(0.f, 0.f, 66.f), 80.f, 2.5f);
-	AddFlange(TEXT("ColSkirt"), Root, FVector(0.f, 0.f, 21.f), 100.f, 3.f);
-	AddFlange(TEXT("ColPipeA"), Root, FVector(0.f, 0.f, 71.f), 20.f, 3.f);
-	AddFlange(TEXT("ColPipeB"), Root, FVector(0.f, 0.f, 99.f), 21.f, 3.f);
-	AddFlange(TEXT("ColPipeC"), Root, FVector(-60.f, 0.f, 99.f), 21.f, 3.f);
-	AddFlange(TEXT("ColPipeD"), Root, FVector(-60.f, 0.f, 32.f), 21.f, 3.f);
-	AddBolts(TEXT("ColBase"), Root, FVector(0.f, 0.f, 27.f), 43.f, 10, 2.f);
-	MakePart(TEXT("ColDial"), Root, CylinderMesh, FVector(38.5f, 0.f, 36.f), FVector(0.14f, 0.14f, 0.02f), FRotator(90.f, 0.f, 0.f), false);
-	AddFlange(TEXT("ColDialRim"), Root, FVector(37.8f, 0.f, 36.f), 17.f, 1.5f, FRotator(90.f, 0.f, 0.f));
-
-	Lamp = MakePart(TEXT("Lamp"), Root, SphereMesh, FVector(36.f, -13.f, 58.f), FVector(0.1f), FRotator::ZeroRotator, false);
-	Lamp2 = MakePart(TEXT("Lamp2"), Root, SphereMesh, FVector(36.f, 13.f, 58.f), FVector(0.1f), FRotator::ZeroRotator, false);
-	Gauge = MakePart(TEXT("Gauge"), Root, CubeMesh, FVector(38.f, 0.f, 42.f), FVector(0.02f, 0.4f, 0.05f), FRotator::ZeroRotator, false);
+	// 前の計器板: ランプ2つと、箱の量のゲージ
+	Lamp = MakePart(TEXT("Lamp"), Root, SphereMesh, FVector(36.8f, -8.f, 58.5f), FVector(0.045f), FRotator::ZeroRotator, false);
+	Lamp2 = MakePart(TEXT("Lamp2"), Root, SphereMesh, FVector(36.8f, 8.f, 58.5f), FVector(0.045f), FRotator::ZeroRotator, false);
+	Gauge = MakePart(TEXT("Gauge"), Root, CubeMesh, FVector(36.6f, 0.f, 45.5f), FVector(0.006f, 0.19f, 0.036f), FRotator::ZeroRotator, false);
 }
 
 void AJIPCollector::BeginPlay()
 {
 	Super::BeginPlay();
-	TInlineComponentArray<UStaticMeshComponent*> Parts;
-	GetComponents(Parts);
-	for (UStaticMeshComponent* P : Parts)
-	{
-		if (P->GetName().StartsWith(TEXT("Leg"))) { Paint(P, FLinearColor(0.05f, 0.05f, 0.05f), 0.5f, 0.6f); }
-	}
-	const FLinearColor Yellow(0.8f, 0.55f, 0.05f);
-	Paint(Base, FLinearColor(0.08f, 0.08f, 0.09f), 0.5f, 0.5f);
-	Paint(Body, FLinearColor(0.1f, 0.3f, 0.4f), 0.45f, 0.4f);
-	Paint(BladeA, FLinearColor(0.6f, 0.6f, 0.62f), 0.3f, 0.8f);
-	Paint(BladeB, FLinearColor(0.6f, 0.6f, 0.62f), 0.3f, 0.8f);
-	Paint(PipeUp, Yellow, 0.4f, 0.6f);
-	Paint(PipeAcross, Yellow, 0.4f, 0.6f);
-	Paint(PipeDown, Yellow, 0.4f, 0.6f);
-	Paint(PortBall, Yellow, 0.3f, 0.7f, FLinearColor(0.3f, 0.2f, 0.f));
 	LampMat = Paint(Lamp, FLinearColor::Black, 0.3f, 0.f, FLinearColor(3.f, 0.2f, 0.1f));
 	Lamp2->SetMaterial(0, LampMat);   // 2つの目は同じ色
 	Paint(Gauge, FLinearColor::Black, 0.4f, 0.f, FLinearColor(0.4f, 1.5f, 3.f));
@@ -559,8 +492,8 @@ void AJIPCollector::Tick(float DeltaSeconds)
 	else { SetEmissive(LampMat, bRunning ? FLinearColor(0.3f, 3.f, 0.5f) : FLinearColor(0.2f, 0.8f, 0.3f)); }
 
 	const float F = FMath::Clamp(static_cast<float>(Bin.Count()) / static_cast<float>(FMath::Max(1, Bin.CapacityCards())), 0.f, 1.f);
-	Gauge->SetRelativeScale3D(FVector(0.02f, FMath::Max(0.001f, 0.4f * F), 0.05f));
-	Gauge->SetRelativeLocation(FVector(38.f, -20.f + 20.f * F, 42.f));
+	Gauge->SetRelativeScale3D(FVector(0.006f, FMath::Max(0.001f, 0.19f * F), 0.036f));
+	Gauge->SetRelativeLocation(FVector(36.6f, 9.5f * (F - 1.f), 45.5f));
 }
 
 bool AJIPCollector::Interact(AJIPGameMode* GM, const FVector& PlayerLocation)
@@ -616,34 +549,27 @@ AJIPConveyor::AJIPConveyor()
 	Kind = jip::EMachine::Conveyor;
 	// 最大の長さで部品を作っておき、置くときに SetLengthCm で 1/3・2/3・3/3 に合わせる。幅は細め (ベルト 25cm)
 	const float L = jip::ConveyorLengthCm;
-	Belt = MakePart(TEXT("Belt"), Root, CubeMesh, FVector(L * 0.5f, 0.f, 6.f), FVector(L / 100.f, 0.25f, 0.12f));
-	RailL = MakePart(TEXT("RailL"), Root, CubeMesh, FVector(L * 0.5f, -14.f, 9.f), FVector(L / 100.f, 0.03f, 0.18f), FRotator::ZeroRotator, false);
-	RailR = MakePart(TEXT("RailR"), Root, CubeMesh, FVector(L * 0.5f, 14.f, 9.f), FVector(L / 100.f, 0.03f, 0.18f), FRotator::ZeroRotator, false);
+	Belt = MakeBlock(TEXT("Belt"), CubeMesh, FVector(L * 0.5f, 0.f, 6.f), FVector(L / 100.f, 0.25f, 0.12f));   // 当たる形 (見えない)
+
+	// 見た目 (Tools/models/conveyor.py): 30cm の区間を並べて長さに合わせる
+	Segments = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("Segments"));
+	Segments->SetupAttachment(Root);
+	Segments->SetStaticMesh(FindModel(TEXT("Conveyor"), TEXT("Seg")));
+	Segments->SetMobility(EComponentMobility::Movable);
+	Segments->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	Lid = MakeModel(TEXT("Lid"), Root, TEXT("Conveyor"), TEXT("Glass"), FVector::ZeroVector, false);   // 透明な蓋 (長さだけ伸ばす)
+	UStaticMesh* Cleat = FindModel(TEXT("Conveyor"), TEXT("Cleat"));
 	for (int32 I = 0; I < NumStripes; ++I)
 	{
-		Stripes[I] = MakePart(*FString::Printf(TEXT("Stripe%d"), I), Root, CubeMesh, FVector(L * I / NumStripes, 0.f, 12.1f), FVector(0.05f, 0.23f, 0.01f), FRotator::ZeroRotator, false);
-	}
-	// ガラスの蓋と骨組み
-	Lid = MakePart(TEXT("Lid"), Root, CubeMesh, FVector(L * 0.5f, 0.f, 20.f), FVector(L / 100.f, 0.27f, 0.15f), FRotator::ZeroRotator, false);
-	Lid->CastShadow = false;
-	FrameL = MakePart(TEXT("FrameL"), Root, CubeMesh, FVector(L * 0.5f, -14.f, 27.f), FVector(L / 100.f, 0.012f, 0.012f), FRotator::ZeroRotator, false);
-	FrameR = MakePart(TEXT("FrameR"), Root, CubeMesh, FVector(L * 0.5f, 14.f, 27.f), FVector(L / 100.f, 0.012f, 0.012f), FRotator::ZeroRotator, false);
-	for (int32 I = 0; I < 3; ++I)
-	{
-		FrameX[I] = MakePart(*FString::Printf(TEXT("FrameX%d"), I + 1), Root, CubeMesh, FVector(L * (I + 1) / 4.f, 0.f, 27.f), FVector(0.012f, 0.3f, 0.012f), FRotator::ZeroRotator, false);
-	}
-	// ---- 細部: 両端のドラム (ローラー)、側面の支柱、ボルト ----
-	MakePart(TEXT("ConvRollerA"), Root, CylinderMesh, FVector(18.f, 0.f, 8.f), FVector(0.1f, 0.1f, 0.3f), FRotator(0.f, 0.f, 90.f), false);
-	MakePart(TEXT("ConvRollerB"), Root, CylinderMesh, FVector(L - 18.f, 0.f, 8.f), FVector(0.1f, 0.1f, 0.3f), FRotator(0.f, 0.f, 90.f), false);
-	for (int32 I = 1; I < 6; ++I)
-	{
-		AddBolt(*FString::Printf(TEXT("ConvPostL%dBolt"), I), Root, FVector(L * I / 6.f, -15.f, 12.f), 1.8f);
-		AddBolt(*FString::Printf(TEXT("ConvPostR%dBolt"), I), Root, FVector(L * I / 6.f, 15.f, 12.f), 1.8f);
+		Stripes[I] = MakePart(*FString::Printf(TEXT("Stripe%d"), I), Root, Cleat, FVector(L * I / NumStripes, 0.f, 12.f), FVector::OneVector, FRotator::ZeroRotator, false);
 	}
 
-	// 両端の接続部 (覆い): 他の機械の接続部と重なるとつながる
-	CollarStart = MakePart(TEXT("CollarStart"), Root, CylinderMesh, FVector(8.f, 0.f, 20.f), FVector(0.34f, 0.34f, 0.16f), FRotator(90.f, 0.f, 0.f), false);
-	CollarEnd = MakePart(TEXT("CollarEnd"), Root, CylinderMesh, FVector(L - 8.f, 0.f, 20.f), FVector(0.34f, 0.34f, 0.16f), FRotator(90.f, 0.f, 0.f), false);
+	// 両端の接続部 (継手): 他の機械の接続部と重なるとつながる。胴の輪が、つながりを緑・赤で示す
+	CollarStart = MakeModel(TEXT("CollarStart"), Root, TEXT("Conveyor"), TEXT("Collar"), FVector(8.f, 0.f, 20.f));
+	CollarEnd = MakeModel(TEXT("CollarEnd"), Root, TEXT("Conveyor"), TEXT("Collar"), FVector(L - 8.f, 0.f, 20.f));
+	CollarEnd->SetRelativeRotation(FRotator(0.f, 180.f, 0.f));
+	RingStart = MakeModel(TEXT("RingStart"), CollarStart, TEXT("Conveyor"), TEXT("Ring"), FVector::ZeroVector, false);
+	RingEnd = MakeModel(TEXT("RingEnd"), CollarEnd, TEXT("Conveyor"), TEXT("Ring"), FVector::ZeroVector, false);
 
 	CardInstances = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("CardInstances"));
 	CardInstances->SetupAttachment(Root);
@@ -670,34 +596,22 @@ void AJIPConveyor::SetLengthCm(float InLengthCm)
 	const float L = LengthCm;
 	Belt->SetRelativeLocation(FVector(L * 0.5f, 0.f, 6.f));
 	Belt->SetRelativeScale3D(FVector(L / 100.f, 0.25f, 0.12f));
-	RailL->SetRelativeLocation(FVector(L * 0.5f, -14.f, 9.f));
-	RailL->SetRelativeScale3D(FVector(L / 100.f, 0.03f, 0.18f));
-	RailR->SetRelativeLocation(FVector(L * 0.5f, 14.f, 9.f));
-	RailR->SetRelativeScale3D(FVector(L / 100.f, 0.03f, 0.18f));
-	Lid->SetRelativeLocation(FVector(L * 0.5f, 0.f, 20.f));
-	Lid->SetRelativeScale3D(FVector(L / 100.f, 0.27f, 0.15f));
-	FrameL->SetRelativeLocation(FVector(L * 0.5f, -14.f, 27.f));
-	FrameL->SetRelativeScale3D(FVector(L / 100.f, 0.012f, 0.012f));
-	FrameR->SetRelativeLocation(FVector(L * 0.5f, 14.f, 27.f));
-	FrameR->SetRelativeScale3D(FVector(L / 100.f, 0.012f, 0.012f));
-	for (int32 I = 0; I < 3; ++I) { FrameX[I]->SetRelativeLocation(FVector(L * (I + 1) / 4.f, 0.f, 27.f)); }
-	CollarEnd->SetRelativeLocation(FVector(L - 8.f, 0.f, 20.f));
-	for (int32 I = 0; I < NumStripes; ++I) { Stripes[I]->SetRelativeLocation(FVector(L * I / NumStripes, 0.f, 12.1f)); }
-	// 奥のローラーと、側面のボルトも長さに合わせる (置いていかない)
-	TInlineComponentArray<UStaticMeshComponent*> Detail;
-	GetComponents(Detail);
-	for (UStaticMeshComponent* P : Detail)
+	const int32 NumSegs = FMath::Max(1, FMath::RoundToInt(L / SegmentCm));
+	const float SegScale = L / (SegmentCm * NumSegs);
+	TArray<FTransform> SegAt;
+	for (int32 I = 0; I < NumSegs; ++I)
 	{
-		const FString N = P->GetName();
-		FVector Loc = P->GetRelativeLocation();
-		if (N == TEXT("ConvRollerB")) { Loc.X = L - 18.f; P->SetRelativeLocation(Loc); }
-		else if (N.StartsWith(TEXT("ConvPost")) && N.EndsWith(TEXT("Bolt")))
-		{
-			const int32 Idx = FCString::Atoi(*N.Mid(9, 1));   // "ConvPostL3Bolt" -> 3
-			Loc.X = L * Idx / 6.f;
-			P->SetRelativeLocation(Loc);
-		}
+		SegAt.Add(FTransform(FQuat::Identity, FVector(SegmentCm * SegScale * I, 0.f, 0.f), FVector(SegScale, 1.f, 1.f)));
 	}
+	if (Segments->GetInstanceCount() == NumSegs) { Segments->BatchUpdateInstancesTransforms(0, SegAt, false, true); }
+	else
+	{
+		Segments->ClearInstances();
+		Segments->AddInstances(SegAt, false);
+	}
+	Lid->SetRelativeScale3D(FVector(L / SegmentCm, 1.f, 1.f));
+	CollarEnd->SetRelativeLocation(FVector(L - 8.f, 0.f, 20.f));
+	for (int32 I = 0; I < NumStripes; ++I) { Stripes[I]->SetRelativeLocation(FVector(L * I / NumStripes, 0.f, 12.f)); }
 	// 短くなったぶん、載っているカードを手前へ詰める
 	const float Travel = jip::ConveyorTravelCm(L);
 	for (FItem& It : Items) { It.S = FMath::Min(It.S, Travel); }
@@ -707,21 +621,11 @@ void AJIPConveyor::SetLengthCm(float InLengthCm)
 void AJIPConveyor::BeginPlay()
 {
 	Super::BeginPlay();
-	Paint(Belt, FLinearColor(0.04f, 0.04f, 0.045f), 0.7f, 0.2f);
-	TInlineComponentArray<UStaticMeshComponent*> Parts;
-	GetComponents(Parts);
-	for (UStaticMeshComponent* P : Parts)
-	{
-		const FString N = P->GetName();
-		if (N.StartsWith(TEXT("Rail"))) { Paint(P, FLinearColor(0.2f, 0.14f, 0.03f), 0.5f, 0.6f); }
-		else if (N.StartsWith(TEXT("Stripe"))) { Paint(P, FLinearColor(0.05f, 0.05f, 0.05f), 0.6f, 0.f, FLinearColor(0.18f, 0.13f, 0.015f)); }
-		else if (N.StartsWith(TEXT("Frame"))) { Paint(P, FLinearColor(0.6f, 0.6f, 0.62f), 0.3f, 0.8f); }
-		else if (N.StartsWith(TEXT("Collar"))) { Paint(P, FLinearColor(0.8f, 0.55f, 0.05f), 0.3f, 0.7f, FLinearColor(0.3f, 0.2f, 0.f)); }
-	}
+	if (Segments->GetInstanceCount() == 0) { SetLengthCm(LengthCm); }
 	BandInstances->SetMaterial(0, AJIPEnvironment::MakeSolid(this, FLinearColor(1.f, 0.78f, 0.05f), 0.5f, 0.f, FLinearColor(0.7f, 0.45f, 0.02f)));                                        // 帯付きセットの束
 	StrapInstances->SetMaterial(0, AJIPEnvironment::MakeSolid(this, FLinearColor(0.9f, 0.02f, 0.02f), 0.4f, 0.f, FLinearColor(2.5f, 0.05f, 0.05f)));   // 赤い帯
 	BoxInstances->SetMaterial(0, AJIPEnvironment::MakeSolid(this, FLinearColor(0.95f, 0.38f, 0.04f), 0.6f, 0.f, FLinearColor(0.9f, 0.3f, 0.02f)));                                           // 紙箱
-	if (UMaterialInstanceDynamic* Glass = AJIPEnvironment::MakeGlass(this, FLinearColor(0.6f, 0.85f, 1.f), 0.16f)) { Lid->SetMaterial(0, Glass); }
+	if (UMaterialInstanceDynamic* Glass = AJIPEnvironment::MakeGlass(this, FLinearColor(0.35f, 0.5f, 0.55f), 0.07f)) { Lid->SetMaterial(0, Glass); }
 	else { Lid->SetVisibility(false); }   // M_Glass が無いときは骨組みだけ
 }
 
@@ -825,8 +729,8 @@ void AJIPConveyor::RefreshSource()
 			Paint(C, bOn ? FLinearColor(0.08f, 0.6f, 0.15f) : FLinearColor(0.75f, 0.12f, 0.04f), 0.3f, 0.6f,
 				bOn ? FLinearColor(0.f, 0.5f, 0.08f) : FLinearColor(0.9f, 0.1f, 0.f));
 		};
-		PaintCollar(CollarStart, (Vis & 1) != 0);
-		PaintCollar(CollarEnd, (Vis & 2) != 0);
+		PaintCollar(RingStart, (Vis & 1) != 0);
+		PaintCollar(RingEnd, (Vis & 2) != 0);
 	}
 }
 
@@ -883,7 +787,7 @@ void AJIPConveyor::Tick(float DeltaSeconds)
 	StripePhase = FMath::Fmod(StripePhase + StripeSpeed * DeltaSeconds, L / NumStripes);
 	for (int32 I = 0; I < NumStripes; ++I)
 	{
-		Stripes[I]->SetRelativeLocation(FVector(StripePhase + L * I / NumStripes, 0.f, 12.1f));
+		Stripes[I]->SetRelativeLocation(FVector(StripePhase + L * I / NumStripes, 0.f, 12.f));
 	}
 	UpdateCardInstances();
 }
@@ -1025,11 +929,11 @@ AJIPSorter::AJIPSorter()
 {
 	Kind = jip::EMachine::Sorter;
 
-	// 丸い箱: 床の円盤と、円に並べた12枚の壁。中の円柱の高さがカードの量
-	auto MakeRoundBin = [this](const TCHAR* Prefix, float Y, UStaticMeshComponent*& OutFloor, UStaticMeshComponent*& OutFill)
+	// 丸い箱の当たる形 (見えない): 床の円盤と、円に並べた12枚の壁
+	auto MakeRoundBin = [this](const TCHAR* Prefix, float Y)
 	{
 		const FString P(Prefix);
-		OutFloor = MakePart(*(P + TEXT("Floor")), Root, CylinderMesh, FVector(0.f, Y, 2.f), FVector(BinRadiusCm * 2.f / 100.f, BinRadiusCm * 2.f / 100.f, 0.04f));
+		MakeBlock(*(P + TEXT("Floor")), CylinderMesh, FVector(0.f, Y, 2.f), FVector(BinRadiusCm * 2.f / 100.f, BinRadiusCm * 2.f / 100.f, 0.04f));
 		constexpr int32 NumWalls = 12;
 		const float WallR = BinRadiusCm - 2.f;
 		const float WallW = 2.f * PI * WallR / NumWalls + 1.f;
@@ -1037,55 +941,43 @@ AJIPSorter::AJIPSorter()
 		{
 			const float A = 360.f * K / NumWalls;
 			const float R = FMath::DegreesToRadians(A);
-			UStaticMeshComponent* Wall = MakePart(*FString::Printf(TEXT("%sWall%d"), Prefix, K), Root, CubeMesh, FVector(FMath::Cos(R) * WallR, Y + FMath::Sin(R) * WallR, BinHeightCm * 0.5f + 2.f), FVector(0.03f, WallW / 100.f, BinHeightCm / 100.f), FRotator(0.f, A, 0.f));
-			Wall->CastShadow = false;
+			MakeBlock(*FString::Printf(TEXT("%sWall%d"), Prefix, K), CubeMesh, FVector(FMath::Cos(R) * WallR, Y + FMath::Sin(R) * WallR, BinHeightCm * 0.5f + 2.f), FVector(0.03f, WallW / 100.f, BinHeightCm / 100.f), FRotator(0.f, A, 0.f));
 		}
-		OutFill = MakePart(*(P + TEXT("Fill")), Root, CylinderMesh, FVector(0.f, Y, 4.f), FVector(0.6f, 0.6f, 0.001f), FRotator::ZeroRotator, false);
 	};
-	{
-		UStaticMeshComponent* Floor = nullptr;
-		UStaticMeshComponent* Fill = nullptr;
-		MakeRoundBin(TEXT("In"), -BinOffsetCm, Floor, Fill);
-		InBin = Floor; InFill = Fill;
-		MakeRoundBin(TEXT("Out"), BinOffsetCm, Floor, Fill);
-		OutBin = Floor; OutFill = Fill;
-	}
+	MakeRoundBin(TEXT("In"), -BinOffsetCm);
+	MakeRoundBin(TEXT("Out"), BinOffsetCm);
+	// 中のカードの山 (高さがカードの量)
+	InFill = MakeModel(TEXT("InFill"), Root, TEXT("Heap"), TEXT("Cards"), FVector(0.f, -BinOffsetCm, 4.f), false);
+	OutFill = MakeModel(TEXT("OutFill"), Root, TEXT("Heap"), TEXT("Cards"), FVector(0.f, BinOffsetCm, 4.f), false);
+	OutFill->SetRelativeRotation(FRotator(0.f, 130.f, 0.f));
+	InFill->SetVisibility(false);   // 入っているときだけ見せる (設置の見本では空)
+	OutFill->SetVisibility(false);
+	// 樽の透明なカバー
+	LidIn = MakeModel(TEXT("LidIn"), Root, TEXT("Heap"), TEXT("Cover"), FVector(0.f, -BinOffsetCm, CoverZ), false);
+	LidOut = MakeModel(TEXT("LidOut"), Root, TEXT("Heap"), TEXT("Cover"), FVector(0.f, BinOffsetCm, CoverZ), false);
 
 	// 本体は床から浮いている (下を、カードが通り抜けられる)
-	Machine = MakePart(TEXT("Machine"), Root, CubeMesh, FVector(0.f, 0.f, 60.f), FVector(0.76f, 0.8f, 0.36f));
-	Hover = MakePart(TEXT("Hover"), Root, CubeMesh, FVector(0.f, 0.f, 41.f), FVector(0.66f, 0.7f, 0.02f), FRotator::ZeroRotator, false);
-	Panel = MakePart(TEXT("Panel"), Root, CubeMesh, FVector(39.f, 0.f, 62.f), FVector(0.02f, 0.5f, 0.2f), FRotator::ZeroRotator, false);
+	MakeBlock(TEXT("HeadBlock"), CubeMesh, FVector(0.f, 0.f, 60.f), FVector(0.76f, 0.8f, 0.36f));
 
-	// ---- 細部: 樽のたが・本体の通気口・ボルト・アンテナ・パイプのフランジ ----
-	for (float Y : { -BinOffsetCm, BinOffsetCm })
-	{
-		const int32 Tag = Y < 0.f ? 0 : 1;
-		AddFlange(*FString::Printf(TEXT("SortHoopA%d"), Tag), Root, FVector(0.f, Y, 7.f), BinRadiusCm * 2.f + 3.f, 2.2f);
-		AddFlange(*FString::Printf(TEXT("SortHoopB%d"), Tag), Root, FVector(0.f, Y, 17.f), BinRadiusCm * 2.f + 3.f, 2.2f);
-		AddFlange(*FString::Printf(TEXT("SortRim%d"), Tag), Root, FVector(0.f, Y, BinHeightCm + 2.f), BinRadiusCm * 2.f + 1.f, 2.f);
-	}
-	AddLouvers(TEXT("SortL"), Root, FVector(0.f, -40.8f, 49.f), FVector(0.f, 0.f, 5.5f), 5, FVector(48.f, 1.2f, 1.8f));
-	AddLouvers(TEXT("SortR"), Root, FVector(0.f, 40.8f, 49.f), FVector(0.f, 0.f, 5.5f), 5, FVector(48.f, 1.2f, 1.8f));
-	for (float X : { -34.f, 34.f }) { for (float Y : { -37.f, 37.f }) { AddBolt(*FString::Printf(TEXT("SortTop%d%dBolt"), X > 0, Y > 0), Root, FVector(X, Y, 78.5f), 2.2f); } }
-	MakePart(TEXT("SortAntenna"), Root, CylinderMesh, FVector(-26.f, 28.f, 87.f), FVector(0.02f, 0.02f, 0.18f), FRotator::ZeroRotator, false);
-	AddBolt(TEXT("SortAntennaTipBolt"), Root, FVector(-26.f, 28.f, 96.5f), 2.5f);
-	// 素朴な箱型: 前面のセンサーレンズと、屋根の2本の排気筒
-	AddFlange(TEXT("SortLensRing"), Root, FVector(39.f, 0.f, 82.f), 13.f, 1.5f, FRotator(90.f, 0.f, 0.f));
-	MakePart(TEXT("SortLensEye"), Root, CylinderMesh, FVector(40.f, 0.f, 82.f), FVector(0.09f, 0.09f, 0.015f), FRotator(90.f, 0.f, 0.f), false);
-	MakePart(TEXT("SortStackA"), Root, CylinderMesh, FVector(-20.f, -20.f, 88.f), FVector(0.08f, 0.08f, 0.2f), FRotator::ZeroRotator, false);
-	MakePart(TEXT("SortStackB"), Root, CylinderMesh, FVector(-20.f, 20.f, 88.f), FVector(0.08f, 0.08f, 0.2f), FRotator::ZeroRotator, false);
-	AddFlange(TEXT("SortPipeInTop"), Root, FVector(0.f, -BinOffsetCm, 43.f), 17.f, 2.5f);
-	AddFlange(TEXT("SortPipeOutTop"), Root, FVector(0.f, BinOffsetCm, 43.f), 17.f, 2.5f);
+	// 見た目 (Tools/models/sorter.py)
+	MakeModel(TEXT("Base"), Root, TEXT("Sorter"), TEXT("Base"));
+	Machine = MakeModel(TEXT("Machine"), Root, TEXT("Sorter"), TEXT("Head"), FVector(0.f, 0.f, 60.f));
+	Roller = MakeModel(TEXT("Roller"), Machine, TEXT("Sorter"), TEXT("Roller"), FVector(0.f, 0.f, 2.f), false);
+	Panel = MakePart(TEXT("Panel"), Machine, CubeMesh, FVector(38.f, 0.f, -13.5f), FVector(0.004f, 0.425f, 0.026f), FRotator::ZeroRotator, false);
 
-	// 本体から、IN の樽と OUT の樽へ短いパイプを下ろす (本体は樽の上に浮いている)
-	PipeInV = MakePart(TEXT("PipeInV"), Root, CylinderMesh, FVector(0.f, -BinOffsetCm, 32.f), FVector(0.14f, 0.14f, 0.26f), FRotator::ZeroRotator, false);
-	PipeOutV = MakePart(TEXT("PipeOutV"), Root, CylinderMesh, FVector(0.f, BinOffsetCm, 32.f), FVector(0.14f, 0.14f, 0.26f), FRotator::ZeroRotator, false);
+	// 止まったジョーカー (ふだん中は空。来たときだけ、入口に立てて見せる)
+	JokerShow = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("JokerShow"));
+	JokerShow->SetupAttachment(Machine);
+	JokerShow->SetMobility(EComponentMobility::Movable);
+	JokerShow->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	JokerShow->CastShadow = false;
 
 	BeaconRoot = CreateDefaultSubobject<USceneComponent>(TEXT("BeaconRoot"));
 	BeaconRoot->SetupAttachment(Root);
 	BeaconRoot->SetRelativeLocation(FVector(0.f, 0.f, 80.f));
-	BeaconDome = MakePart(TEXT("BeaconDome"), BeaconRoot, SphereMesh, FVector(0.f, 0.f, 8.f), FVector(0.24f, 0.24f, 0.24f), FRotator::ZeroRotator, false);
-	BeaconBar = MakePart(TEXT("BeaconBar"), BeaconRoot, CubeMesh, FVector(0.f, 0.f, 8.f), FVector(0.45f, 0.05f, 0.05f), FRotator::ZeroRotator, false);
+	BeaconDome = MakeModel(TEXT("BeaconDome"), BeaconRoot, TEXT("Sorter"), TEXT("Dome"), FVector::ZeroVector, false);
+	MakeModel(TEXT("BeaconCage"), Root, TEXT("Sorter"), TEXT("Cage"), FVector(0.f, 0.f, 80.f), false);
+	BeaconBar = MakePart(TEXT("BeaconBar"), BeaconRoot, CubeMesh, FVector(0.f, 0.f, 8.f), FVector(0.3f, 0.035f, 0.035f), FRotator::ZeroRotator, false);
 
 	// 箱の名札 (プレイヤーの方を向く)
 	InLabel = CreateDefaultSubobject<UTextRenderComponent>(TEXT("InLabel"));
@@ -1116,28 +1008,10 @@ AJIPSorter::AJIPSorter()
 void AJIPSorter::BeginPlay()
 {
 	Super::BeginPlay();
-	// 箱の壁・床をまとめて塗る
-	TInlineComponentArray<UStaticMeshComponent*> Parts;
-	GetComponents(Parts);
-	for (UStaticMeshComponent* P : Parts)
-	{
-		const FString N = P->GetName();
-		// 仕分け前の箱 (IN) はオレンジ、仕分け後の箱 (OUT) は青緑
-		if (N.Contains(TEXT("Wall")) || N.Contains(TEXT("Floor")))
-		{
-			Paint(P, N.StartsWith(TEXT("In")) ? FLinearColor(0.55f, 0.25f, 0.03f) : FLinearColor(0.03f, 0.35f, 0.3f), 0.5f, 0.4f);
-		}
-		else if (N.Contains(TEXT("SortStack"))) { Paint(P, FLinearColor(0.14f, 0.14f, 0.16f), 0.45f, 0.8f); }
-	}
-	Paint(InFill, FLinearColor(0.75f, 0.72f, 0.62f), 0.8f);
-	Paint(OutFill, FLinearColor(0.85f, 0.85f, 0.9f), 0.8f);
-	Paint(Machine, FLinearColor(0.32f, 0.22f, 0.4f), 0.45f, 0.5f);
-	Paint(Hover, FLinearColor::Black, 0.3f, 0.f, FLinearColor(0.2f, 1.2f, 2.5f));
-	Paint(PipeInV, FLinearColor(0.55f, 0.25f, 0.03f), 0.35f, 0.7f);
-	Paint(PipeOutV, FLinearColor(0.03f, 0.35f, 0.3f), 0.35f, 0.7f);
+	PaintCovers(LidIn, LidOut);
 	PanelMat = Paint(Panel, FLinearColor::Black, 0.3f, 0.f, FLinearColor(3.f, 0.2f, 0.1f));
 	DomeMat = Paint(BeaconDome, FLinearColor(0.1f, 0.f, 0.f), 0.2f, 0.f, FLinearColor::Black);
-	Paint(BeaconBar, FLinearColor::Black, 0.3f, 0.f, FLinearColor(40.f, 3.f, 1.f));
+	Paint(BeaconBar, FLinearColor::Black, 0.3f, 0.f, FLinearColor(9.f, 0.5f, 0.15f));
 	BeaconBar->SetVisibility(false);
 }
 
@@ -1179,6 +1053,7 @@ void AJIPSorter::AppendObstacles(TArray<FJIPObstacle>& Out) const
 	FJIPObstacle Body = BoxObstacle(FVector::ZeroVector, 38.f, 40.f, 78.f);
 	Body.Bottom = 42.f;
 	Out.Add(Body);
+	for (float X : { -31.5f, 31.5f }) { Out.Add(BoxObstacle(FVector(X, 0.f, 0.f), 5.5f, 5.8f, 42.f)); }   // 本体を支える前後の柱
 	Out.Add(RoundObstacle(FVector(0.f, -BinOffsetCm, 0.f), BinRadiusCm + 2.f, BinHeightCm + 2.f));
 	Out.Add(RoundObstacle(FVector(0.f, BinOffsetCm, 0.f), BinRadiusCm + 2.f, BinHeightCm + 2.f));
 }
@@ -1227,19 +1102,50 @@ void AJIPSorter::StepMachine(float DeltaSeconds)
 	}
 }
 
+// 本体の中に止まっているジョーカーを、新しい順に3枚まで、表を前に向けて並べる
+void AJIPSorter::UpdateJokerShow()
+{
+	constexpr int32 MaxShown = 3;
+	TArray<jip::Card, TInlineAllocator<MaxShown>> Now;
+	for (int32 I = Model.StuckJokers() - 1; I >= 0 && Now.Num() < MaxShown; --I) { Now.Add(Model.Stuck[I]); }
+	bool bSame = Now.Num() == ShownJokers.Num();
+	for (int32 I = 0; bSame && I < Now.Num(); ++I) { bSame = jip::AtlasFrontIndex(Now[I]) == jip::AtlasFrontIndex(ShownJokers[I]); }
+	if (bSame) { return; }
+	const AJIPCardField* Field = GetField();
+	if (!Field || !Field->GetCardMesh()) { return; }
+	if (!JokerShow->GetStaticMesh())
+	{
+		JokerShow->SetStaticMesh(Field->GetCardMesh());
+		JokerShow->SetMaterial(0, Field->GetCardMaterial());
+		JokerShow->SetNumCustomDataFloats(4);
+	}
+	ShownJokers = Now;
+	JokerShow->ClearInstances();
+	// カードは面が +Z、長い辺が Y。入口の手前に、前 (+X) の上から見えるように寝かせ気味に立てる
+	const FQuat Stand = FRotator(-38.f, 0.f, 0.f).Quaternion() * FRotator(0.f, -90.f, 0.f).Quaternion();
+	for (int32 I = 0; I < Now.Num(); ++I)
+	{
+		const float Y = (I - 0.5f * (Now.Num() - 1)) * 13.5f;
+		const int32 Inst = JokerShow->AddInstance(FTransform(Stand, FVector(25.f, Y, -4.9f), FVector(1.45f)));
+		const float Data[4] = { static_cast<float>(jip::AtlasFrontIndex(Now[I])), static_cast<float>(jip::AtlasBackIndex(Now[I])), 0.f, 0.f };
+		JokerShow->SetCustomData(Inst, TArrayView<const float>(Data, 4), true);
+	}
+}
+
 void AJIPSorter::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	UpdateJokerShow();
 	const bool bWorking = bEnabled && bPowered && PowerFactor > 0.01f && Model.HasWork();
 
 	// 箱の中のカードの量 (円柱の高さ)
 	const float FIn = FMath::Clamp(static_cast<float>(Model.InputCount()) / static_cast<float>(jip::SorterBoxCapacity), 0.f, 1.f);
 	const float FOut = FMath::Clamp(static_cast<float>(Model.OutputCount()) / static_cast<float>(jip::SorterBoxCapacity), 0.f, 1.f);
-	const float FillMax = BinHeightCm - 4.f;
-	InFill->SetRelativeScale3D(FVector(0.6f, 0.6f, FMath::Max(0.001f, FillMax / 100.f * FIn)));
-	InFill->SetRelativeLocation(FVector(0.f, -BinOffsetCm, 4.f + FillMax * 0.5f * FIn));
-	OutFill->SetRelativeScale3D(FVector(0.6f, 0.6f, FMath::Max(0.001f, FillMax / 100.f * FOut)));
-	OutFill->SetRelativeLocation(FVector(0.f, BinOffsetCm, 4.f + FillMax * 0.5f * FOut));
+	const float FillMax = BinHeightCm - 6.5f;   // 山のてっぺんがカバーに届かない高さ
+	InFill->SetVisibility(FIn > 0.f);
+	OutFill->SetVisibility(FOut > 0.f);
+	InFill->SetRelativeLocation(FVector(0.f, -BinOffsetCm, 4.f + FillMax * FIn));
+	OutFill->SetRelativeLocation(FVector(0.f, BinOffsetCm, 4.f + FillMax * FOut));
 
 	// 名札をプレイヤーの方へ向ける
 	if (const APlayerController* PC = GetWorld()->GetFirstPlayerController())
@@ -1254,7 +1160,9 @@ void AJIPSorter::Tick(float DeltaSeconds)
 
 	Working = FMath::FInterpTo(Working, bWorking ? 1.f : 0.f, DeltaSeconds, 5.f);
 	const float T = GetWorld()->GetTimeSeconds();
-	Machine->SetRelativeLocation(FVector(0.f, 0.f, 60.f + 0.4f * Working * FMath::Sin(T * 60.f)));
+	Machine->SetRelativeLocation(FVector(0.f, 0.f, 60.f + 0.25f * Working * FMath::Sin(T * 60.f)));
+	RollerAngle = FMath::Fmod(RollerAngle + 260.f * Working * DeltaSeconds, 360.f);
+	Roller->SetRelativeRotation(FRotator(-RollerAngle, 0.f, 0.f));
 
 	// 表示灯: 電力なし = 赤 / 待機 = 緑 (弱) / 仕分け中 = 緑
 	if (!bEnabled) { SetEmissive(PanelMat, FLinearColor(0.15f, 0.15f, 0.16f)); }   // OFF = 消灯
@@ -1269,7 +1177,7 @@ void AJIPSorter::Tick(float DeltaSeconds)
 		BeaconAngle = FMath::Fmod(BeaconAngle + 420.f * DeltaSeconds, 360.f);
 		BeaconRoot->SetRelativeRotation(FRotator(0.f, BeaconAngle, 0.f));
 		BeaconBar->SetVisibility(true);
-		SetEmissive(DomeMat, FLinearColor(30.f, 1.5f, 0.5f));
+		SetEmissive(DomeMat, FLinearColor(7.f, 0.12f, 0.05f));
 		BeaconLight->SetIntensity(14.f);
 		AlarmTimer -= DeltaSeconds;
 		if (AlarmTimer <= 0.f)
@@ -1389,49 +1297,23 @@ AJIPDroneBase::AJIPDroneBase()
 {
 	Kind = jip::EMachine::DroneBase;
 
-	Pad = MakePart(TEXT("Pad"), Root, CylinderMesh, FVector(0.f, 0.f, 5.f), FVector(1.14f, 1.14f, 0.1f));
-	PadRing = MakePart(TEXT("PadRing"), Root, CylinderMesh, FVector(0.f, 0.f, 10.5f), FVector(0.8f, 0.8f, 0.01f), FRotator::ZeroRotator, false);
-	BoxBody = MakePart(TEXT("BoxBody"), Root, CubeMesh, FVector(-62.f, 0.f, 20.f), FVector(0.5f, 0.5f, 0.4f));
-	BoxLid = MakePart(TEXT("BoxLid"), Root, CubeMesh, FVector(-62.f, 0.f, 41.f), FVector(0.54f, 0.54f, 0.04f), FRotator::ZeroRotator, false);
-	PortBall = MakePart(TEXT("PortBall"), Root, SphereMesh, FVector(-95.f, 0.f, 20.f), FVector(0.24f), FRotator::ZeroRotator, false);
-	Lamp = MakePart(TEXT("Lamp"), Root, SphereMesh, FVector(-36.f, 0.f, 36.f), FVector(0.09f), FRotator::ZeroRotator, false);
-	Gauge = MakePart(TEXT("Gauge"), Root, CubeMesh, FVector(-36.f, 0.f, 24.f), FVector(0.02f, 0.4f, 0.05f), FRotator::ZeroRotator, false);
+	// 当たる形 (見えない)
+	MakeBlock(TEXT("PadBlock"), CylinderMesh, FVector(0.f, 0.f, 5.f), FVector(1.14f, 1.14f, 0.1f));
+	MakeBlock(TEXT("BoxBlock"), CubeMesh, FVector(-62.f, 0.f, 20.f), FVector(0.5f, 0.5f, 0.4f));
 
-	// ---- 細部: 台のふち・H マーク・着陸灯・箱の補強・ちょうつがい・アンテナ ----
-	AddFlange(TEXT("PadRim"), Root, FVector(0.f, 0.f, 10.2f), 118.f, 1.5f);
-	MakePart(TEXT("PadMarkA"), Root, CubeMesh, FVector(0.f, -9.f, 10.8f), FVector(0.3f, 0.045f, 0.004f), FRotator::ZeroRotator, false);
-	MakePart(TEXT("PadMarkB"), Root, CubeMesh, FVector(0.f, 9.f, 10.8f), FVector(0.3f, 0.045f, 0.004f), FRotator::ZeroRotator, false);
-	MakePart(TEXT("PadMarkC"), Root, CubeMesh, FVector(0.f, 0.f, 10.8f), FVector(0.045f, 0.2f, 0.004f), FRotator::ZeroRotator, false);
-	for (int32 I = 0; I < 4; ++I)
-	{
-		const float A = PI * 0.25f + I * PI * 0.5f;
-		MakePart(*FString::Printf(TEXT("PadLight%d"), I), Root, SphereMesh, FVector(FMath::Cos(A) * 52.f, FMath::Sin(A) * 52.f, 11.f), FVector(0.05f), FRotator::ZeroRotator, false);
-	}
-	for (float X : { -86.f, -38.f }) { for (float Y : { -26.f, 26.f }) { MakePart(*FString::Printf(TEXT("BoxPost%d%d"), X > -60.f, Y > 0.f), Root, CubeMesh, FVector(X, Y, 20.f), FVector(0.03f, 0.03f, 0.42f), FRotator::ZeroRotator, false); } }
-	MakePart(TEXT("BoxHingeA"), Root, CubeMesh, FVector(-86.f, -14.f, 42.f), FVector(0.03f, 0.06f, 0.03f), FRotator::ZeroRotator, false);
-	MakePart(TEXT("BoxHingeB"), Root, CubeMesh, FVector(-86.f, 14.f, 42.f), FVector(0.03f, 0.06f, 0.03f), FRotator::ZeroRotator, false);
-	MakePart(TEXT("BaseAntenna"), Root, CylinderMesh, FVector(-50.f, 22.f, 60.f), FVector(0.02f, 0.02f, 0.4f), FRotator::ZeroRotator, false);
-	AddBolt(TEXT("BaseAntennaTipBolt"), Root, FVector(-50.f, 22.f, 80.f), 2.8f);
+	// 見た目 (Tools/models/dronebase.py)
+	MakeModel(TEXT("Base"), Root, TEXT("DroneBase"), TEXT("Base"));
+	Lamp = MakePart(TEXT("Lamp"), Root, SphereMesh, FVector(-36.f, 0.f, 36.f), FVector(0.055f), FRotator::ZeroRotator, false);
+	Gauge = MakePart(TEXT("Gauge"), Root, CubeMesh, FVector(-36.f, 0.f, 24.f), FVector(0.006f, 0.38f, 0.035f), FRotator::ZeroRotator, false);
 
 	// ドローン (離着陸台の上。飛ぶときは DroneRoot ごと動かす)
 	DroneRoot = CreateDefaultSubobject<USceneComponent>(TEXT("DroneRoot"));
 	DroneRoot->SetupAttachment(Root);
-	DroneBody = MakePart(TEXT("DroneBody"), DroneRoot, SphereMesh, FVector::ZeroVector, FVector(0.26f, 0.26f, 0.16f), FRotator::ZeroRotator, false);
-	ArmA = MakePart(TEXT("ArmA"), DroneRoot, CubeMesh, FVector(0.f, 0.f, 4.f), FVector(0.62f, 0.04f, 0.025f), FRotator(0.f, 45.f, 0.f), false);
-	ArmB = MakePart(TEXT("ArmB"), DroneRoot, CubeMesh, FVector(0.f, 0.f, 4.f), FVector(0.62f, 0.04f, 0.025f), FRotator(0.f, -45.f, 0.f), false);
-	const FVector RotorPos[4] = { FVector(22.f, 22.f, 7.f), FVector(22.f, -22.f, 7.f), FVector(-22.f, 22.f, 7.f), FVector(-22.f, -22.f, 7.f) };
+	MakeModel(TEXT("DroneBody"), DroneRoot, TEXT("DroneBase"), TEXT("Drone"));
+	const FVector RotorPos[4] = { FVector(24.f, 24.f, 19.5f), FVector(24.f, -24.f, 19.5f), FVector(-24.f, 24.f, 19.5f), FVector(-24.f, -24.f, 19.5f) };
 	for (int32 I = 0; I < 4; ++I)
 	{
-		// プロペラ: 2枚羽 (細長い板) を回す。腕の先には小さなモーター
-		Rotors[I] = MakePart(*FString::Printf(TEXT("Rotor%d"), I), DroneRoot, CubeMesh, RotorPos[I] + FVector(0.f, 0.f, 3.f), FVector(0.3f, 0.025f, 0.006f), FRotator::ZeroRotator, false);
-		MakePart(*FString::Printf(TEXT("Motor%d"), I), DroneRoot, CylinderMesh, RotorPos[I], FVector(0.06f, 0.06f, 0.05f), FRotator::ZeroRotator, false);
-	}
-	// ドローンの細部: 下向きのカメラ (レンズ) と、4本の脚
-	MakePart(TEXT("DroneLens"), DroneRoot, SphereMesh, FVector(8.f, 0.f, -3.f), FVector(0.07f), FRotator::ZeroRotator, false);
-	for (int32 I = 0; I < 4; ++I)
-	{
-		const float SX = (I % 2 ? 1.f : -1.f), SY = (I < 2 ? 1.f : -1.f);
-		MakePart(*FString::Printf(TEXT("DroneLegAntenna%d"), I), DroneRoot, CylinderMesh, FVector(SX * 14.f, SY * 14.f, -4.f), FVector(0.015f, 0.015f, 0.1f), FRotator::ZeroRotator, false);
+		Rotors[I] = MakeModel(*FString::Printf(TEXT("Rotor%d"), I), DroneRoot, TEXT("DroneBase"), TEXT("Rotor"), RotorPos[I], false);
 	}
 
 	DroneLight = CreateDefaultSubobject<UPointLightComponent>(TEXT("DroneLight"));
@@ -1447,22 +1329,8 @@ AJIPDroneBase::AJIPDroneBase()
 void AJIPDroneBase::BeginPlay()
 {
 	Super::BeginPlay();
-	Paint(Pad, FLinearColor(0.1f, 0.1f, 0.12f), 0.5f, 0.5f);
-	Paint(PadRing, FLinearColor::Black, 0.4f, 0.f, FLinearColor(0.2f, 0.8f, 1.8f));
-	Paint(BoxBody, FLinearColor(0.12f, 0.3f, 0.42f), 0.45f, 0.4f);
-	Paint(BoxLid, FLinearColor(0.08f, 0.08f, 0.1f), 0.4f, 0.6f);
-	Paint(PortBall, FLinearColor(0.8f, 0.55f, 0.05f), 0.3f, 0.7f, FLinearColor(0.3f, 0.2f, 0.f));
 	LampMat = Paint(Lamp, FLinearColor::Black, 0.3f, 0.f, FLinearColor(3.f, 0.2f, 0.1f));
 	Paint(Gauge, FLinearColor::Black, 0.4f, 0.f, FLinearColor(0.4f, 1.5f, 3.f));
-	Paint(DroneBody, FLinearColor(0.85f, 0.85f, 0.88f), 0.35f, 0.4f);
-	Paint(ArmA, FLinearColor(0.1f, 0.1f, 0.1f), 0.5f, 0.5f);
-	Paint(ArmB, FLinearColor(0.1f, 0.1f, 0.1f), 0.5f, 0.5f);
-	for (int32 I = 0; I < 4; ++I) { Paint(Rotors[I], FLinearColor(0.12f, 0.12f, 0.14f), 0.4f, 0.2f); }
-	{
-		TInlineComponentArray<UStaticMeshComponent*> Parts;
-		GetComponents(Parts);
-		for (UStaticMeshComponent* P : Parts) { if (P->GetName().StartsWith(TEXT("Motor"))) { Paint(P, FLinearColor(0.35f, 0.36f, 0.4f), 0.35f, 0.7f); } }
-	}
 	DronePos = PadPos();
 	DroneRoot->SetWorldLocation(DronePos);
 }
@@ -1717,8 +1585,8 @@ void AJIPDroneBase::Tick(float DeltaSeconds)
 	else if (Bin.Room() <= 0 || (bAirborne && PowerFactor < 0.99f)) { SetEmissive(LampMat, FLinearColor(3.f, 1.6f, 0.1f)); }
 	else { SetEmissive(LampMat, bAirborne ? FLinearColor(0.3f, 3.f, 0.5f) : FLinearColor(0.2f, 0.8f, 0.3f)); }
 	const float F = FMath::Clamp(static_cast<float>(Bin.Count()) / static_cast<float>(FMath::Max(1, Bin.CapacityCards())), 0.f, 1.f);
-	Gauge->SetRelativeScale3D(FVector(0.02f, FMath::Max(0.001f, 0.4f * F), 0.05f));
-	Gauge->SetRelativeLocation(FVector(-36.f, -20.f + 20.f * F, 24.f));
+	Gauge->SetRelativeScale3D(FVector(0.006f, FMath::Max(0.001f, 0.38f * F), 0.035f));
+	Gauge->SetRelativeLocation(FVector(-36.f, 19.f * (F - 1.f), 24.f));
 }
 
 bool AJIPDroneBase::Interact(AJIPGameMode* GM, const FVector& PlayerLocation)
@@ -1766,55 +1634,42 @@ FString AJIPDroneBase::GetStatus() const
 // ============================================================================
 AJIPProcessor::AJIPProcessor()
 {
-	// 丸い箱: 床の円盤と、円に並べた12枚の壁 (仕分け機と同じ)
-	auto MakeRoundBin = [this](const TCHAR* Prefix, float Y, UStaticMeshComponent*& OutFloor, UStaticMeshComponent*& OutFill)
+	// 丸い箱の当たる形 (見えない): 床の円盤と、円に並べた12枚の壁
+	auto MakeRoundBin = [this](const TCHAR* Prefix, float Y)
 	{
 		const FString P(Prefix);
-		const float R = AJIPSorter::BinRadiusCm;
-		OutFloor = MakePart(*(P + TEXT("Floor")), Root, CylinderMesh, FVector(0.f, Y, 2.f), FVector(R * 2.f / 100.f, R * 2.f / 100.f, 0.04f));
+		MakeBlock(*(P + TEXT("Floor")), CylinderMesh, FVector(0.f, Y, 2.f), FVector(AJIPSorter::BinRadiusCm * 2.f / 100.f, AJIPSorter::BinRadiusCm * 2.f / 100.f, 0.04f));
 		constexpr int32 NumWalls = 12;
-		const float WallR = R - 2.f;
+		const float WallR = AJIPSorter::BinRadiusCm - 2.f;
 		const float WallW = 2.f * PI * WallR / NumWalls + 1.f;
 		for (int32 K = 0; K < NumWalls; ++K)
 		{
 			const float A = 360.f * K / NumWalls;
-			const float Rad = FMath::DegreesToRadians(A);
-			UStaticMeshComponent* Wall = MakePart(*FString::Printf(TEXT("%sWall%d"), Prefix, K), Root, CubeMesh, FVector(FMath::Cos(Rad) * WallR, Y + FMath::Sin(Rad) * WallR, AJIPSorter::BinHeightCm * 0.5f + 2.f), FVector(0.03f, WallW / 100.f, AJIPSorter::BinHeightCm / 100.f), FRotator(0.f, A, 0.f));
-			Wall->CastShadow = false;
+			const float R = FMath::DegreesToRadians(A);
+			MakeBlock(*FString::Printf(TEXT("%sWall%d"), Prefix, K), CubeMesh, FVector(FMath::Cos(R) * WallR, Y + FMath::Sin(R) * WallR, AJIPSorter::BinHeightCm * 0.5f + 2.f), FVector(0.03f, WallW / 100.f, AJIPSorter::BinHeightCm / 100.f), FRotator(0.f, A, 0.f));
 		}
-		OutFill = MakePart(*(P + TEXT("Fill")), Root, CylinderMesh, FVector(0.f, Y, 4.f), FVector(0.6f, 0.6f, 0.001f), FRotator::ZeroRotator, false);
 	};
+	MakeRoundBin(TEXT("In"), -AJIPSorter::BinOffsetCm);
+	MakeRoundBin(TEXT("Out"), AJIPSorter::BinOffsetCm);
+	// 中のカードの山 (高さがカードの量)
+	InFill = MakeModel(TEXT("InFill"), Root, TEXT("Heap"), TEXT("Cards"), FVector(0.f, -AJIPSorter::BinOffsetCm, 4.f), false);
+	OutFill = MakeModel(TEXT("OutFill"), Root, TEXT("Heap"), TEXT("Cards"), FVector(0.f, AJIPSorter::BinOffsetCm, 4.f), false);
+	OutFill->SetRelativeRotation(FRotator(0.f, 130.f, 0.f));
+	InFill->SetVisibility(false);   // 入っているときだけ見せる (設置の見本では空)
+	OutFill->SetVisibility(false);
+	// 樽の透明なカバー
+	LidIn = MakeModel(TEXT("LidIn"), Root, TEXT("Heap"), TEXT("Cover"), FVector(0.f, -AJIPSorter::BinOffsetCm, AJIPSorter::CoverZ), false);
+	LidOut = MakeModel(TEXT("LidOut"), Root, TEXT("Heap"), TEXT("Cover"), FVector(0.f, AJIPSorter::BinOffsetCm, AJIPSorter::CoverZ), false);
+
+	MakeBlock(TEXT("HeadBlock"), CubeMesh, FVector(0.f, 0.f, 60.f), FVector(0.76f, 0.8f, 0.36f));
 	{
 		const float Off = AJIPSorter::BinOffsetCm;
-		UStaticMeshComponent* Floor = nullptr;
-		UStaticMeshComponent* Fill = nullptr;
-		MakeRoundBin(TEXT("In"), -Off, Floor, Fill);
-		InBin = Floor; InFill = Fill;
-		MakeRoundBin(TEXT("Out"), Off, Floor, Fill);
-		OutBin = Floor; OutFill = Fill;
-
-		Machine = MakePart(TEXT("Machine"), Root, CubeMesh, FVector(0.f, 0.f, 60.f), FVector(0.76f, 0.8f, 0.36f));
-		Hover = MakePart(TEXT("Hover"), Root, CubeMesh, FVector(0.f, 0.f, 41.f), FVector(0.66f, 0.7f, 0.02f), FRotator::ZeroRotator, false);
-		Panel = MakePart(TEXT("Panel"), Root, CubeMesh, FVector(39.f, 0.f, 62.f), FVector(0.02f, 0.5f, 0.2f), FRotator::ZeroRotator, false);
-		Mark = MakePart(TEXT("Mark"), Root, CubeMesh, FVector(0.f, 0.f, 80.f), FVector(0.5f, 0.16f, 0.04f), FRotator::ZeroRotator, false);
-		PipeInV = MakePart(TEXT("PipeInV"), Root, CylinderMesh, FVector(0.f, -Off, 32.f), FVector(0.14f, 0.14f, 0.26f), FRotator::ZeroRotator, false);
-		PipeOutV = MakePart(TEXT("PipeOutV"), Root, CylinderMesh, FVector(0.f, Off, 32.f), FVector(0.14f, 0.14f, 0.26f), FRotator::ZeroRotator, false);
-
-		// 細部 (仕分け機と同じ作り)
-		for (float Y : { -Off, Off })
-		{
-			const int32 Tag = Y < 0.f ? 0 : 1;
-			AddFlange(*FString::Printf(TEXT("ProcHoopA%d"), Tag), Root, FVector(0.f, Y, 7.f), AJIPSorter::BinRadiusCm * 2.f + 3.f, 2.2f);
-			AddFlange(*FString::Printf(TEXT("ProcHoopB%d"), Tag), Root, FVector(0.f, Y, 17.f), AJIPSorter::BinRadiusCm * 2.f + 3.f, 2.2f);
-			AddFlange(*FString::Printf(TEXT("ProcRim%d"), Tag), Root, FVector(0.f, Y, AJIPSorter::BinHeightCm + 2.f), AJIPSorter::BinRadiusCm * 2.f + 1.f, 2.f);
-		}
-		AddLouvers(TEXT("ProcL"), Root, FVector(0.f, -40.8f, 49.f), FVector(0.f, 0.f, 5.5f), 5, FVector(48.f, 1.2f, 1.8f));
-		AddLouvers(TEXT("ProcR"), Root, FVector(0.f, 40.8f, 49.f), FVector(0.f, 0.f, 5.5f), 5, FVector(48.f, 1.2f, 1.8f));
-		for (float X : { -34.f, 34.f }) { for (float Y : { -37.f, 37.f }) { AddBolt(*FString::Printf(TEXT("ProcTop%d%dBolt"), X > 0, Y > 0), Root, FVector(X, Y, 78.5f), 2.2f); } }
-		MakePart(TEXT("ProcAntenna"), Root, CylinderMesh, FVector(-26.f, 28.f, 87.f), FVector(0.02f, 0.02f, 0.18f), FRotator::ZeroRotator, false);
-		AddBolt(TEXT("ProcAntennaTipBolt"), Root, FVector(-26.f, 28.f, 96.5f), 2.5f);
-		AddFlange(TEXT("ProcPipeInTop"), Root, FVector(0.f, -Off, 43.f), 17.f, 2.5f);
-		AddFlange(TEXT("ProcPipeOutTop"), Root, FVector(0.f, Off, 43.f), 17.f, 2.5f);
+		// 本体の見た目 (メッシュは Setup で種類ごとに決める)
+		BaseModel = MakePart(TEXT("Base"), Root, nullptr, FVector::ZeroVector, FVector::OneVector, FRotator::ZeroRotator, false);
+		BaseModel->CastShadow = true;
+		Machine = MakePart(TEXT("Machine"), Root, nullptr, FVector(0.f, 0.f, 60.f), FVector::OneVector, FRotator::ZeroRotator, false);
+		Machine->CastShadow = true;
+		Panel = MakePart(TEXT("Panel"), Machine, CubeMesh, FVector(38.f, 0.f, 14.5f), FVector(0.004f, 0.425f, 0.026f), FRotator::ZeroRotator, false);
 
 		InLabel = CreateDefaultSubobject<UTextRenderComponent>(TEXT("InLabel"));
 		InLabel->SetupAttachment(Root);
@@ -1834,15 +1689,13 @@ AJIPProcessor::AJIPProcessor()
 		// 帯付け仕分け機: 裏柄ごとの進み具合の棒 (本体の前面) と、ジョーカーを知らせるパトランプ
 		for (int32 B = 0; B < 16; ++B)
 		{
-			Bars[B] = MakePart(*FString::Printf(TEXT("Bar%d"), B), Root, CubeMesh, FVector(39.5f, -34.f + B * 4.5f, 46.f), FVector(0.012f, 0.03f, 0.001f), FRotator::ZeroRotator, false);
+			Bars[B] = MakePart(*FString::Printf(TEXT("Bar%d"), B), Root, CubeMesh, FVector(39.2f, -27.f + B * 4.5f, 57.f), FVector(0.008f, 0.03f, 0.001f), FRotator::ZeroRotator, false);
 			Bars[B]->SetVisibility(false);
 		}
 		BeaconRoot = CreateDefaultSubobject<USceneComponent>(TEXT("BeaconRoot"));
 		BeaconRoot->SetupAttachment(Root);
-		BeaconRoot->SetRelativeLocation(FVector(0.f, 0.f, 80.f));
-		BeaconDome = MakePart(TEXT("BeaconDome"), BeaconRoot, SphereMesh, FVector(0.f, 0.f, 8.f), FVector(0.24f, 0.24f, 0.24f), FRotator::ZeroRotator, false);
-		BeaconBar = MakePart(TEXT("BeaconBar"), BeaconRoot, CubeMesh, FVector(0.f, 0.f, 8.f), FVector(0.45f, 0.05f, 0.05f), FRotator::ZeroRotator, false);
-		BeaconDome->SetVisibility(false);
+		BeaconDome = MakePart(TEXT("BeaconDome"), BeaconRoot, nullptr, FVector::ZeroVector, FVector::OneVector, FRotator::ZeroRotator, false);
+		BeaconBar = MakePart(TEXT("BeaconBar"), BeaconRoot, CubeMesh, FVector(0.f, 0.f, 8.f), FVector(0.26f, 0.03f, 0.03f), FRotator::ZeroRotator, false);
 		BeaconBar->SetVisibility(false);
 		BeaconLight = CreateDefaultSubobject<UPointLightComponent>(TEXT("BeaconLight"));
 		BeaconLight->SetupAttachment(BeaconRoot);
@@ -1867,37 +1720,29 @@ void AJIPProcessor::Setup(jip::EMachine InKind)
 	// 箱詰め仕分け機は、帯掛け仕分け機と同じ仕組みで、最後に箱に詰める
 	Model = jip::ProcessorModel(InKind == jip::EMachine::Bander ? jip::EProcessor::Bander : jip::EProcessor::SortBander);
 
-	// ---- 見た目の違い (底面は同じ。上に載せる機械部品で区別する) ----
-	const float Off = AJIPSorter::BinOffsetCm;
-	if (InKind == jip::EMachine::SortBander)
+	// ---- 見た目 (Tools/models/sortbander.py, packer.py)。廃止した帯掛け機は、帯掛け仕分け機と同じ形 ----
+	const TCHAR* Model3D = InKind == jip::EMachine::Packer ? TEXT("Packer") : TEXT("SortBander");
+	BaseModel->SetStaticMesh(FindModel(Model3D, TEXT("Base")));
+	Machine->SetStaticMesh(FindModel(Model3D, TEXT("Head")));
+	BeaconDome->SetStaticMesh(FindModel(Model3D, TEXT("Dome")));
+	const FVector Head(0.f, 0.f, 60.f);
+	if (InKind == jip::EMachine::Packer)
 	{
-		// 帯掛け仕分け機: OUT の樽の上に門型の帯掛けヘッド、屋根に赤い帯のリール2つ、側面にギア
-		for (float X : { -34.f, 34.f }) { MakePart(*FString::Printf(TEXT("RigSteelGantryPost%d"), X > 0), Root, CubeMesh, FVector(X, Off + 18.f, 40.f), FVector(0.05f, 0.05f, 0.76f), FRotator::ZeroRotator, false); }
-		MakePart(TEXT("RigSteelGantryBeam"), Root, CubeMesh, FVector(0.f, Off + 18.f, 78.f), FVector(0.76f, 0.07f, 0.06f), FRotator::ZeroRotator, false);
-		MakePart(TEXT("RigRedHead"), Root, CubeMesh, FVector(0.f, Off + 18.f, 68.f), FVector(0.26f, 0.12f, 0.14f), FRotator::ZeroRotator, false);
-		MakePart(TEXT("RigGlowNozzle"), Root, CylinderMesh, FVector(0.f, Off + 18.f, 56.f), FVector(0.05f, 0.05f, 0.1f), FRotator::ZeroRotator, false);
-		for (float X : { -22.f, 22.f })
-		{
-			MakePart(*FString::Printf(TEXT("RigRedReel%d"), X > 0), Root, CylinderMesh, FVector(X, -24.f, 92.f), FVector(0.3f, 0.3f, 0.09f), FRotator(0.f, 0.f, 90.f), false);
-			MakePart(*FString::Printf(TEXT("RigSteelReelHub%d"), X > 0), Root, CylinderMesh, FVector(X, -24.f, 92.f), FVector(0.08f, 0.08f, 0.13f), FRotator(0.f, 0.f, 90.f), false);
-		}
-		for (int32 K = 0; K < 3; ++K)
-		{
-			MakePart(*FString::Printf(TEXT("RigSteelGear%d"), K), Root, CylinderMesh, FVector(-42.f, -20.f + K * 20.f, 62.f), FVector(0.16f - 0.02f * K, 0.16f - 0.02f * K, 0.03f), FRotator(90.f, 0.f, 0.f), false);
-		}
+		BeaconRoot->SetRelativeLocation(FVector(-18.f, -26.f, 84.f));
+		PressHome = FVector(0.f, 22.f, 112.f) - Head;
+		Press = MakeModel(TEXT("Press"), Machine, Model3D, TEXT("Press"), PressHome);
 	}
-	else if (InKind == jip::EMachine::Packer)
+	else
 	{
-		// 箱詰め仕分け機: 屋根の箱の積み山、斜めのシュート、OUT の樽の上のプレス機 (ピストン)
-		for (float X : { -34.f, 34.f }) { MakePart(*FString::Printf(TEXT("RigSteelPressPost%d"), X > 0), Root, CubeMesh, FVector(X, Off + 18.f, 52.f), FVector(0.05f, 0.05f, 1.0f), FRotator::ZeroRotator, false); }
-		MakePart(TEXT("RigBrownPressBody"), Root, CubeMesh, FVector(0.f, Off + 18.f, 100.f), FVector(0.76f, 0.3f, 0.18f), FRotator::ZeroRotator, false);
-		MakePart(TEXT("RigSteelPistonRod"), Root, CylinderMesh, FVector(0.f, Off + 18.f, 80.f), FVector(0.09f, 0.09f, 0.26f), FRotator::ZeroRotator, false);
-		MakePart(TEXT("RigSteelPressPlate"), Root, CubeMesh, FVector(0.f, Off + 18.f, 64.f), FVector(0.56f, 0.28f, 0.04f), FRotator::ZeroRotator, false);
-		MakePart(TEXT("RigBrownChute"), Root, CubeMesh, FVector(0.f, -14.f, 88.f), FVector(0.56f, 0.4f, 0.03f), FRotator(0.f, 0.f, -22.f), false);
-		MakePart(TEXT("RigBrownStackA"), Root, CubeMesh, FVector(-18.f, 14.f, 90.f), FVector(0.3f, 0.22f, 0.18f), FRotator::ZeroRotator, false);
-		MakePart(TEXT("RigBrownStackB"), Root, CubeMesh, FVector(18.f, 14.f, 86.f), FVector(0.28f, 0.2f, 0.12f), FRotator(0.f, 12.f, 0.f), false);
-		MakePart(TEXT("RigGlowTape"), Root, CubeMesh, FVector(-18.f, 14.f, 99.5f), FVector(0.06f, 0.22f, 0.002f), FRotator::ZeroRotator, false);
+		BeaconRoot->SetRelativeLocation(FVector(-18.f, 27.f, 84.f));
+		Reel = MakeModel(TEXT("Reel"), Machine, Model3D, TEXT("Reel"), FVector(0.f, -8.f, 101.f) - Head);
+		Roller = MakeModel(TEXT("Roller"), Machine, Model3D, TEXT("Roller"), FVector(0.f, 22.f, 84.f) - Head, false);
 	}
+	BeaconDome->SetVisibility(InKind != jip::EMachine::Bander);   // 廃止した帯掛け機には、ジョーカーの警告がない
+	// 上に大きな部品があるので、名札と電力の文字はその上に出す
+	PowerLabel->SetRelativeLocation(FVector(0.f, 0.f, 160.f));
+	InLabel->SetRelativeLocation(FVector(0.f, -AJIPSorter::BinOffsetCm, 128.f));
+	OutLabel->SetRelativeLocation(FVector(0.f, AJIPSorter::BinOffsetCm, 128.f));
 }
 
 AJIPBander::AJIPBander() { Setup(jip::EMachine::Bander); }
@@ -1907,45 +1752,15 @@ AJIPSortBander::AJIPSortBander() { Setup(jip::EMachine::SortBander); }
 void AJIPProcessor::BeginPlay()
 {
 	Super::BeginPlay();
-	TInlineComponentArray<UStaticMeshComponent*> Parts;
-	GetComponents(Parts);
-	for (UStaticMeshComponent* P : Parts)
-	{
-		const FString N = P->GetName();
-		// IN の樽はオレンジ、OUT の樽は青緑
-		if (N.Contains(TEXT("Wall")) || N.Contains(TEXT("Floor")))
-		{
-			Paint(P, N.StartsWith(TEXT("In")) ? FLinearColor(0.55f, 0.25f, 0.03f) : FLinearColor(0.03f, 0.35f, 0.3f), 0.5f, 0.4f);
-		}
-	}
-	Paint(InFill, FLinearColor(0.75f, 0.72f, 0.62f), 0.8f);
-	Paint(OutFill, FLinearColor(0.85f, 0.85f, 0.9f), 0.8f);
-	// 帯掛け機は赤い本体に赤い帯、箱詰め機は茶色い本体に紙箱色の印
-	// 帯掛け機は赤い本体に赤い帯、箱詰め機は茶色い本体に紙箱色の印、帯付け仕分け機は紫の本体 (仕分け機と同じ) に赤い帯の印
-	Paint(Machine, IsBander() ? FLinearColor(0.42f, 0.07f, 0.07f) : (IsBoxing() ? FLinearColor(0.42f, 0.3f, 0.09f) : (IsSortBander() ? FLinearColor(0.32f, 0.22f, 0.4f) : FLinearColor(0.32f, 0.2f, 0.08f))), 0.45f, 0.5f);
-	Paint(Mark, (IsBander() || IsSortBander()) ? FLinearColor(0.8f, 0.05f, 0.05f) : FLinearColor(0.55f, 0.36f, 0.14f), 0.5f, 0.f, (IsBander() || IsSortBander()) ? FLinearColor(0.8f, 0.03f, 0.03f) : FLinearColor::Black);
+	PaintCovers(LidIn, LidOut);
+	DomeMat = Paint(BeaconDome, FLinearColor(0.1f, 0.f, 0.f), 0.2f, 0.f, FLinearColor::Black);
+	Paint(BeaconBar, FLinearColor::Black, 0.3f, 0.f, FLinearColor(9.f, 0.5f, 0.15f));
 	if (IsSortBander())
 	{
-		Mark->SetVisibility(false);   // 上にはパトランプがある
-		BeaconDome->SetVisibility(true);
-		DomeMat = Paint(BeaconDome, FLinearColor(0.1f, 0.f, 0.f), 0.2f, 0.f, FLinearColor::Black);
-		Paint(BeaconBar, FLinearColor::Black, 0.3f, 0.f, FLinearColor(40.f, 3.f, 1.f));
 		BarMat = AJIPEnvironment::MakeSolid(this, FLinearColor(0.5f, 0.35f, 0.02f), 0.4f, 0.f, FLinearColor(2.5f, 1.6f, 0.1f));
 		BarFullMat = AJIPEnvironment::MakeSolid(this, FLinearColor(0.02f, 0.4f, 0.1f), 0.4f, 0.f, FLinearColor(0.3f, 3.f, 0.7f));
 		for (int32 B = 0; B < 16; ++B) { Bars[B]->SetMaterial(0, BarMat); }
 	}
-	for (UStaticMeshComponent* P : Parts)
-	{
-		const FString N = P->GetName();
-		if (!N.StartsWith(TEXT("Rig"))) { continue; }
-		if (N.StartsWith(TEXT("RigSteel"))) { Paint(P, FLinearColor(0.5f, 0.5f, 0.55f), 0.35f, 0.9f); }
-		else if (N.StartsWith(TEXT("RigRed"))) { Paint(P, FLinearColor(0.5f, 0.04f, 0.04f), 0.45f, 0.4f); }
-		else if (N.StartsWith(TEXT("RigBrown"))) { Paint(P, FLinearColor(0.5f, 0.33f, 0.13f), 0.7f, 0.05f); }
-		else if (N.StartsWith(TEXT("RigGlow"))) { Paint(P, FLinearColor::Black, 0.3f, 0.f, N.Contains(TEXT("Tape")) ? FLinearColor(1.2f, 0.9f, 0.3f) : FLinearColor(3.f, 0.2f, 0.1f)); }
-	}
-	Paint(Hover, FLinearColor::Black, 0.3f, 0.f, FLinearColor(0.2f, 1.2f, 2.5f));
-	Paint(PipeInV, FLinearColor(0.55f, 0.25f, 0.03f), 0.35f, 0.7f);
-	Paint(PipeOutV, FLinearColor(0.03f, 0.35f, 0.3f), 0.35f, 0.7f);
 	PanelMat = Paint(Panel, FLinearColor::Black, 0.3f, 0.f, FLinearColor(3.f, 0.2f, 0.1f));
 }
 
@@ -1983,6 +1798,7 @@ void AJIPProcessor::AppendObstacles(TArray<FJIPObstacle>& Out) const
 	FJIPObstacle Body = BoxObstacle(FVector::ZeroVector, 38.f, 40.f, 78.f);
 	Body.Bottom = 42.f;
 	Out.Add(Body);
+	for (float X : { -31.5f, 31.5f }) { Out.Add(BoxObstacle(FVector(X, 0.f, 0.f), 5.5f, 5.8f, 42.f)); }   // 本体を支える前後の柱
 	Out.Add(RoundObstacle(FVector(0.f, -AJIPSorter::BinOffsetCm, 0.f), AJIPSorter::BinRadiusCm + 2.f, AJIPSorter::BinHeightCm + 2.f));
 	Out.Add(RoundObstacle(FVector(0.f, AJIPSorter::BinOffsetCm, 0.f), AJIPSorter::BinRadiusCm + 2.f, AJIPSorter::BinHeightCm + 2.f));
 }
@@ -2042,11 +1858,11 @@ void AJIPProcessor::Tick(float DeltaSeconds)
 	const int32 InCap = IsBander() ? jip::ProcessorStockCards : (IsSortBander() ? jip::SorterBoxCapacity : jip::ProcessorInputItems);
 	const float FIn = FMath::Clamp(static_cast<float>(Model.InputCount()) / static_cast<float>(InCap), 0.f, 1.f);
 	const float FOut = FMath::Clamp(static_cast<float>(Model.OutputCount()) / static_cast<float>(jip::ProcessorOutputItems), 0.f, 1.f);
-	const float FillMax = AJIPSorter::BinHeightCm - 4.f;
-	InFill->SetRelativeScale3D(FVector(0.6f, 0.6f, FMath::Max(0.001f, FillMax / 100.f * FIn)));
-	InFill->SetRelativeLocation(FVector(0.f, -AJIPSorter::BinOffsetCm, 4.f + FillMax * 0.5f * FIn));
-	OutFill->SetRelativeScale3D(FVector(0.6f, 0.6f, FMath::Max(0.001f, FillMax / 100.f * FOut)));
-	OutFill->SetRelativeLocation(FVector(0.f, AJIPSorter::BinOffsetCm, 4.f + FillMax * 0.5f * FOut));
+	const float FillMax = AJIPSorter::BinHeightCm - 6.5f;
+	InFill->SetVisibility(FIn > 0.f);
+	OutFill->SetVisibility(FOut > 0.f);
+	InFill->SetRelativeLocation(FVector(0.f, -AJIPSorter::BinOffsetCm, 4.f + FillMax * FIn));
+	OutFill->SetRelativeLocation(FVector(0.f, AJIPSorter::BinOffsetCm, 4.f + FillMax * FOut));
 
 	if (const APlayerController* PC = GetWorld()->GetFirstPlayerController())
 	{
@@ -2060,7 +1876,11 @@ void AJIPProcessor::Tick(float DeltaSeconds)
 
 	Working = FMath::FInterpTo(Working, bWorking ? 1.f : 0.f, DeltaSeconds, 5.f);
 	const float T = GetWorld()->GetTimeSeconds();
-	Machine->SetRelativeLocation(FVector(0.f, 0.f, 60.f + 0.4f * Working * FMath::Sin(T * 60.f)));
+	Machine->SetRelativeLocation(FVector(0.f, 0.f, 60.f + 0.25f * Working * FMath::Sin(T * 60.f)));
+	RollerAngle = FMath::Fmod(RollerAngle + 260.f * Working * DeltaSeconds, 360.f);
+	if (Reel) { Reel->SetRelativeRotation(FRotator(0.f, 0.f, RollerAngle)); }
+	if (Roller) { Roller->SetRelativeRotation(FRotator(0.f, 0.f, RollerAngle * 4.f)); }
+	if (Press) { Press->SetRelativeLocation(PressHome - FVector(0.f, 0.f, 3.f * Working * (1.f - FMath::Cos(T * 5.f)))); }   // 箱へ押し込む動き
 
 	if (!bEnabled) { SetEmissive(PanelMat, FLinearColor(0.15f, 0.15f, 0.16f)); }   // OFF = 消灯
 	else if (!bPowered) { SetEmissive(PanelMat, FLinearColor(3.f, 0.2f, 0.1f)); }
@@ -2079,8 +1899,8 @@ void AJIPProcessor::Tick(float DeltaSeconds)
 			const bool bShow = B < Lit;
 			Bars[B]->SetVisibility(bShow);
 			if (!bShow) { continue; }
-			Bars[B]->SetRelativeScale3D(FVector(0.012f, 0.03f, 0.2f));
-			Bars[B]->SetRelativeLocation(FVector(39.5f, -27.f + B * 4.5f, 56.f));
+			Bars[B]->SetRelativeScale3D(FVector(0.008f, 0.03f, 0.18f));
+			Bars[B]->SetRelativeLocation(FVector(39.2f, -27.f + B * 4.5f, 57.f));
 		}
 	}
 
@@ -2090,7 +1910,7 @@ void AJIPProcessor::Tick(float DeltaSeconds)
 		BeaconAngle = FMath::Fmod(BeaconAngle + 420.f * DeltaSeconds, 360.f);
 		BeaconRoot->SetRelativeRotation(FRotator(0.f, BeaconAngle, 0.f));
 		BeaconBar->SetVisibility(true);
-		SetEmissive(DomeMat, FLinearColor(30.f, 1.5f, 0.5f));
+		SetEmissive(DomeMat, FLinearColor(7.f, 0.12f, 0.05f));
 		BeaconLight->SetIntensity(14.f);
 		AlarmTimer -= DeltaSeconds;
 		if (AlarmTimer <= 0.f)
@@ -2281,6 +2101,8 @@ AJIPMachine* AJIPBuildGhost::SpawnPreviewActor(jip::EMachine Kind, const FTransf
 	{
 		P->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		P->SetCastShadow(false);
+		// 半透明の見本は Nanite では描けない
+		if (UStaticMeshComponent* SM = Cast<UStaticMeshComponent>(P)) { SM->SetForceDisableNanite(true); }
 	}
 	TInlineComponentArray<ULightComponent*> Lights;
 	M->GetComponents(Lights);

@@ -216,9 +216,9 @@ namespace JIPOptions
 			L.Add(MakeToggle(TabGameplay, TEXT("Hints"), TEXT("ヒント (1回きり)"),
 				[](const FJIPOptions& O) { return O.bShowHints ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bShowHints = V > 0.5f; },
 				false, TEXT("A short tip the first time you meet a new key or machine."), TEXT("新しいキーや機械に初めて出会ったとき、1回だけ出る短い説明。")));
-			L.Add(MakeToggle(TabGameplay, TEXT("Screen shake"), TEXT("画面の揺れ"),
+			L.Add(MakeToggle(TabGameplay, TEXT("Tool sway"), TEXT("道具の揺れ"),
 				[](const FJIPOptions& O) { return O.bScreenShake ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bScreenShake = V > 0.5f; },
-				false, TEXT("Turn off camera shake, tool sway and recoil."), TEXT("OFF にすると視点の揺れと道具の揺れ・反動がなくなる。")));
+				false, TEXT("Turn off to keep the tool in your hand and the title camera still."), TEXT("OFF にすると、手に持った道具とタイトル画面のカメラが動かなくなる。")));
 			L.Add(MakeToggle(TabGameplay, TEXT("Reduce flashing"), TEXT("点滅をおさえる"),
 				[](const FJIPOptions& O) { return O.bReduceFlashing ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bReduceFlashing = V > 0.5f; },
 				false, TEXT("Keep the bat's eyes, HUD, light pillars and generator lights steady. Machine beacons still rotate."), TEXT("コウモリの目、HUD、光の柱、発電機の点滅をおさえる。装置の回転灯はそのまま。")));

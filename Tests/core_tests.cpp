@@ -199,7 +199,7 @@ static void TestBuffs()
 	EXPECT(B.MoveSpeed > 1.149f && B.MoveSpeed < 1.151f);
 	EXPECT(B.DigSpeed > 1.199f && B.DigSpeed < 1.201f);
 	B = ComputeBuffs({ 8, 10, 9 });
-	EXPECT(B.MachineSpeed > 1.199f && B.MachineSpeed < 1.201f && B.VacuumCapacity == 1.5f && B.ToolRange == 1.2f && B.BatAlways);
+	EXPECT(B.MachineSpeed > 1.199f && B.MachineSpeed < 1.201f && B.VacuumCapacity == 1.5f && B.ToolRange == 1.2f && B.BatAlways && B.BatRange == 100.f);
 	EXPECT(JokerCatalog().size() == 10);
 	int Rar[4] = { 0, 0, 0, 0 };
 	for (const JokerDef& J : JokerCatalog()) { ++Rar[static_cast<int>(J.Rarity)]; }
