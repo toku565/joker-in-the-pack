@@ -9,6 +9,8 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "CollisionQueryParams.h"
+#include "Engine/HitResult.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "Core/JIPSkills.h"
@@ -129,7 +131,7 @@ void AJIPCharacter::BeginPlay()
 	Super::BeginPlay();
 	HandCards->SetNumCustomDataFloats(4);
 	SetupBatMaterials();
-	bDisableToolMotion = FParse::Param(FCommandLine::Get(), TEXT("JIPAutoTest")) && !FParse::Param(FCommandLine::Get(), TEXT("JIPToolShots"));
+	bDisableToolMotion = JIPLaunch::IsAutoTest() && !FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPToolShots"));
 	PreviousView = GetControlRotation();
 	SelectHotbar(0);
 }
@@ -257,13 +259,13 @@ void AJIPCharacter::Tick(float DeltaSeconds)
 	Camera->SetRelativeLocation(FVector(0.f, 0.f, CameraZ + StepOffsetZ));
 
 	// 開放していない枠を持っていたら素手に戻す (ランのやり直しなど)。スコップを買ったら見た目も変える
-	if (!IsHotbarSlotAvailable(HotbarSlot)) { HotbarSlot = 0; }
+	if (!IsHotbarSlotAvailable(HotbarSlot)) { SelectHotbar(SlotThrow); }
 	UpdateLeftHandVisibility();
 
 	UpdateMovement(DeltaSeconds);
 	UpdateFootsteps(DeltaSeconds);
 	UpdateAim();
-	UpdateAimedMachine();
+	UpdateAimedMachine(false);
 	UpdateBuildPreview();
 	UpdateRangeRing();
 	UpdateBat(DeltaSeconds);
@@ -362,6 +364,7 @@ void AJIPCharacter::SetCrouchHeld(bool bHeld)
 
 void AJIPCharacter::UpdateAim()
 {
+	AimedScreen = INDEX_NONE;
 	AJIPCardField* Field = GetField();
 	const AJIPGameMode* GM = GetGM();
 	if (!Field || !GM || GM->GetPhase() != EJIPPhase::Playing)
@@ -373,8 +376,20 @@ void AJIPCharacter::UpdateAim()
 
 	const float R = Reach * GM->GetBuffs().PickRange;
 	const FVector O = GetViewLocation();
-	const FVector D = GetViewDirection();
-	int32 Card = Field->FindAimedCard(O, D, R, 4.5f);
+	// カメラの回転が反映される前でも、入力後の視線で判定する。
+	const FVector D = GetViewRotation().Vector();
+	AimedScreen = GM->GetJokerScreenInView(O, D);
+	float PickDistance = R;
+	if (AimedScreen != INDEX_NONE && !IsBuildSelected())
+	{
+		// 拡大用の判定箱は天板より大きい。札の交差判定は実際の筐体まで。
+		FHitResult Hit;
+		if (GetWorld()->LineTraceSingleByChannel(Hit, O, O + D * R, ECC_Visibility, FCollisionQueryParams(NAME_None, false, this)))
+		{
+			PickDistance = Hit.Distance;
+		}
+	}
+	int32 Card = Field->FindAimedCard(O, D, PickDistance, 4.5f);
 	if (Card != INDEX_NONE)
 	{
 		// 塊の向こう側のカードは拾えない
@@ -385,6 +400,7 @@ void AJIPCharacter::UpdateAim()
 			if (CardT > FVector::Dist(O, Hit) + 6.0) { Card = INDEX_NONE; }
 		}
 	}
+	if (Card != INDEX_NONE && !IsBuildSelected()) { AimedScreen = INDEX_NONE; }
 	AimedCard = Card;
 	Field->SetHighlighted(AimedCard);
 }
@@ -435,7 +451,6 @@ void AJIPCharacter::Blow(float DeltaSeconds)
 		// 吹き飛ばす速さ・範囲はカードブロワーのレベルで決まる (Lv2 = 以前の素手で掘る速さ)
 		const float Speed = GM->GetBuffs().DigSpeed * GM->GetSkills().DigSpeedPassive() * GM->GetSkills().BlowerPower();
 		Field->DigAt(Hit, GetViewDirection(), DeltaSeconds, Speed, GM->GetSkills().BlowerRadius() * GM->GetBuffs().ToolRange, true);
-		GetGM()->MissionEvent(EMissionKind::UseBlower, 0, FMath::RoundToInt(DeltaSeconds * 1000.f));   // ミッション: 吹き飛ばした時間 (ミリ秒)
 		// ブロアーは風の音だけ鳴らす (カードがガサッと飛ぶ音は鳴らさない)
 	}
 	// 風の音 (当たる所が無くても鳴る。短い音を重ねて途切れなく)
@@ -463,8 +478,8 @@ void AJIPCharacter::Vacuum(float DeltaSeconds)
 		{
 			LastVacuumFullTime = Now;
 			JIPAudio::Play(this, EJIPSound::Error, 0.35f);
-			GM->AddToast(jip::IsJapanese() ? TEXT("箱がいっぱいで吸い込めない。ディスカードトレイで降ろそう [Q]")
-				: TEXT("Your box is full. Drop cards at the Discard Tray [Q]."), FLinearColor(1.f, 0.6f, 0.4f), 2.5f);
+			GM->AddToast(jip::IsJapanese() ? TEXT("所持が満杯。納品ボックスで売ろう [Q]")
+				: TEXT("Full. Sell at the Delivery Box [Q]."), FLinearColor(1.f, 0.6f, 0.4f), 2.5f);
 		}
 		return;
 	}
@@ -477,9 +492,10 @@ void AJIPCharacter::Vacuum(float DeltaSeconds)
 	// 吸引の終点は見た目の揺れを除いた位置
 	const FVector Tip = VacuumMount + VacuumAngle.RotateVector(VacuumNozzle->GetRelativeLocation());
 	const FVector Nozzle = (bDisableToolMotion ? VacuumNozzle->GetComponentLocation() : Camera->GetComponentTransform().TransformPosition(Tip)) + Dir * 4.f;
-	TArray<jip::Card> Sucked;
-	Field->VacuumAt(Hit, Nozzle, DeltaSeconds, VacuumRate * GM->GetSkills().VacuumRateMul(), VacuumRadius * GM->GetSkills().VacuumRadiusMul() * GM->GetBuffs().ToolRange, Room, Sucked);
-	if (Sucked.Num() > 0) { GM->AddVacuumedCards(Sucked); }
+	if (DeltaSeconds > 0.f)
+	{
+		Field->AimVacuum(Hit, Nozzle, VacuumRate * GM->GetSkills().VacuumRateMul(), VacuumRadius * GM->GetSkills().VacuumRadiusMul() * GM->GetBuffs().ToolRange);
+	}
 	LastDigTime = Now;
 
 	// モーターの音 (短い音を重ねて途切れなく)
@@ -496,7 +512,8 @@ void AJIPCharacter::ThrowStackCard()
 	AJIPGameMode* GM = GetGM();
 	if (!Field || !GM) { return; }
 	jip::Card Card;
-	if (!GM->TakeCardToThrow(Card))
+	jip::Pack Contents;
+	if (!GM->TakeCardToThrow(Card, Contents))
 	{
 		JIPAudio::Play(this, EJIPSound::Error, 0.35f);
 		return;
@@ -513,22 +530,23 @@ void AJIPCharacter::ThrowStackCard()
 	const FVector Vel = Dir * ThrowSpeed + FVector(0.f, 0.f, 25.f) + GetVelocity() * 0.5f;
 	const FQuat Rot = FRotationMatrix::MakeFromZX(Up, Dir).ToQuat(); // 表を上、長い辺を進む向きに
 	const FVector Spin = Up * ThrowSpin * FMath::FRandRange(0.9f, 1.1f);
-	Field->ThrowCard(Card, Pos, Vel, Rot, Spin);
+	Field->ThrowCard(Card, Pos, Vel, Rot, Spin, Contents);
 	JIPAudio::Play(this, EJIPSound::Throw, 0.55f, FMath::FRandRange(0.92f, 1.08f));
 }
 
-void AJIPCharacter::PickAimed()
+bool AJIPCharacter::PickAimed()
 {
+	UpdateAim();
 	AJIPGameMode* GM = GetGM();
-	if (GM && AimedCard != INDEX_NONE)
-	{
-		GM->TryPickCard(AimedCard);
-		AimedCard = INDEX_NONE;
-	}
+	if (!GM || AimedCard == INDEX_NONE) { return false; }
+	const int32 CardIndex = AimedCard;
+	AimedCard = INDEX_NONE;
+	return GM->TryPickCard(CardIndex);
 }
 
 void AJIPCharacter::FlipAimed()
 {
+	UpdateAim();
 	if (AimedCard != INDEX_NONE) { JIPAudio::Play(this, EJIPSound::Flip, 0.7f, FMath::FRandRange(0.92f, 1.08f)); }
 	if (AJIPCardField* Field = GetField())
 	{
@@ -541,7 +559,13 @@ void AJIPCharacter::SelectHotbar(int32 Slot)
 	Slot = FMath::Clamp(Slot, 0, HotbarSlots - 1);
 	if (!IsHotbarSlotAvailable(Slot)) { return; } // まだ開放していない道具
 	if (Slot == SlotBuild && HotbarSlot == SlotBuild) { CycleBuildChoice(); return; } // 建設中にもう一度 5 を押すと、置く装置が切り替わる
-	if (Slot != HotbarSlot) { LastDigTime = -10.0; EndConveyorChain(false); CancelMove(false); }
+	if (Slot != HotbarSlot)
+	{
+		if (AJIPCardField* Field = GetField()) { Field->ClearHandInput(); }
+		LastDigTime = -10.0;
+		EndConveyorChain(false);
+		CancelMove(false);
+	}
 	HotbarSlot = Slot;
 	if (AJIPGameMode* GM = GetGM()) { GM->ClearNewToolSlot(Slot); }   // 新しく使えるようになった道具を持ったら、ホットバーの光を消す
 	UpdateLeftHandVisibility();
@@ -559,7 +583,18 @@ bool AJIPCharacter::IsBatActive() const
 void AJIPCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 {
 	Super::CalcCamera(DeltaTime, OutResult);
-	OutResult.Rotation.Roll += BlowRoll;
+	const AJIPGameMode* GM = GetGM();
+	if (!GM || !GM->GetSave() || GM->GetSave()->Options.bScreenShake) { OutResult.Rotation.Roll += BlowRoll; }
+}
+
+// 設定画面では Tick が止まるので、OFF にした時点で姿勢を戻す
+void AJIPCharacter::ResetToolMotion()
+{
+	BlowRoll = 0.f;
+	ToolLag = FVector::ZeroVector;
+	BlowerRoot->SetRelativeLocationAndRotation(BlowerMount, BlowerAngle);
+	VacuumRoot->SetRelativeLocationAndRotation(VacuumMount, VacuumAngle);
+	UpdateLeftHandVisibility();
 }
 
 void AJIPCharacter::UpdateToolMotion(float DeltaSeconds)
@@ -574,13 +609,14 @@ void AJIPCharacter::UpdateToolMotion(float DeltaSeconds)
 	BlowRoll = 0.f;
 	if (!bDisableToolMotion)
 	{
+		const bool bMotion = !GM || !GM->GetSave() || GM->GetSave()->Options.bScreenShake;
 		const FVector Walk = View.UnrotateVector(GetVelocity()) * -0.002;
 		const double Rate = 0.008 / FMath::Max(0.001f, DeltaSeconds);
 		const FVector Target = (Walk - FVector(0., Turn.Yaw, Turn.Pitch) * Rate).GetClampedToMaxSize(2.);
-		ToolLag = bPlaying ? FMath::VInterpTo(ToolLag, Target, DeltaSeconds, 11.f) : FVector::ZeroVector;
+		ToolLag = bMotion && bPlaying ? FMath::VInterpTo(ToolLag, Target, DeltaSeconds, 11.f) : FVector::ZeroVector;
 		const FRotator Tilt(ToolLag.Z, ToolLag.Y, 0.);
 		FVector Kick = FVector::ZeroVector;
-		if (bBlowing)
+		if (bMotion && bBlowing)
 		{
 			const float Strength = FMath::Min(0.15f, 0.05f + 0.018f * GM->GetSkills().BlowerLevel());
 			BlowRoll = Strength * FMath::Sin(T * 49.f);
@@ -747,47 +783,70 @@ void AJIPCharacter::ToggleConveyorSnap()
 	}
 }
 
-// 照準の線に一番近い装置 (装置の上を通る線は床には当たらず奥の床に当たるので、中心との距離で選ぶ)。建設中でなくても調べる
+// 装置の説明は照準が落ち着いてから出す
 AJIPMachine* AJIPCharacter::GetInspectedMachine() const
 {
-	return AimedMachine && GetWorld()->GetTimeSeconds() - AimStartTime >= 0.15 ? AimedMachine.Get() : nullptr;
+	return GetWorld()->GetTimeSeconds() - AimStartTime >= 0.15 ? InspectTarget.Get() : nullptr;
 }
 
-void AJIPCharacter::UpdateAimedMachine()
+void AJIPCharacter::UpdateAimedMachine(bool bForInput)
 {
-	const AJIPMachine* PreviousMachine = AimedMachine;
 	AimedMachine = nullptr;
 	bAimedTray = false;
 	const AJIPGameMode* GM = GetGM();
-	if (!GM || GM->GetPhase() != EJIPPhase::Playing) { return; }
+	if (!GM || GM->GetPhase() != EJIPPhase::Playing) { InspectTarget.Reset(); return; }
 	const FVector O = GetViewLocation();
-	const FVector D = GetViewDirection();
-	float BestD = TNumericLimits<float>::Max();
-	for (AJIPMachine* M : GM->GetMachines())
+	const FVector D = GetViewRotation().Vector();
+	const float MaxDistance = Reach * 2.5f;
+	const FVector End = O + D * MaxDistance;
+	FCollisionQueryParams Query(NAME_None, false, this);
+	FHitResult Hit;
+	const bool bHit = GetWorld()->LineTraceSingleByChannel(Hit, O, End, ECC_Visibility, Query);
+	AActor* Direct = bHit ? Hit.GetActor() : nullptr;
+	const AJIPDiscardTray* Tray = GM->GetTray();
+	bAimedTray = Tray && (Direct == Tray || Tray->HitsTop(O, bHit ? O + D * Hit.Distance : End));
+	AimedMachine = bAimedTray ? nullptr : Cast<AJIPMachine>(Direct);
+	if (!AimedMachine && !bAimedTray)
 	{
-		if (!M) { continue; }
-		const bool bBelt = M->GetKind() == jip::EMachine::Conveyor;
-		// コンベアは手前の端が原点なので、真ん中を狙う
-		const AJIPConveyor* Belt = Cast<AJIPConveyor>(M);
-		const FVector C = M->GetActorLocation() + FVector(0.f, 0.f, bBelt ? 10.f : 40.f)
-			+ (Belt ? M->GetActorForwardVector() * (Belt->GetLengthCm() * 0.5f) : FVector::ZeroVector);
-		const float T = static_cast<float>(FVector::DotProduct(C - O, D));
-		if (T < 0.f || T > Reach * 2.5f) { continue; }
-		const float Off = static_cast<float>(FVector::Dist(O + D * T, C));
-		const float Limit = bBelt ? 60.f : FMath::Min(M->GetFootprint(), 90.f);
-		if (Off < Limit && Off < BestD) { BestD = Off; AimedMachine = M; }
+		// 台は実際に当たったときだけ優先。装置の照準補助も遮蔽物の手前まで。
+		float BestOffset = TNumericLimits<float>::Max();
+		const float LimitT = bHit ? Hit.Distance : MaxDistance;
+		for (AJIPMachine* M : GM->GetMachines())
+		{
+			if (!M) { continue; }
+			const AJIPConveyor* Belt = Cast<AJIPConveyor>(M);
+			const FVector Center = M->GetActorLocation() + FVector(0.f, 0.f, Belt ? 10.f : 40.f)
+				+ (Belt ? M->GetActorForwardVector() * (Belt->GetLengthCm() * 0.5f) : FVector::ZeroVector);
+			const float T = static_cast<float>(FVector::DotProduct(Center - O, D));
+			if (T < 0.f || T > LimitT) { continue; }
+			const float Off = static_cast<float>(FVector::Dist(O + D * T, Center));
+			const float Limit = Belt ? 60.f : FMath::Min(M->GetFootprint(), 90.f);
+			if (Off < Limit && Off < BestOffset) { BestOffset = Off; AimedMachine = M; }
+		}
 	}
-	if (PreviousMachine != AimedMachine.Get()) { AimStartTime = GetWorld()->GetTimeSeconds(); }
-	if (GetInspectedMachine() && !IsDigging())
+	if (bForInput) { return; }
+
+	// ベルト越しの本体は説明だけ。建設中は移動・撤去する装置を表示する。
+	AJIPMachine* Inspected = AimedMachine.Get();
+	if (!IsBuildSelected() && !bAimedTray && Cast<AJIPConveyor>(Direct))
 	{
-		GetGM()->ShowHint(4, TEXT("Aimed at a machine: G toggles power, V removes it, Q takes out what is inside."), TEXT("装置に照準を向けているとき: G で電源の ON/OFF、V で撤去、Q で中身を取り出す。"));
+		for (const AJIPMachine* Machine : GM->GetMachines())
+		{
+			if (Machine && Machine->GetKind() == jip::EMachine::Conveyor) { Query.AddIgnoredActor(Machine); }
+		}
+		if (GetWorld()->LineTraceSingleByChannel(Hit, O, End, ECC_Visibility, Query))
+		{
+			if (AJIPMachine* Behind = Cast<AJIPMachine>(Hit.GetActor())) { Inspected = Behind; }
+		}
 	}
-	// 納品ボックス: 台の中心を狙っているか (装置のほうが近ければそちらを優先)
-	if (!AimedMachine && GM->GetTray())
+	if (InspectTarget.Get() != Inspected)
 	{
-		const FVector C = GM->GetTray()->GetActorLocation() + FVector(0.f, 0.f, 60.f);
-		const float T = static_cast<float>(FVector::DotProduct(C - O, D));
-		if (T > 0.f && T < Reach * 2.5f && FVector::Dist(O + D * T, C) < 100.f) { bAimedTray = true; }
+		InspectTarget = Inspected;
+		AimStartTime = GetWorld()->GetTimeSeconds();
+	}
+	if (GetInspectedMachine() && Inspected == AimedMachine.Get() && !IsDigging())
+	{
+		GetGM()->ShowHint(4, TEXT("Aim to switch power [G]. Use [Q] nearby. Remove in Build mode [V]."), TEXT("照準を合わせて [G] 電源、近くで [Q] 操作。建設中は [V] で撤去。"));
 	}
 }
 
@@ -799,9 +858,29 @@ void AJIPCharacter::UpdateRangeRing()
 	jip::EMachine Kind = jip::EMachine::Generator;
 	float PlacingLen = 0.f;
 	const bool bPlacing = HotbarSlot == SlotBuild && bHasBuildLoc && GetPlacingKind(Kind, PlacingLen);
-	if (bPlacing && Kind == jip::EMachine::Collector)
+	const bool bPreview = bPlacing && Kind == jip::EMachine::Collector;
+	const AJIPCollector* Inspected = !IsBuildSelected() ? Cast<AJIPCollector>(GetInspectedMachine()) : nullptr;
+	const float SampleRadius = jip::CollectorRadiusCm(GM->GetSkills().Level(jip::ESkill::CollectorRange));
+	// 実機と同じ検索を、回転や設置可否の再判定とは別に間引く
+	const double Now = GetWorld()->GetTimeSeconds();
+	if (!bPreview && !Inspected) { bCollectorSample = false; }
+	else
 	{
-		GM->ShowRangeRing(BuildLoc + FVector(0.f, 0.f, 1.f), jip::CollectorRadiusCm(GM->GetSkills().Level(jip::ESkill::CollectorRange)), false);
+		const FVector Center = bPreview ? BuildLoc : Inspected->GetActorLocation();
+		if (Now - LastCollectorCheck >= 0.25)
+		{
+			LastCollectorCheck = Now;
+			CollectorSampleLocation = Center;
+			FVector Target;
+			const AJIPCardField* Field = GetField();
+			bCollectorSample = Field != nullptr;
+			bCollectorTarget = Field && Field->FindCollectPoint(Center, SampleRadius, Target);
+		}
+		else if (FVector::Dist2D(Center, CollectorSampleLocation) > SampleRadius * 0.25) { bCollectorSample = false; }
+	}
+	if (bPreview)
+	{
+		GM->ShowRangeRing(BuildLoc + FVector(0.f, 0.f, 1.f), SampleRadius, false);
 		return;
 	}
 	if (bPlacing && Kind == jip::EMachine::Generator)
@@ -814,19 +893,20 @@ void AJIPCharacter::UpdateRangeRing()
 		GM->ShowRangeRing(BuildLoc + FVector(0.f, 0.f, 1.f), jip::DroneRangeCm(GM->GetSkills().Level(jip::ESkill::DroneRange)), false);
 		return;
 	}
-	if (const AJIPDroneBase* Base = Cast<AJIPDroneBase>(AimedMachine))
+	const AJIPMachine* RangeTarget = InspectTarget.Get();
+	if (const AJIPDroneBase* Base = Cast<AJIPDroneBase>(RangeTarget))
 	{
 		GM->ShowRangeRing(Base->GetActorLocation() + FVector(0.f, 0.f, 1.f), Base->GetRangeCm(), false);
 		return;
 	}
-	if (const AJIPCollector* Col = Cast<AJIPCollector>(AimedMachine))
+	if (const AJIPCollector* Col = Cast<AJIPCollector>(RangeTarget))
 	{
 		GM->ShowRangeRing(Col->GetActorLocation() + FVector(0.f, 0.f, 1.f), Col->GetRangeCm(), false);
 		return;
 	}
-	if (AimedMachine && AimedMachine->IsGenerator())
+	if (RangeTarget && RangeTarget->IsGenerator())
 	{
-		GM->ShowRangeRing(AimedMachine->GetActorLocation() + FVector(0.f, 0.f, 1.f), jip::PowerRadiusCm, true);
+		GM->ShowRangeRing(RangeTarget->GetActorLocation() + FVector(0.f, 0.f, 1.f), jip::PowerRadiusCm, true);
 		return;
 	}
 	GM->HideRangeRing();
@@ -1033,6 +1113,33 @@ void AJIPCharacter::PlaceMachine()
 	LastBuildCheck = -10.0;
 }
 
+AJIPMachine* AJIPCharacter::GetInteractionMachine(const FVector& PlayerLocation) const
+{
+	const AJIPGameMode* GM = GetGM();
+	if (!GM) { return nullptr; }
+	const AJIPDiscardTray* Tray = GM->GetTray();
+	const bool bNearTray = Tray && Tray->IsInReach(PlayerLocation);
+	if (bNearTray && bAimedTray) { return nullptr; }
+
+	// 売る札がないときは、近くの回収操作を妨げない。
+	const bool bCanSell = bNearTray && (!GM->GetHeld().empty()
+		|| (GM->GetSave() && GM->GetSave()->bDepositHandCards && !GM->GetStack().Cards().empty()));
+	double BestDistance = bCanSell ? FVector::DistSquared2D(PlayerLocation, Tray->GetActorLocation()) : TNumericLimits<double>::Max();
+	AJIPMachine* Best = nullptr;
+	for (AJIPMachine* Machine : GM->GetMachines())
+	{
+		if (!Machine || Machine->IsGenerator() || Machine->GetKind() == jip::EMachine::Conveyor || !Machine->IsInReach(PlayerLocation)) { continue; }
+		if (Machine == AimedMachine.Get()) { return Machine; }
+		const double Distance = FVector::DistSquared2D(PlayerLocation, Machine->GetActorLocation());
+		if (Distance < BestDistance || (Distance == BestDistance && Machine->GetHeldJokers() > 0))
+		{
+			BestDistance = Distance;
+			Best = Machine;
+		}
+	}
+	return Best;
+}
+
 void AJIPCharacter::ToggleAimedMachine()
 {
 	AJIPGameMode* GM = GetGM();
@@ -1105,7 +1212,7 @@ void AJIPCharacter::UpdateBat(float DeltaSeconds)
 
 	// 近いほど強く・速く点滅する。距離の数字は出さない
 	BatPhase += DeltaSeconds * (1.2f + 9.f * BatSignal);
-	const float Blink = 0.5f + 0.5f * FMath::Sin(BatPhase * 2.f * PI);
+	const float Blink = GM && GM->GetSave() && GM->GetSave()->Options.bReduceFlashing ? 0.5f : 0.5f + 0.5f * FMath::Sin(BatPhase * 2.f * PI);
 	const float Intensity = BatSignal > 0.01f ? BatSignal * (0.35f + 0.65f * Blink) : 0.f;
 	if (EyeMaterial)
 	{

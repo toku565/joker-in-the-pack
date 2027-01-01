@@ -9,6 +9,9 @@
 
 class UTexture2D;
 class UFont;
+class AJIPGameMode;
+class AJIPMachine;
+enum class EJIPAction : uint8;
 
 /**
  * 画面表示 (Canvas で描く仮UI。本番は M5 で UMG に作り直す)。UI 文言は英語 (海外向け)。
@@ -48,6 +51,7 @@ public:
 
 	// ---- スキルツリー画面 ----
 	void TreeMove(int32 DX, int32 DY);
+	bool IsTreeAnimating() const { return bTreeFlying; }
 	int32 GetTreeSelection() const { return TreeSel; }      // 選択中のスキル (jip::ESkill の番号)
 	int32 GetTreeSkillUnderMouse() const;                   // マウスの下のスキル (なければ -1)
 	void ResetTreeCursor();
@@ -64,6 +68,8 @@ public:
 	void OptionsActivate();
 	void OptionsCaptureKey(const FKey& Key);
 	void OptionsCancelCapture();
+	void OptionsCycleCandidate(int32 Dir);
+	void OptionsConfirmCandidate();
 	void OptionsWheel(int32 Dir);  // 選んでいる項目がスライダーか (押し続けで連続して変える)
 
 private:
@@ -99,6 +105,7 @@ private:
 	TArray<double> TreeFlashStart;    // スキルを開放した時刻 (実時間)
 	// 最初の「手札4枚」を開放した瞬間の演出 (カードが木の位置へ飛び、ツリーが左から広がる)
 	bool bTreeLonePrev = false;       // 直前のフレームは、手札4枚だけの画面だった
+	bool bTreeFlying = false;
 	double TreeIntroStart = -100.0;
 	FVector4 TreeLoneRect = FVector4(0, 0, 0, 0);   // 手札4枚だけの画面での、カードの位置 (X, Y, W, H)
 
@@ -119,17 +126,24 @@ private:
 	int32 OptSel = 0;
 	int32 OptDragItem = -1;
 	int32 OptCaptureItem = -1;   // キーの割り当て待ちの項目 (-1 = 待っていない)
+	FKey OptCandidate;
 	int32 OptScroll = 0;         // 項目が画面に収まらないときの、先頭の行
 	FVector2D OptLastMouse = FVector2D(-1.0, -1.0);
 	void DrawOptions();
 	TArray<int32> OptionsItemsInTab(int32 Tab) const;
 	void OptionsApplied(int32 ItemIndex);
 
-	void Label(const FString& Str, float X, float Y, const FLinearColor& Color, UFont* Font, float Scale = 1.f, int32 Align = 0, float MaxWidth = 0.f, float MaxHeight = 0.f);
+	void Label(const FString& Str, float X, float Y, const FLinearColor& Color, UFont* Font, float Scale = 1.f, int32 Align = 0, float MaxWidth = 0.f, float MaxHeight = 0.f, bool bTranslate = true);
 	void Box(float X, float Y, float W, float H, const FLinearColor& Color);
 	void Frame(float X, float Y, float W, float H, const FLinearColor& Color, float Thickness = 2.f);
 	void DrawCard(const jip::Card& C, float X, float Y, float W, bool bFaceUp = true);
 
+	bool UsesGamepad() const;
+	bool bReduceFlashing = false;
+	FString ActionKey(const AJIPGameMode* GM, EJIPAction Action) const;
+	FString Controls(const AJIPGameMode* GM, const FString& Text) const;
+	FString MachineStatus(const AJIPGameMode* GM, const AJIPMachine* Machine) const;
+	void DrawCollectorRange(float Y);
 	void DrawStats();
 	void DrawHotbarAndGauges(float Slot, float Desired, float HintScale, float MaxPromptWidth);
 	float CenterWidth = 0.f;
@@ -140,6 +154,7 @@ private:
 	void DrawMoveDemolishInfo();
 	float StatsBottom = 0.f;
 	void DrawTrayInfo();
+	TArray<FString> WrapLines(const FString& Text, UFont* Font, float Scale, float Width) const;
 	void DrawMissionCard();
 	// 文字の大きさの倍率 (ゲーム中の HUD は大きめ。メニュー画面は 1)
 	float TextBoost = 1.f;
@@ -152,6 +167,7 @@ private:
 	void DrawWind();
 	void DrawCrosshair(float HintScale);
 	void DrawToasts(float Desired);
+	void DrawSaveNotices(AJIPGameMode* GM, float Dt);
 	void DrawSeer();
 	void DrawCodex();
 	void DrawJokerInspect();

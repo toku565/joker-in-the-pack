@@ -75,9 +75,11 @@ protected:
 	TObjectPtr<URectLightComponent> FillLight;
 	FBox RoomBoundsCache = FBox(ForceInit);
 	TArray<FBox2D> Fixtures;
+	TArray<FBox> CabinetSolids;
 	// スロットマシン風の箱の画面の中心 (Y が小さい順 = 部屋の中から壁を見て左から)
 	TArray<FVector> Cabinets;
 	TArray<int32> JokerOrder;
+	TArray<FTransform> JokerTransforms;
 	TWeakObjectPtr<AJIPCardField> DisplayField;
 	UPROPERTY(Transient) TObjectPtr<UInstancedStaticMeshComponent> JokerCards;
 	bool bJokerCardsReady = false;

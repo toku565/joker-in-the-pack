@@ -3,9 +3,9 @@
 ## 1. 本物のアプリを作る
 1. Steamworks パートナー登録 (開発者登録料 $100)。
 2. アプリを作って、AppID を取る (Steamworks → Create new app)。
-3. `Config/DefaultEngine.ini` の `[OnlineSubsystemSteam]` の `SteamDevAppId=480` を、本物の AppID に変える。配布するときは、`bRelaunchInSteam=true` にして、Steam 経由で起動させる。
-4. 実行ファイルの隣の `steam_appid.txt` は、開発中だけ (Steam 経由で起動する配布物には入れない)。
-5. デポを作り、パッケージしたフォルダ (`Windows/JokerInThePack/` の中身) をアップロードする。起動オプションは、`JokerInThePack/Binaries/Win64/JokerInThePack.exe`。
+3. 開発用 AppID は `480`。本番移行時に `Config/DefaultEngine.ini` の `SteamDevAppId` を見直す。UE 5.8 の Shipping では Steam 再起動判定に `UE_PROJECT_STEAMSHIPPINGID` を使う。発売前にゲームターゲットの定義と実際の AppID を照合し、Steam 経由と直接起動を両方試す。
+4. `PackageGame.bat`（既定 Shipping）で作成。出力先は構成別。指定構成のフォルダーがあれば停止するので、フォルダーごと退避して再実行する。PDB はビルド番号と対応させて非公開で保管する。
+5. デポには `C:\Dev\Package\Shipping\Windows` の中身を、Engine と JokerInThePack の両フォルダーを含めて入れる。起動先はデポ直下の `JokerInThePack.exe`。PDB・`steam_appid.txt`・開発用ファイルがデポにないことを確認する。
 
 ## 2. 実績の登録 (Steamworks → Stats & Achievements)
 ApiName は、下の表のとおりにする (コードの `JIPAchievements.cpp` と同じ)。登録するまでは、解除しても Steam には反映されない (ゲーム側には記録される)。アイコンは、解除前・解除後の 2 枚 (256x256 PNG)。`RawAssets/Achievements/<ApiName>.png` (解除後) と `<ApiName>_locked.png` (解除前) を、`python Tools/make_achievement_icons.py` で作ってある (一覧は `_preview.png`)。
@@ -70,9 +70,15 @@ ApiName は、下の表のとおりにする (コードの `JIPAchievements.cpp`
 - 必要スペック (目安): Windows 10/11 64bit、GPU は DX12 対応 (カード2000万枚以上の表示は、軽くはない。2億枚は特に重い。GeForce RTX 4060 Ti 8GB で動作確認済み)。メモリ 8GB 以上。
 
 ## 5. ストア画像 (Steamworks の指定)
-ヘッダーカプセル 920x430 / 小カプセル 462x174 / メインカプセル 1232x706 / 縦カプセル 748x896 / ライブラリのヒーロー 3840x1240 / ライブラリのロゴ (透過) / ページ背景 1438x810 / スクリーンショット 1920x1080 を 5 枚以上。自動テストの `-JIPShowcase` でも画像を撮れる。
+ヘッダーカプセル 920x430 / 小カプセル 462x174 / メインカプセル 1232x706 / 縦カプセル 748x896 / ライブラリのヒーロー 3840x1240 / ライブラリのロゴ (透過) / ページ背景 1438x810 / スクリーンショット 1920x1080 を 5 枚以上。開発版の自動テストの `-JIPShowcase` でも画像を撮れる。
 
 ## 6. 公開前に確認すること
+- 最終デポの DLL・フォントと第三者ライセンス文書を照合する。Ogg / Vorbis は同梱版に対応する表記と本文を配布資料に含め、oneTBB・ONNX Runtime なども確認する。
+- 初回起動の所要時間、再頒布ランタイム、日本語のユーザー名、保存先への書き込み拒否、クラッシュ時の案内と復旧、対応 PDB での解析を確認する。
+- Auto-Cloud を試す場合はまずラン本体 JIPAutoSave.bin だけを指定。PC 固有設定を含む JIPProfile.sav、Config、退避・一時ファイルは除外。別端末での削除と古い .bak からの復活、競合解決、共有 PC のアカウント切り替えを検証してから有効化する。
+- 版6のランには Steam ID の照合用ハッシュを保存する。ラン本体だけを移し、同じアカウントではランキングとラン進行の実績が送られ、別アカウントでは送られないことを確認する。所有者のないセーブでローカルの控えとも照合できなければ、再開後に新たに達成した実績を受け付け、ランキングは送らない。
+- 送信待ちの `Saved/SteamQueue` は端末とアカウントごとに管理し、同期対象から外す。実績の保存失敗と応答前の終了を試し、再送後に Steam 側の解除を確認する。
+- Steam Deck は Proton で 1280×800 の表示・パッド操作・スリープ復帰を確認する。
 - パッケージしたゲームを、Steam を閉じて起動する (実績・ランキングは、黙って無効になること)。
 - Steam を開いて起動する (実績が登録された状態で、解除が反映されること)。
 - 最初の言語選択 → ニューゲーム → ミッション → 終了 → つづきから、を一周する。
@@ -80,7 +86,7 @@ ApiName は、下の表のとおりにする (コードの `JIPAchievements.cpp`
 - 年齢区分・ストアの審査 (最低 3〜5 営業日。余裕をもって出す)。
 
 ## 7. パッケージの結果 (Development 構成で確認)
-- `PackageGame.bat` で、Win64 のパッケージができる (約1GB)。ビルドは通り、起動して、タイトル・メニュー・ゲームの画面は、エディターと同じように出た。
+- `PackageGame.bat` の Development 指定で、Win64 のパッケージができる (約1GB)。ビルドは通り、起動して、タイトル・メニュー・ゲームの画面は、エディターと同じように出た。
 - 直したこと: ゲーム用のビルドでだけ、`FStaticMaterial` の呼び出し (JIPCardMesh.cpp) がコンパイルできなかった。
-- Steam が起動していないとき、ゲームは「Steam: not available (offline mode)」とログに出して、そのまま遊べる (実績・ランキングは無効)。Steam を起動した状態でのパッケージの確認は、まだ。`steam_appid.txt` (中身は 480) を exe の隣に置くと、開発中は Steam 経由でなくても動く。
-- 配布するときは、`PackageGame.bat Shipping` を使う (Shipping は、ログや開発用の機能が出ない。まだ試していない)。
+- Steam が起動していないとき、ゲームは「Steam: not available (offline mode)」とログに出して、そのまま遊べる (実績・ランキングは無効)。Steam を起動した状態でのパッケージの確認は、まだ。
+- 現行ソースの Shipping と最終デポでの確認は別途行う。

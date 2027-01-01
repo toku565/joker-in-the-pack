@@ -8,6 +8,7 @@
 #pragma once
 
 #include "JIPCoreTypes.h"
+#include "JIPMachines.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -48,6 +49,7 @@ namespace jip
 		int From = 0;  // 崩れたセル
 		int To = 0;    // 崩れ落ちた先のセル
 		Card C;
+		Pack Contents;
 	};
 
 	struct JokerSlot
@@ -66,12 +68,13 @@ namespace jip
 		std::vector<int> ReturnedCells;                    // 戻されたカードがあるセル
 		std::vector<std::vector<Card>> ReturnedCards;      // その中身 (ReturnedCells と同じ並び)
 		std::vector<JokerSlot> Jokers;
+		std::unordered_map<int, Packages> ReturnedPacks; // 再埋設の一時コピー用。保存しない
 	};
 
 	class PileModel
 	{
 	public:
-		void ExportState(PileSnapshot& Out) const;
+		void ExportState(PileSnapshot& Out, bool IncludePacks = true) const;
 		// Build した直後に呼ぶ。セルの数・ジョーカーの数が合わなければ false (何も変えない)
 		bool ImportState(const PileSnapshot& In);
 
@@ -99,9 +102,9 @@ namespace jip
 		void NormalAt(float X, float Y, float& OutNX, float& OutNY, float& OutNZ) const;
 
 		// セルの上から最大 MaxCount 枚取り出す。取り出せた枚数を返す。
-		int TakeFromCell(int Cell, int MaxCount, std::vector<Card>& Out);
+		int TakeFromCell(int Cell, int MaxCount, std::vector<Card>& Out, Packages* OutPacks = nullptr);
 		// 地上のカードを山に戻す (一番上に積む)
-		void ReturnToCell(int Cell, const Card& InCard);
+		void ReturnToCell(int Cell, const Card& InCard, const Pack& Contents = {});
 
 		// 安息角より急な段差を崩す (掘って変化したセルから順に調べる)。
 		// 最大 MaxMoves 枚を高いセルから低いセルへ移す。そのうち最大 MaxSpill 枚 (とジョーカー全部) は
@@ -135,6 +138,8 @@ namespace jip
 		PileConfig Cfg;
 		std::vector<int64_t> Initial; // セルごとの初期枚数
 		std::vector<int64_t> Taken;   // セルごとに上から取った枚数
+		std::vector<int64_t> ReturnCounts; // 高さの補間でセルごとの表引きを避ける
+		std::unordered_map<int, Packages> ReturnedPacks; // 完成品のあるセルだけ。保存対象外
 		std::unordered_map<int, std::vector<Card>> Returned; // 戻されたカード (上に積まれる)
 		std::unordered_map<uint64_t, int> JokerLookup; // key(Cell, Depth) -> JokerSlots の添字
 		std::vector<JokerSlot> JokerSlots;

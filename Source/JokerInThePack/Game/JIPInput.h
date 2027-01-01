@@ -23,6 +23,7 @@ namespace JIPInput
 	constexpr int32 NumActions = static_cast<int32>(EJIPAction::Count);
 
 	FKey DefaultKey(EJIPAction A);
+	bool IsBindingKey(const FKey& K);
 	FKey GetKey(const FJIPOptions& O, EJIPAction A);
 	// 割り当てる。ほかの行動が同じキーを使っていたら、その行動に元のキーを渡して入れ替える
 	void SetKey(FJIPOptions& O, EJIPAction A, const FKey& K);

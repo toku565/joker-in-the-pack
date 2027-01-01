@@ -18,6 +18,7 @@
 #include "Game/JIPHUD.h"
 #include "Game/JIPMachine.h"
 #include "Game/JIPPlayerController.h"
+#include "Game/JIPPlayBot.h"
 #include "Game/JIPSaveGame.h"
 #include "Game/JIPOptions.h"
 #include "GameFramework/GameUserSettings.h"
@@ -28,23 +29,33 @@
 #include "Engine/GameViewportClient.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/DateTime.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/MessageDialog.h"
+#include "Templates/UnrealTemplate.h"
 #include "RenderCore.h"
 #include "RHI.h"
 #include "HAL/IConsoleManager.h"
 #include "UnrealClient.h"
+#include "Slate/SceneViewport.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Misc/OutputDeviceRedirector.h"
 #include "HAL/PlatformOutputDevices.h"
+
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#endif
 
 namespace
 {
 	const int32 BenchSteps[] = { 10000, 20000, 50000, 100000, 200000, 300000, 500000 };
 	constexpr int32 NumBenchSteps = UE_ARRAY_COUNT(BenchSteps);
 
+#if JIP_DEBUG_TOOLS
 	FString GetOption(const FString& Options, const TCHAR* Key)
 	{
 		FString Value = UGameplayStatics::ParseOption(Options, Key);
@@ -54,7 +65,20 @@ namespace
 		}
 		return Value;
 	}
+#endif
 
+	const TCHAR* ProfileFailure(bool bBlocked)
+	{
+		if (bBlocked)
+		{
+			if (JIPLoc::IsChinese()) { return TEXT("无法读取个人资料。为保护原文件，本次不会保存设置和累计记录。请重启游戏。"); }
+			return jip::IsJapanese() ? TEXT("プロフィールを読めません。元のファイルを保護するため設定と通算記録は保存しません。再起動してください。")
+				: TEXT("Can't read your profile. Settings and lifetime records won't be saved. Please restart the game.");
+		}
+		if (JIPLoc::IsChinese()) { return TEXT("无法保存设置和累计记录。请检查磁盘空间和写入权限。"); }
+		return jip::IsJapanese() ? TEXT("設定と通算記録を保存できません。空き容量と書き込み権限を確認してください。")
+			: TEXT("Can't save settings and lifetime records. Check free space and write permissions.");
+	}
 }
 
 using JIPFormat::Money;
@@ -75,6 +99,7 @@ AJIPGameMode::AJIPGameMode()
 void AJIPGameMode::ParseOptions(const FString& Options)
 {
 	RequestedSetup = jip::RunSetup();
+#if JIP_DEBUG_TOOLS
 
 	const FString StageStr = GetOption(Options, TEXT("Stage"));
 	if (StageStr.Equals(TEXT("Apartment"), ESearchCase::IgnoreCase)) { RequestedSetup.Stage = jip::EStage::Apartment; }
@@ -108,19 +133,36 @@ void AJIPGameMode::ParseOptions(const FString& Options)
 	{
 		InitialSurfaceCards = FMath::Clamp(FCString::Atoi(*SurfaceStr), 0, 1000000);
 	}
+	if (RequestedSetup.Stage != jip::EStage::Casino || RequestedSetup.Difficulty != jip::EDifficulty::Normal ||
+		bDevCardsFromCommandLine || InitialSurfaceCards > 0)
+	{
+		RequestedSetup.Ranked = false;
+	}
+#endif
 }
 
 void AJIPGameMode::InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage)
 {
 	Super::InitGame(MapName, Options, ErrorMessage);
 	ParseOptions(Options);
+	bAutoTest = JIPLaunch::IsAutoTest();
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("JIPOutDir="), AutoTestOutDir);
+	// Shipping でもこの組み合わせで従来の自動テストや通常のプロフィール読込に進ませない。
+	bBotRequested = bAutoTest && FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPBot"));
+#if !UE_BUILD_SHIPPING
+	if (bBotRequested)
+	{
+		PlayBot = MakeShared<FJIPPlayBot>();
+		if (!PlayBot->Initialize(RequestedSetup, AutoTestOutDir)) { return; }
+	}
+#endif
 	Setup = RequestedSetup;
 	PileCfg = jip::MakePileConfig(Setup);
 
 	// 山の手前 (-X 側) から山の中心を向いて始める
 	StartLocation = FVector(PileCfg.OriginX - 150.f, 0.f, 100.f);
 	StartRotation = FRotator(4.f, 0.f, 0.f);
-	SaveData = UJIPSaveGame::LoadOrCreate();
+	SaveData = bBotRequested ? Cast<UJIPSaveGame>(UGameplayStatics::CreateSaveGameObject(UJIPSaveGame::StaticClass())) : UJIPSaveGame::LoadOrCreate();
 	if (SaveData && SaveData->Options.GraphicsRev < 2)
 	{
 		// 描画の既定値を最軽量にした版へ。古いセーブの描画の項目は最軽量に直す (画面・色合いは触らない)
@@ -130,8 +172,6 @@ void AJIPGameMode::InitGame(const FString& MapName, const FString& Options, FStr
 	}
 
 	if (SaveData) { SaveData->Options.bHideHud = false; }   // HUD を隠す設定は、起動するとまた出る
-	bAutoTest = FParse::Param(FCommandLine::Get(), TEXT("JIPAutoTest"));
-	FParse::Value(FCommandLine::Get(), TEXT("JIPOutDir="), AutoTestOutDir);
 	if (bAutoTest)
 	{
 		UE_LOG(LogJIP, Log, TEXT("AutoTest enabled. OutDir=%s"), *AutoTestOutDir);
@@ -151,21 +191,20 @@ AActor* AJIPGameMode::ChoosePlayerStart_Implementation(AController* Player)
 
 void AJIPGameMode::StartPlay()
 {
+#if !UE_BUILD_SHIPPING
+	if (PlayBot && !SaveData) { PlayBot->Fail(TEXT("no_test_profile")); return; }
+#endif
 	// 表示言語: システムの言語が日本語なら日本語、それ以外は英語 (-JIPLang=ja / -JIPLang=en で上書き)
 	{
 		FString Lang = FPlatformMisc::GetDefaultLanguage();
 		FString Override;
-		if (FParse::Value(FCommandLine::Get(), TEXT("JIPLang="), Override)) { Lang = Override; }
+		if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("JIPLang="), Override)) { Lang = Override; }
 		int32 LangIndex = Lang.StartsWith(TEXT("ja")) ? 0 : (Lang.StartsWith(TEXT("zh")) ? 2 : 1);
 		if (SaveData && SaveData->Options.Language >= 0 && !(bAutoTest && !Override.IsEmpty())) { LangIndex = SaveData->Options.Language; }   // 選んだ言語が先 (自動テストで -JIPLang を付けたときは、そちらが先)
 		ApplyLanguageIndex(LangIndex);
 		UE_LOG(LogJIP, Log, TEXT("Language: %s -> %d"), *Lang, LangIndex);
 	}
-	JIPSteam::Init();   // Steam が使えれば、実績とランキングをつなぐ
-	if (SaveData && JIPSteam::IsReady())
-	{
-		for (const FName& A : SaveData->Achievements) { JIPSteam::UnlockAchievement(A.ToString()); }
-	}
+	if (!bBotRequested) { JIPSteam::Init(!bAutoTest || FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPSteamTest"))); }   // Steam が使えれば、実績とランキングをつなぐ
 	UWorld* World = GetWorld();
 	FActorSpawnParameters P;
 	P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
@@ -187,21 +226,26 @@ void AJIPGameMode::StartPlay()
 
 	if (!bAutoTest)
 	{
-		ContinueSummary = JIPAutoSave::ReadSummary();
+		ContinueSummary = JIPAutoSave::ReadSummary(RequestedSetup);
 		ExitViewport = World->GetGameViewport();
 		if (ExitViewport.IsValid())
 		{
-			CloseRequestHandle = ExitViewport->OnCloseRequested().AddWeakLambda(this, [this](FViewport*) { SaveBeforeExit(); });
+			// ×・Alt+F4 は閉じる前に確認する。閉じ始めたあとの通知では保存だけ行う
+			if (!World->IsPlayInEditor() && !ExitViewport->OnWindowCloseRequested().IsBound())
+			{
+				ExitViewport->OnWindowCloseRequested().BindUObject(this, &AJIPGameMode::SaveBeforeExit, true);
+			}
+			CloseRequestHandle = ExitViewport->OnCloseRequested().AddWeakLambda(this, [this](FViewport*) { SaveBeforeExit(false); });
 		}
 	}
 
 	// 自動テスト・ベンチマークのときは、タイトルを飛ばして、すぐ始める (-JIPSkipTitle でも飛ばせる)
-	const bool bMenuShots = FParse::Param(FCommandLine::Get(), TEXT("JIPMenuShots")) || FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest")) || FParse::Param(FCommandLine::Get(), TEXT("JIPCollectTest")) || FParse::Param(FCommandLine::Get(), TEXT("JIPOptShots"));
-	if ((bAutoTest && !bMenuShots) || FParse::Param(FCommandLine::Get(), TEXT("JIPSkipTitle")))
+	const bool bMenuShots = FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPMenuShots")) || JIPLaunch::IsSaveTest() || FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPCollectTest")) || FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPOptShots"));
+	if (!bBotRequested && ((bAutoTest && !bMenuShots) || FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPSkipTitle"))))
 	{
 		RunCounter = 1;
 		// 自動テストで -JIPLoadSave を付けたときは、遊んでいるセーブを読んで始める (読むだけ。自動テストでは保存しない)
-		if (bAutoTest && FParse::Param(FCommandLine::Get(), TEXT("JIPLoadSave")) && JIPAutoSave::ReadSummary(true).bValid)
+		if (bAutoTest && FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPLoadSave")) && JIPAutoSave::ReadSummary(RequestedSetup, true).bValid)
 		{
 			Phase = EJIPPhase::Loading;
 			LoadingTime = 0.f;
@@ -222,13 +266,22 @@ void AJIPGameMode::StartPlay()
 
 void AJIPGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	if (ExitViewport.IsValid()) { ExitViewport->OnCloseRequested().Remove(CloseRequestHandle); }
+	JIPAudio::StopGameMusic();
+	if (ExitViewport.IsValid())
+	{
+		if (ExitViewport->OnWindowCloseRequested().IsBoundToObject(this)) { ExitViewport->OnWindowCloseRequested().Unbind(); }
+		ExitViewport->OnCloseRequested().Remove(CloseRequestHandle);
+	}
 	JIPAutoSave::Flush();
+	JIPSteam::Shutdown();
 	Super::EndPlay(EndPlayReason);
 }
 
 void AJIPGameMode::ShowLoadFailure()
 {
+#if !UE_BUILD_SHIPPING
+	if (PlayBot) { PlayBot->Fail(TEXT("load_failed")); return; }
+#endif
 	UE_LOG(LogJIP, Warning, TEXT("AutoSave: could not read a save (issue=%d)."), static_cast<int32>(ContinueSummary.Issue));
 	if (bAutoTest)
 	{
@@ -237,22 +290,32 @@ void AJIPGameMode::ShowLoadFailure()
 		return;
 	}
 	const bool bJa = jip::IsJapanese();
-	const TCHAR* Notice = bJa ? TEXT("今はセーブを読み込めません。しばらくしてからゲームを再起動してください。")
-		: TEXT("Can't read the save right now. Please restart the game in a moment.");
+	const bool bZh = JIPLoc::IsChinese();
+	const TCHAR* Notice = bZh ? TEXT("暂时无法读取存档。") : bJa ? TEXT("今はセーブを読み込めません。") : TEXT("Can't read the save right now.");
 	switch (ContinueSummary.Issue)
 	{
 	case JIPAutoSave::EReadIssue::Corrupt:
-		Notice = bJa ? TEXT("セーブファイルが壊れていたため、読み込めませんでした。") : TEXT("The save file was damaged and could not be loaded.");
+		Notice = bZh ? TEXT("存档已损坏，无法读取。") : bJa ? TEXT("セーブファイルが壊れていたため、読み込めませんでした。") : TEXT("The save file was damaged and could not be loaded.");
 		break;
 	case JIPAutoSave::EReadIssue::Unsupported:
-		Notice = bJa ? TEXT("このバージョンでは読めないセーブです。上書きせずに残します。") : TEXT("This version can't read the save. It won't be overwritten.");
+		Notice = bZh ? TEXT("此版本无法读取该存档。") : bJa ? TEXT("このバージョンでは読めないセーブです。上書きせずに残します。") : TEXT("This version can't read the save. It won't be overwritten.");
 		break;
 	case JIPAutoSave::EReadIssue::SetupMismatch:
-		Notice = bJa ? TEXT("山の設定が違うため、セーブを読み込めません。") : TEXT("The save uses different pile settings and can't be loaded.");
+		Notice = bZh ? TEXT("牌堆设置不同，无法读取存档。") : bJa ? TEXT("山の設定が違うため、セーブを読み込めません。") : TEXT("The save uses different pile settings and can't be loaded.");
 		break;
 	default: break;
 	}
-	AddToast(Notice, FLinearColor(1.f, 0.6f, 0.4f), 12.f);
+	SaveNotices[RunStatusNotice] = { Notice, FLinearColor(1.f, 0.6f, 0.4f), 12.f };
+	if (ContinueSummary.Issue == JIPAutoSave::EReadIssue::Unavailable && !ContinueSummary.bValid)
+	{
+		SaveNotices[LoadHintNotice] = { bZh ? TEXT("存档信息未更新。请选择“继续”重试。") : bJa ? TEXT("セーブの表示は更新されていません。「つづきから」で再試行できます。")
+			: TEXT("Save details haven't been updated. Select Continue to retry."), FLinearColor(1.f, 0.8f, 0.5f), 12.f };
+	}
+	else if (!ContinueSummary.bValid)
+	{
+		SaveNotices[LoadHintNotice] = { bZh ? TEXT("选择新游戏可保留原文件。") : bJa ? TEXT("元のファイルを残してニューゲームを始められます。")
+			: TEXT("Choose New Game to keep the old file and start again."), FLinearColor(1.f, 0.8f, 0.5f), 12.f };
+	}
 }
 
 // 部屋は山の大きさから決める (山 + 外周 4m、天井は山の頂上のすぐ上)。
@@ -302,9 +365,15 @@ void AJIPGameMode::SetNewGameCards(int64 Cards)
 
 void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 {
-	bPileEmptyAcknowledged = false;
+	JIPAudio::StopGameMusic();
+	JIPSteam::BeginRun(Load);
+	bPileEmptyAcknowledged = Load && Load->bPileEmptyAcknowledged;
 	Setup = RequestedSetup;
-	if (Load) { Setup.TotalCards = Load->TotalCards; }
+	if (Load)
+	{
+		Setup.TotalCards = Load->TotalCards;
+		if (Load->bUnranked) { Setup.Ranked = false; }
+	}
 	PileCfg = jip::MakePileConfig(Setup);
 
 	Skills.Reset();
@@ -323,17 +392,17 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 	DeliveryTimer = 0.f;
 	LastMachineDeliveryTime = -100.0;
 	Stack = jip::CardStack(Skills.StackSize());
-	Held.clear();
 	FoundJokers.Reset();
 	if (Load)
 	{
+		HeldPacks.ReplaceTail(Held, 0, { Load->Held.GetData(), static_cast<size_t>(Load->Held.Num()) }, &Load->HeldPacks);
 		Stack.SetCards(std::vector<jip::Card>(Load->Stack.GetData(), Load->Stack.GetData() + Load->Stack.Num()));
-		Held.assign(Load->Held.GetData(), Load->Held.GetData() + Load->Held.Num());
 		FoundJokers = Load->Jokers;
 		for (const jip::Card& C : Load->PendingMachine) { PendingMachine.push_back(C); }
 		for (const jip::Card& C : Load->PendingManual) { PendingManual.push_back(C); }
 		DeliveryTimer = Load->DeliveryTimer;
 	}
+	else { HeldPacks.ReplaceTail(Held, 0); }
 	if (Environment && Field) { Environment->SetJokerDisplay(FoundJokers, Field); }
 	{
 		std::vector<int> Ids;
@@ -343,11 +412,23 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 	ChipsCents = Load ? Load->ChipsCents : TestStartChipsCents;
 	MissionIndex = Load ? Load->MissionIndex : 0;
 	MissionProgress = Load ? Load->MissionProgress : 0;
+	VacuumCards = Load ? Load->VacuumCards : 0;
+	bConveyorDelivered = Load && Load->bConveyorDelivered;
+	if (MissionIndex < NumMissions() && GetMissionDef(MissionIndex).Kind == EMissionKind::UseVacuum)
+	{
+		VacuumCards = FMath::Max(VacuumCards, MissionProgress);   // 版4・5は進行中の枚数だけ残っている
+		MissionProgress = VacuumCards;
+	}
 	Stats = FJIPRunStats();
 	CardEvents.Reset();
+	Earnings.Reset();
+	AutoCentsLastMinute = 0;
 	BlowerMs = 0;
 	if (Load)
 	{
+		Earnings = Load->Earnings;
+		CardEvents = Load->CardEvents;
+		for (const FJIPEarning& E : Earnings) { if (E.bMachine) { AutoCentsLastMinute += E.Cents; } }
 		Stats.PeakChips = Load->PeakChips; Stats.TotalIncome = Load->TotalIncome; Stats.CardsSold = Load->CardsSold;
 		Stats.BestCpm = Load->BestCpm; Stats.Builds = Load->Builds; Stats.BeltMax = Load->BeltMax; Stats.BestCardsPm = Load->BestCardsPm;
 	}
@@ -355,8 +436,6 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 	MissionFlash = 0.f;
 	Elapsed = Load ? Load->Elapsed : 0.0;
 	SpeedRecord = Load ? Load->SpeedRecord : -1.0;
-	Earnings.Reset();
-	AutoCentsLastMinute = 0;
 	AutoSaveFlash = 0.f;
 	Toasts.Reset();
 	SeerTime = 0.f;
@@ -368,12 +447,12 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 	Phase = EJIPPhase::Playing;
 	LuckRandom.Initialize(static_cast<int32>(Setup.Seed & 0x7FFFFFFF));
 
-	if (bAutoTest && !Load && !FParse::Param(FCommandLine::Get(), TEXT("JIPTreeIntroTest")))
+	if (bAutoTest && !bBotRequested && !Load && !FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPTreeIntroTest")))
 	{
 		// 自動テスト: カードブロワー Lv2・右手4枚・コウモリを買った状態から始める (ツリー画面の確認用に一部だけ)
 		ChipsCents = 100000;
 		int32 BlowerLv = 2;
-		FParse::Value(FCommandLine::Get(), TEXT("BlowerLv="), BlowerLv);
+		FParse::Value(JIPLaunch::DebugArgs(), TEXT("BlowerLv="), BlowerLv);
 		ChipsCents = 100000000;
 		for (int32 L = 0; L < BlowerLv; ++L) { TryBuySkill(jip::ESkill::LeafBlower); }
 		ChipsCents = 100000;
@@ -382,7 +461,7 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 		ChipsCents = 100000000;
 		TryBuySkill(jip::ESkill::Vacuum);
 		ChipsCents = 0;
-		if (FParse::Param(FCommandLine::Get(), TEXT("JIPRoomTest")))
+		if (FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPRoomTest")))
 		{
 			// テスト用: 部屋拡張を Lv2 まで買った状態で始める (山の大きさの決め方を通すので、TryBuySkill ではなく直接買う)
 			const int64 Rich = 1000000000000LL;
@@ -397,14 +476,14 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 		// 調整用: -ShellDepth=層の数 -ShellFloor=いちばん深い層 (cm, 負) -ShellRadius=層を厚くする範囲 (cm)
 		{
 			int32 IV = 0; float FV = 0.f;
-			if (FParse::Value(FCommandLine::Get(), TEXT("ShellDepth="), IV)) { Field->ShellDepthNear = FMath::Clamp(IV, 1, 255); }
-			if (FParse::Value(FCommandLine::Get(), TEXT("ShellFloor="), FV)) { Field->ShellFloorLayer = FV; }
-			if (FParse::Value(FCommandLine::Get(), TEXT("ShellRadius="), FV)) { Field->ShellDepthRadius = FV; }
+			if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("ShellDepth="), IV)) { Field->ShellDepthNear = FMath::Clamp(IV, 1, 255); }
+			if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("ShellFloor="), FV)) { Field->ShellFloorLayer = FV; }
+			if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("ShellRadius="), FV)) { Field->ShellDepthRadius = FV; }
 		}
 		{
 			float FV2 = 0.f; int32 IV2 = 0;
-			if (FParse::Value(FCommandLine::Get(), TEXT("AwakeSecs="), FV2)) { Field->MaxAwakeSeconds = FV2; } // 調整用: 吹き飛ばされたカードが動ける時間 (秒)
-			if (FParse::Value(FCommandLine::Get(), TEXT("AwakeCap="), IV2)) { Field->AwakeCrowdCap = IV2; }
+			if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("AwakeSecs="), FV2)) { Field->MaxAwakeSeconds = FV2; } // 調整用: 吹き飛ばされたカードが動ける時間 (秒)
+			if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("AwakeCap="), IV2)) { Field->AwakeCrowdCap = IV2; }
 		}
 		Field->SetRoomMargin(DesiredRoomMargin());
 		{
@@ -418,7 +497,7 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 		Field->InitField(PileCfg, InitialSurfaceCards, Load ? &Load->Field : nullptr);
 		{
 			int64 SpikeN = 0;
-			if (FParse::Value(FCommandLine::Get(), TEXT("Spike="), SpikeN) && SpikeN > 0) { Field->BuildSpike(SpikeN); }
+			if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("Spike="), SpikeN) && SpikeN > 0) { Setup.Ranked = false; Field->BuildSpike(SpikeN); }
 		}
 	}
 
@@ -431,7 +510,7 @@ void AJIPGameMode::BeginRun(const FJIPRunSave* Load)
 			bGuideJokerChecked = Field->FindLiveJoker(GuideJokerPos);
 		}
 	}
-	if (!Load) { ShowRunStartToasts(); }
+	else { RefreshObstacles(); ShowRunStartToasts(); }
 	const jip::StageDef& S = jip::GetStage(Setup.Stage);
 	const jip::DifficultyDef& D = jip::GetDifficulty(Setup.Difficulty);
 	UE_LOG(LogJIP, Log, TEXT("Run start: %s/%s cards=%lld seed=%llu ranked=%d"), UTF8_TO_TCHAR(S.Name), UTF8_TO_TCHAR(D.Name),
@@ -447,7 +526,7 @@ void AJIPGameMode::ShowRunStartToasts()
 		*FText::AsNumber(Setup.TotalCards).ToString()), FLinearColor(1.f, 0.85f, 0.4f), 6.f, true);
 	if (!Setup.Ranked)
 	{
-		AddToast(TEXT("Custom card count or seed: this run is unranked."), FLinearColor(1.f, 0.5f, 0.4f), 6.f);
+		AddToast(TEXT("This run is now unranked."), FLinearColor(1.f, 0.5f, 0.4f), 6.f);
 	}
 }
 
@@ -463,14 +542,49 @@ void AJIPGameMode::PlacePlayerAtStart()
 	}
 }
 
+void AJIPGameMode::ShowDeleteFailure()
+{
+	if (bAutoTest) { AutoTestReport += TEXT("SAVE RESULT: delete failed\n"); AutoTestFinish(); return; }
+	const TCHAR* Notice = JIPLoc::IsChinese() ? TEXT("无法删除旧存档。请检查文件是否受保护或正在使用。")
+		: jip::IsJapanese() ? TEXT("前のセーブを削除できません。ファイルが保護中か、ほかのソフトが使用中です。")
+		: TEXT("Can't delete the previous save. Check whether the file is protected or in use.");
+	if (Phase == EJIPPhase::Results) { FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(Notice)); }
+	else { SaveNotices[RunStatusNotice] = { Notice, FLinearColor(1.f, 0.6f, 0.4f), 12.f }; }
+}
+
 void AJIPGameMode::StartNewGame(bool bDiscardSave)
 {
 	if (Phase != EJIPPhase::Title) { return; }
-	if (bDiscardSave && (!bAutoTest || FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest"))))
+	bool bSkipSave = false;
+	if (bAutoTest)
 	{
-		JIPAutoSave::Delete();
-		ContinueSummary = JIPAutoSave::FSummary();
+		if (JIPLaunch::IsSaveTest())
+		{
+			if (bDiscardSave && !JIPAutoSave::Delete()) { ShowDeleteFailure(); return; }
+			if (!bDiscardSave)
+			{
+				ContinueSummary = JIPAutoSave::ReadSummary(RequestedSetup);
+				if (ContinueSummary.bValid || ContinueSummary.Issue != JIPAutoSave::EReadIssue::None) { ShowLoadFailure(); return; }
+			}
+		}
 	}
+	else if (!JIPAutoSave::TryClearForNewGame(RequestedSetup, bDiscardSave && ContinueSummary.bValid))
+	{
+		const TCHAR* Preserve = JIPLoc::IsChinese() ? TEXT("有无法安全覆盖的存档。要将原文件另存为其他名称并开始新游戏吗？")
+			: jip::IsJapanese() ? TEXT("安全に上書きできないセーブがあります。元のファイルを別名で残して、ニューゲームを始めますか？")
+			: TEXT("The save can't be safely overwritten. Keep it under another name and start a new game?");
+		if (FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(Preserve)) != EAppReturnType::Yes) { return; }
+		if (!JIPAutoSave::ArchiveForNewGame())
+		{
+			const TCHAR* Warning = JIPLoc::IsChinese() ? TEXT("无法备份原文件。本次游戏进度将不会保存，退出后无法继续。仍要开始吗？")
+				: jip::IsJapanese() ? TEXT("元のファイルを退避できません。今回はランの進行が保存されません。終了すると再開できませんが、始めますか？")
+				: TEXT("Couldn't move the old save. This run will not be saved. You won't be able to resume it after you leave. Start anyway?");
+			if (FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(Warning)) != EAppReturnType::Yes) { return; }
+			bSkipSave = true;
+		}
+	}
+	bNoRunSave = bSkipSave;
+	if (!bNoRunSave) { ContinueSummary = JIPAutoSave::FSummary(); }
 	bShowOptions = false;
 	LoadingTime = 0.f;
 	LoadingFrames = 0;
@@ -483,7 +597,8 @@ void AJIPGameMode::StartNewGame(bool bDiscardSave)
 
 void AJIPGameMode::StartContinue()
 {
-	if (Phase != EJIPPhase::Title || !ContinueSummary.bValid) { return; }
+	if (Phase != EJIPPhase::Title || !HasContinue()) { return; }
+	bNoRunSave = false;
 	bShowOptions = false;
 	LoadingTime = 0.f;
 	LoadingFrames = 0;
@@ -496,6 +611,7 @@ void AJIPGameMode::StartContinue()
 
 void AJIPGameMode::ReturnToTitle()
 {
+	JIPAudio::StopGameMusic();
 	if (bShowOptions) { ToggleOptions(); }
 	if (Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused) { DoAutoSave(true); }   // 進み具合を保存する。「つづきから」で再開できる
 	JIPAutoSave::Flush();
@@ -506,20 +622,59 @@ void AJIPGameMode::ReturnToTitle()
 	bShowInspect = false;
 	bRunDirty = true;
 	Phase = EJIPPhase::Title;
+	if (bNoRunSave)
+	{
+		ContinueSummary = JIPAutoSave::ReadSummary(RequestedSetup, true);
+		const TCHAR* Notice = JIPLoc::IsChinese() ? TEXT("本次游戏进度未保存。")
+			: jip::IsJapanese() ? TEXT("今回のランは保存されていません。") : TEXT("This run was not saved.");
+		SaveNotices[RunStatusNotice] = { Notice, FLinearColor(1.f, 0.6f, 0.4f), 12.f };
+	}
 }
 
-void AJIPGameMode::SaveBeforeExit()
+bool AJIPGameMode::SaveBeforeExit(bool bCanPrompt)
 {
-	if (bAutoTest || bExitSaveStarted) { return; }
+	if (bAutoTest) { return true; }
+	if (bExitSaveStarted) { return !bCanPrompt || IsEngineExitRequested(); }
 	bExitSaveStarted = true;
-	if (Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused) { DoAutoSave(true); }
-	JIPAutoSave::Flush();
-	if (SaveData) { SaveData->Save(); }
+	bool bRunSaved = false;
+	bool bProfileSaved = false;
+	for (;;)
+	{
+		// 再試行は失敗した側だけ。成功したランの .bak をもう一度入れ替えない
+		if (!bRunSaved) { bRunSaved = DoAutoSave(true); }
+		JIPAutoSave::Flush();
+		if (!bProfileSaved) { bProfileSaved = !SaveData || SaveData->Save(); }
+		JIPAutoSave::TakeWriteFailed();
+		if (SaveData) { SaveData->TakeSaveFailure(); }
+		if (bRunSaved && bProfileSaved) { return true; }
+		if (!bCanPrompt || IsEngineExitRequested() || GIsEditor || GIsAutomationTesting || FApp::IsUnattended() || GIsRunningUnattendedScript) { return true; }
+#if PLATFORM_WINDOWS
+		if (::GetSystemMetrics(SM_SHUTTINGDOWN)) { return true; }
+#endif
+		const bool bZh = JIPLoc::IsChinese();
+		const bool bJa = jip::IsJapanese();
+		FString Notice;
+		if (!bRunSaved)
+		{
+			Notice = bZh ? TEXT("无法保存本次游戏进度。请检查磁盘空间及文件是否被占用。\n")
+				: bJa ? TEXT("ランの進行を保存できませんでした。空き容量と、ファイルが使用中でないかを確認してください。\n")
+				: TEXT("Couldn't save this run. Check free disk space and whether the file is in use.\n");
+		}
+		if (!bProfileSaved) { Notice += ProfileFailure(SaveData->IsWriteBlocked()); Notice += TEXT("\n"); }
+		Notice += bZh ? TEXT("\n是 (Yes)：重试\n否 (No)：不保存并退出\n取消 (Cancel)：取消退出")
+			: bJa ? TEXT("\nはい (Yes)　もう一度試す\nいいえ (No)　保存せずに終了\nキャンセル (Cancel)　終了をやめる")
+			: TEXT("\nYes: Retry\nNo: Quit without saving\nCancel: Stay in the game");
+		const auto Choice = FMessageDialog::Open(EAppMsgType::YesNoCancel, FText::FromString(Notice));
+		if (Choice == EAppReturnType::Yes) { continue; }
+		if (Choice == EAppReturnType::No) { return true; }
+		bExitSaveStarted = false;
+		return false;
+	}
 }
 
 void AJIPGameMode::QuitToDesktop()
 {
-	SaveBeforeExit();
+	if (!SaveBeforeExit(true)) { return; }
 	UKismetSystemLibrary::QuitGame(GetWorld(), GetWorld()->GetFirstPlayerController(), EQuitPreference::Quit, false);
 }
 
@@ -558,15 +713,22 @@ void AJIPGameMode::RestartRun()
 // ============================================================================
 // Tick
 // ============================================================================
+void AJIPGameMode::CollectWithoutPayout()
+{
+	// 装置と道具は止め、通常と同じ物理の刻みで取り込む。
+	if (Field) { Field->AdvanceCards(GetWorld()->GetDeltaSeconds(), *this, [](){}); }
+	TickDeliveries(0.f);
+}
+
 void AJIPGameMode::Tick(float DeltaSeconds)
 {
 	struct FExtProf { double T0 = FPlatformTime::Seconds(); ~FExtProf() { GJIPProfExt[1] += (FPlatformTime::Seconds() - T0) * 1000.0; } } ExtProf;
 	Super::Tick(DeltaSeconds);
-	JIPSteam::Tick();
+	if (!bBotRequested) { JIPSteam::Tick(); }
 	if (bWinPending) { WinApplyDelay -= DeltaSeconds; if (WinApplyDelay <= 0.f) { ApplyWindowNow(); } }
 	// ジョーカーの拡大表示のあいだは、後ろの 3D の世界を描かない (重くてカクつくので。画面は暗幕で隠れている)
 	if (UGameViewportClient* VP = GetWorld() ? GetWorld()->GetGameViewport() : nullptr) { VP->bDisableWorldRendering = bShowInspect && Phase == EJIPPhase::Playing; }
-	if (!bAutoTest || FParse::Param(FCommandLine::Get(), TEXT("JIPBuildTest")))   // 建設の自動テストでは BGM の切り替えも確かめる
+	if (!bAutoTest || FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPBuildTest")))   // 建設の自動テストでは BGM の切り替えも確かめる
 	{
 		const bool bInGame = Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused || Phase == EJIPPhase::Results;
 		const float TitleLevel = Phase == EJIPPhase::Title ? 1.f : 0.f;
@@ -584,13 +746,17 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 	NewToolAge += DeltaSeconds;
 	AutoSaveFlash = FMath::Max(0.f, AutoSaveFlash - DeltaSeconds);
 	if (JIPAutoSave::TakeSavedSummary(ContinueSummary)) { AutoSaveFlash = 2.5f; }
+	if (!bAutoTest && !bExitSaveStarted && Phase != EJIPPhase::Loading && SaveData && SaveData->TakeSaveFailure())
+	{
+		SaveNotices[ProfileNotice] = { ProfileFailure(SaveData->IsWriteBlocked()), FLinearColor(1.f, 0.6f, 0.4f), 12.f };
+	}
 	if (JIPAutoSave::TakeWriteFailed())
 	{
-		AddToast(jip::IsJapanese() ? TEXT("セーブできませんでした。ディスクの空きや、ほかのソフトがファイルを使っていないか確かめてください。") : TEXT("Couldn't save. Check free disk space and whether another program is using the file."), FLinearColor(1.f, 0.5f, 0.4f), 10.f);
+		SaveNotices[RunWriteNotice] = { jip::IsJapanese() ? TEXT("セーブできませんでした。ディスクの空きや、ほかのソフトがファイルを使っていないか確かめてください。") : TEXT("Couldn't save. Check free disk space and whether another program is using the file."), FLinearColor(1.f, 0.5f, 0.4f), 10.f };
 	}
 	MissionFlash = FMath::Max(0.f, MissionFlash - DeltaSeconds);
 
-	if (Phase == EJIPPhase::Playing && bShowOptions) { TickDeliveries(0.f); }
+	if ((Phase == EJIPPhase::Playing && bShowOptions) || Phase == EJIPPhase::Paused) { CollectWithoutPayout(); }
 	if (Phase == EJIPPhase::Playing && !bShowOptions)
 	{
 		TickGuideJoker(DeltaSeconds);
@@ -602,6 +768,9 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 		}
 		SeerTime = FMath::Max(0.f, SeerTime - DeltaSeconds);
 		UpdateMachinePower(DeltaSeconds);
+#if !UE_BUILD_SHIPPING
+		if (PlayBot) { PlayBot->BeforeDelivery(PendingMachine, PendingManual); }
+#endif
 		TickDeliveries(DeltaSeconds);
 		// ヒント: チップがたまったら、ツリーのことを教える
 		HintCheckTimer += DeltaSeconds;
@@ -613,9 +782,9 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 			Stats.BestCpm = FMath::Max(Stats.BestCpm, GetCentsPerMinute());
 			{
 				for (int32 I = CardEvents.Num() - 1; I >= 0; --I) { if (CardEvents[I].Key < Elapsed - 60.0) { CardEvents.RemoveAt(I); } }
-				int32 Sum = 0;
+				int64 Sum = 0;
 				for (const TPair<double, int32>& E : CardEvents) { Sum += E.Value; }
-				Stats.BestCardsPm = FMath::Max(Stats.BestCardsPm, Sum);
+				Stats.BestCardsPm = FMath::Max(Stats.BestCardsPm, static_cast<int32>(FMath::Min<int64>(Sum, MAX_int32)));
 				int32 Belt = 0;
 				for (const AJIPMachine* M : Machines) { if (const AJIPConveyor* Cv = Cast<AJIPConveyor>(M)) { Belt += Cv->NumItems(); } }
 				Stats.BeltMax = FMath::Max(Stats.BeltMax, Belt);
@@ -635,7 +804,7 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 			}
 		}
 		// オートセーブ: 5分ごと。装置・スキル・ジョーカーが変わったときは、少しあとに (RequestAutoSave)
-		if (!bAutoTest && !bBenchmarkUsed)
+		if (!bAutoTest && !bBenchmarkUsed && !bNoRunSave)
 		{
 			AutoSaveTimer += DeltaSeconds;
 			if (AutoSaveTimer >= 300.f) { AutoSaveTimer = 0.f; RequestAutoSave(); }
@@ -664,7 +833,7 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 		if ((bRunDirty || bLoadPending) && LoadingFrames >= 3)
 		{
 			FJIPRunSave Save;
-			if (bLoadPending && !JIPAutoSave::Read(Save, ContinueSummary, RequestedSetup, bAutoTest && !FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest"))))
+			if (bLoadPending && !JIPAutoSave::Read(Save, ContinueSummary, RequestedSetup, bAutoTest && !JIPLaunch::IsSaveTest()))
 			{
 				bLoadPending = false;
 				bLoadedRun = false;
@@ -676,13 +845,19 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 			BeginRun(bLoadedRun ? &Save : nullptr);
 			Phase = EJIPPhase::Loading;
 			if (bLoadedRun) { PlacePlayerFromSave(Save); } else { PlacePlayerAtStart(); }
+#if !UE_BUILD_SHIPPING
+			if (PlayBot && bLoadedRun) { PlayBot->BeforeLoadCollection(*this); }
+#endif
 			bLoadPending = false;
 			bRunDirty = false;
 		}
+		if (!bRunDirty && !bLoadPending) { CollectWithoutPayout(); }
 		if (!bRunDirty && !bLoadPending && LoadingTime >= MinLoadingSeconds)
 		{
 			Phase = EJIPPhase::Playing;
 			Toasts.Reset();
+			SaveNotices[RunStatusNotice] = {};
+			SaveNotices[LoadHintNotice] = {};
 			AutoSaveTimer = 0.f;
 			AutoSaveDelay = -1.f;
 			if (bLoadedRun)
@@ -693,14 +868,25 @@ void AJIPGameMode::Tick(float DeltaSeconds)
 			{
 				PlacePlayerAtStart();
 				ShowRunStartToasts();
+				if (bNoRunSave)
+				{
+					const TCHAR* Notice = JIPLoc::IsChinese() ? TEXT("本次游戏进度不会保存。")
+						: jip::IsJapanese() ? TEXT("今回はランの進行が保存されません。") : TEXT("This run will not be saved.");
+					SaveNotices[RunStatusNotice] = { Notice, FLinearColor(1.f, 0.6f, 0.4f), 12.f };
+				}
 			}
 		}
 	}
 
+#if JIP_DEBUG_TOOLS
 	if (bAutoTest)
 	{
-		TickAutoTest(DeltaSeconds);
+#if !UE_BUILD_SHIPPING
+		if (PlayBot) { PlayBot->Tick(*this, DeltaSeconds, PendingMachine.empty() && PendingManual.empty()); return; }
+#endif
+		if (!bBotRequested) { TickAutoTest(DeltaSeconds); }
 	}
+#endif
 }
 
 // ============================================================================
@@ -716,21 +902,42 @@ int32 AJIPGameMode::GetJokersTotal() const
 	return Field ? static_cast<int32>(Field->GetPile().Jokers().size()) : 0;
 }
 
-void AJIPGameMode::AddIncome(int64 Cents, bool bMachine)
+jip::SaleResult AJIPGameMode::SellAndCredit(const std::vector<jip::Card>& Cards, bool bMachine)
+{
+	jip::SaleModifiers Mods;
+	Mods.SameBackSet = Buffs.SameBackSetPrice;
+	Mods.FaceCards = Buffs.FaceCardPrice;
+	Mods.PackedSet = Buffs.PackedSetPrice;
+	Mods.bAutomatic = bMachine;
+	Mods.Haggler = static_cast<float>(Skills.SellPrice());
+	Mods.AllIncome = Buffs.AllIncome;
+	Mods.Difficulty = jip::GetDifficulty(Setup.Difficulty).RewardMultiplier;
+	const jip::SaleResult Sale = jip::SellCards(Cards, PileCfg.NumBacks, Mods);
+	CreditIncome(Sale.TotalCents, bMachine);
+	return Sale;
+}
+
+void AJIPGameMode::AddIncome(int64 Cents)
 {
 	if (Cents <= 0) { return; }
 	const double Mult = static_cast<double>(Buffs.AllIncome) * jip::GetDifficulty(Setup.Difficulty).RewardMultiplier;
 	const int64 Final = static_cast<int64>(FMath::RoundToDouble(static_cast<double>(Cents) * Mult));
+	CreditIncome(Final, false);
+}
+
+void AJIPGameMode::CreditIncome(int64 Final, bool bMachine)
+{
+	if (Final <= 0) { return; }
 	ChipsCents += Final;
 	Stats.TotalIncome += Final;
-	Earnings.Add(FEarning{ Elapsed, Final, bMachine });
+	Earnings.Add(FJIPEarning{ Elapsed, Final, bMachine });
 	if (bMachine) { AutoCentsLastMinute += Final; }
 }
 
 int64 AJIPGameMode::GetCentsPerMinute() const
 {
 	int64 Sum = 0;
-	for (const FEarning& E : Earnings) { Sum += E.Cents; }
+	for (const FJIPEarning& E : Earnings) { Sum += E.Cents; }
 	return Sum;
 }
 
@@ -739,26 +946,26 @@ double AJIPGameMode::GetAutoCentsPerMinute() const
 	return static_cast<double>(AutoCentsLastMinute);
 }
 
-bool AJIPGameMode::TakeCardToThrow(jip::Card& OutCard)
+bool AJIPGameMode::TakeCardToThrow(jip::Card& OutCard, jip::Pack& Contents)
 {
 	if (Phase != EJIPPhase::Playing) { return false; }
 	// 右手の手札を先に投げ、手札が空になったら所持 (箱) の一番上から投げる
+	Contents.clear();
 	if (Stack.TakeNewest(OutCard)) { return true; }
 	if (Held.empty()) { return false; }
 	OutCard = Held.back();
-	Held.pop_back();
+	Contents = HeldPacks.AtBack(Held);
+	HeldPacks.ReplaceTail(Held, Held.size() - 1);
 	return true;
 }
 
-void AJIPGameMode::AddVacuumedCards(const TArray<jip::Card>& Cards)
+void AJIPGameMode::AddVacuumedCards(const TArray<jip::Card>& Cards, const jip::Packages& Contents)
 {
 	if (Phase != EJIPPhase::Playing) { return; }
 	if (Cards.Num() > 0) { UnlockAchievement(JIPAch::Vacuum); }
-	for (jip::Card C : Cards)
-	{
-		C.FaceUp = 1;
-		Held.push_back(C);
-	}
+	const size_t First = Held.size();
+	HeldPacks.ReplaceTail(Held, First, { Cards.GetData(), static_cast<size_t>(Cards.Num()) }, &Contents);
+	for (size_t I = First; I < Held.size(); ++I) { Held[I].FaceUp = 1; }
 	MissionEvent(EMissionKind::UseVacuum, 0, Cards.Num());
 }
 
@@ -781,7 +988,8 @@ bool AJIPGameMode::TryPickCard(int32 LiveIndex)
 	}
 
 	jip::Card Card;
-	if (!Field->TakeLiveCard(LiveIndex, Card)) { return false; }
+	jip::Pack Contents;
+	if (!Field->TakeLiveCard(LiveIndex, Card, Contents)) { return false; }
 
 	if (Card.IsJoker())
 	{
@@ -800,7 +1008,7 @@ bool AJIPGameMode::TryPickCard(int32 LiveIndex)
 		};
 		AddToast(FString::Printf(TEXT("JOKER?! %s"), Lines[(Card.JokerId - 1) % 3]), FLinearColor(0.8f, 0.8f, 0.8f), 3.5f, true);
 		UnlockAchievement(JIPAch::FakeJoker);
-		Held.push_back(Card);
+		HeldPacks.ReplaceTail(Held, Held.size(), { &Card, 1 });
 		return true;
 	}
 
@@ -818,6 +1026,13 @@ bool AJIPGameMode::TryPickCard(int32 LiveIndex)
 	MissionEvent(EMissionKind::PickCards);
 	UnlockAchievement(JIPAch::FirstCard);
 	ShowHint(0, TEXT("Press Q next to the Discard Tray (the green table) to sell the cards you carry."), TEXT("納品ボックス（緑の台）の近くで Q を押すと、持っているカードを売れる。"));
+	// 完成品は役の対象外。中身ごと所持へ入れる。
+	if (Card.IsBox() || Card.IsBandedSet())
+	{
+		HeldPacks.Insert(static_cast<int32>(Held.size()), Contents);
+		Held.push_back(Card);
+		return true;
+	}
 	const jip::StackResolve R = Stack.Push(Card, Buffs.HandBonus);
 	// 所持ゲージの上限まで入れて、入りきらないぶんは足もとに落とす
 	{
@@ -825,7 +1040,7 @@ bool AJIPGameMode::TryPickCard(int32 LiveIndex)
 		TArray<jip::Card> Overflow;
 		for (const jip::Card& C : R.ToHeld)
 		{
-			if (static_cast<int32>(Held.size()) < HeldCap) { Held.push_back(C); }
+			if (static_cast<int32>(Held.size()) < HeldCap) { HeldPacks.ReplaceTail(Held, Held.size(), { &C, 1 }); }
 			else { Overflow.Add(C); }
 		}
 		if (Overflow.Num() > 0)
@@ -859,6 +1074,7 @@ bool AJIPGameMode::TryPickCard(int32 LiveIndex)
 		if (SaveData)
 		{
 			const int32 HandIdx = static_cast<int32>(R.Hand);
+			JIPSteam::RecordHand(HandIdx);
 			if (SaveData->HandCounts.Num() <= HandIdx) { SaveData->HandCounts.SetNumZeroed(HandIdx + 1); }
 			++SaveData->HandCounts[HandIdx];
 			{
@@ -917,7 +1133,7 @@ void AJIPGameMode::SellHeldAtTray(const FVector& PlayerLocation)
 	// オプション: 右手のスタックも一緒に納品する
 	if (SaveData && SaveData->bDepositHandCards && !Stack.Cards().empty())
 	{
-		for (const jip::Card& C : Stack.Cards()) { Held.push_back(C); }
+		HeldPacks.ReplaceTail(Held, Held.size(), Stack.Cards());
 		Stack.Clear();
 	}
 	if (Held.empty())
@@ -926,15 +1142,9 @@ void AJIPGameMode::SellHeldAtTray(const FVector& PlayerLocation)
 		return;
 	}
 
-	jip::SaleModifiers M;
-	M.SameBackSet = Buffs.SameBackSetPrice;
-	M.FaceCards = Buffs.FaceCardPrice;
-	M.PackedSet = Buffs.PackedSetPrice;
-	const jip::SaleResult S = jip::SellCards(Held, PileCfg.NumBacks, M);
-	const int64 Before = ChipsCents;
-	AddIncome(static_cast<int64>(FMath::RoundToDouble(static_cast<double>(S.TotalCents) * Skills.SellPrice())));
+	const jip::SaleResult S = SellAndCredit(Held, false);
 	JIPAudio::Play(this, EJIPSound::Deposit);
-	const int64 Got = ChipsCents - Before;
+	const int64 Got = S.TotalCents;
 	MissionEvent(EMissionKind::Deliver);
 	UnlockAchievement(JIPAch::FirstSale);
 	NoteCardsSold(S.LooseCards + (S.MixedSets + S.SameBackSets + S.BandedSets + S.Boxes) * 52);
@@ -963,7 +1173,7 @@ void AJIPGameMode::SellHeldAtTray(const FVector& PlayerLocation)
 			Tray->PlayDeposit(Ch->GetRightHandLocation(), Ch->GetViewRight(), Sample, Field->GetCardMesh(), Field->GetCardMaterial());
 		}
 	}
-	Held.clear();
+	HeldPacks.ReplaceTail(Held, 0);
 	Tray->PlayPayout(Got);
 }
 
@@ -973,6 +1183,7 @@ void AJIPGameMode::OnJokerFound(int32 JokerId)
 	FoundJokers.Add(JokerId);
 	RequestAutoSave();
 	MissionEvent(EMissionKind::FindJoker);
+	JIPSteam::RecordJoker(JokerId);
 	UnlockAchievement(JIPAch::FirstJoker);
 	if (FoundJokers.Num() >= 5) { UnlockAchievement(JIPAch::Jokers5); }
 	if (Elapsed <= 180.f) { UnlockAchievement(JIPAch::LuckyStart); }
@@ -980,9 +1191,13 @@ void AJIPGameMode::OnJokerFound(int32 JokerId)
 	if (FoundJokers.Num() >= GetJokersTotal() && GetJokersTotal() > 0)
 	{
 		UnlockAchievement(JIPAch::JokersAll);
-		const int32 SizeIdx = JIPRanking::SizeIndexFromCards(Setup.TotalCards);
-		UnlockAchievement(SizeIdx == 0 ? JIPAch::Clear2M : (SizeIdx == 2 ? JIPAch::Clear200M : JIPAch::Clear20M));
-		if (SizeIdx == 1 && Elapsed <= 1800.f) { UnlockAchievement(JIPAch::FastClear); }
+		if (Setup.TotalCards == 2000000) { UnlockAchievement(JIPAch::Clear2M); }
+		if (Setup.TotalCards == 20000000)
+		{
+			UnlockAchievement(JIPAch::Clear20M);
+			if (Elapsed <= 1800.f) { UnlockAchievement(JIPAch::FastClear); }
+		}
+		if (Setup.TotalCards == 200000000) { UnlockAchievement(JIPAch::Clear200M); }
 	}
 	ShowHint(5, TEXT("Found Jokers are displayed on the slot machines along the wall. Press X for the Joker book."), TEXT("見つけたジョーカーは、壁ぎわのスロットマシンに飾られる。X でジョーカー図鑑。"));
 	if (Environment) { Environment->SetJokerDisplay(FoundJokers, Field); }   // スロットマシン風の箱に飾る (取得順に左から)
@@ -1104,7 +1319,7 @@ int32 AJIPGameMode::GetMissionSkill() const
 }
 
 // 最後のミッション (ジョーカーを見つけよう) になったら、決まったジョーカー (The Runner) を1枚、山の表面に表向きで出す。
-// 出したかどうかはセーブに入れず、地上にジョーカーが無いかで確かめる (つづきからでも1回だけ出る)
+// 案内の状態は保存せず、地上にジョーカーがある間はその札を案内する。
 void AJIPGameMode::TickGuideJoker(float DeltaSeconds)
 {
 	if (bGuideJokerChecked || !Field || FoundJokers.Num() > 0 || MissionIndex >= NumMissions()) { return; }
@@ -1132,6 +1347,9 @@ void AJIPGameMode::TickGuideJoker(float DeltaSeconds)
 		bGuideJokerChecked = true;
 		bGuideRetry = false;
 		GuideJokerPos = Pos;
+		// The Runner が既に出ていれば別の札。追加した末尾の実物を覚える。
+		const jip::Card* Dropped = Field->GetLiveCardData(Field->GetStats().LiveCards - 1);
+		DroppedGuideId = Dropped && Dropped->IsJoker() ? Dropped->JokerId : 0;
 		RequestAutoSave();
 		JIPAudio::Play(this, EJIPSound::Joker, 0.5f, 1.2f);
 		AddToast(jip::IsJapanese() ? TEXT("山の表面に、表向きのジョーカーが1枚出てきた! 探して拾おう") : TEXT("A face-up Joker has appeared on the surface of the pile! Find it and pick it up."),
@@ -1191,18 +1409,18 @@ void AJIPGameMode::ApplyOptions(bool bDisplay)
 	// テスト用: 保存はせず、起動オプションで色合いだけ上書きできる
 	{
 		int32 PresetOverride = -1;
-		if (FParse::Value(FCommandLine::Get(), TEXT("OptPreset="), PresetOverride)) { JIPOptions::ApplyPreset(O, PresetOverride); } // テスト用: 品質プリセットを保存せずに指定
+		if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("OptPreset="), PresetOverride)) { JIPOptions::ApplyPreset(O, PresetOverride); } // テスト用: 品質プリセットを保存せずに指定
 	}
-	FParse::Value(FCommandLine::Get(), TEXT("OptBrightness="), O.Brightness);
-	FParse::Value(FCommandLine::Get(), TEXT("OptWarmth="), O.Warmth);
-	FParse::Value(FCommandLine::Get(), TEXT("OptSaturation="), O.Saturation);
-	FParse::Value(FCommandLine::Get(), TEXT("OptContrast="), O.Contrast);
-	FParse::Value(FCommandLine::Get(), TEXT("OptCardFront="), O.CardRangeFront);
-	FParse::Value(FCommandLine::Get(), TEXT("OptCardBack="), O.CardRangeBack);
-	FParse::Value(FCommandLine::Get(), TEXT("OptMaxCards="), O.MaxCards);
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("OptBrightness="), O.Brightness);
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("OptWarmth="), O.Warmth);
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("OptSaturation="), O.Saturation);
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("OptContrast="), O.Contrast);
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("OptCardFront="), O.CardRangeFront);
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("OptCardBack="), O.CardRangeBack);
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("OptMaxCards="), O.MaxCards);
 
 	FString LangOverride;
-	const bool bLangFromCommandLine = bAutoTest && FParse::Value(FCommandLine::Get(), TEXT("JIPLang="), LangOverride) && !LangOverride.IsEmpty();   // 自動テストの -JIPLang が先
+	const bool bLangFromCommandLine = bAutoTest && FParse::Value(JIPLaunch::DebugArgs(), TEXT("JIPLang="), LangOverride) && !LangOverride.IsEmpty();   // 自動テストの -JIPLang が先
 	if (O.Language >= 0 && !bLangFromCommandLine) { ApplyLanguageIndex(O.Language); }   // 設定の「言語」を変えたとき
 	JIPAudio::SetVolumes(O.MasterVolume, O.SfxVolume, O.MusicVolume, O.AmbientVolume);
 	auto SetCV = [](const TCHAR* Name, float V)
@@ -1214,11 +1432,11 @@ void AJIPGameMode::ApplyOptions(bool bDisplay)
 	if (Environment)
 	{
 		Environment->ApplyGrading(O);
-		Environment->SetLightShadows(O.ShadowQuality > 0 && !FParse::Param(FCommandLine::Get(), TEXT("JIPNoShadows"))); // -JIPNoShadows: テスト用
+		Environment->SetLightShadows(O.ShadowQuality > 0 && !FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPNoShadows"))); // -JIPNoShadows: テスト用
 		{
 			// 間接光 (Lumen) が無いと、影やカードのすき間が真っ黒でノイズ状になる。その代わりに、影を落とさない弱い補助光を足す
 			float Fill = O.GlobalIllumination > 0 ? 0.f : 2.5f;
-			FParse::Value(FCommandLine::Get(), TEXT("JIPFill="), Fill); // テスト用: 補助光の強さを上書き
+			FParse::Value(JIPLaunch::DebugArgs(), TEXT("JIPFill="), Fill); // テスト用: 補助光の強さを上書き
 			Environment->SetFillLight(Fill);
 		}
 	}
@@ -1253,19 +1471,20 @@ void AJIPGameMode::ApplyOptions(bool bDisplay)
 	if (Field)
 	{
 		int32 IV = 0;
-		const bool bForcedDepth = FParse::Value(FCommandLine::Get(), TEXT("ShellDepth="), IV); // 起動オプションがあればそちらを優先
+		const bool bForcedDepth = FParse::Value(JIPLaunch::DebugArgs(), TEXT("ShellDepth="), IV); // 起動オプションがあればそちらを優先
 		Field->DebugSetShadowLimits(O.CardShadowRange, 30000);
-		if (FParse::Param(FCommandLine::Get(), TEXT("JIPPileHide"))) { Field->DebugSetPileVisible(false); } // テスト用: 山のメッシュを隠す
-		if (FParse::Param(FCommandLine::Get(), TEXT("JIPNoCardShadows"))) { Field->DebugSetCardShadows(false); } // テスト用: カードの影を消す
+		if (FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPPileHide"))) { Field->DebugSetPileVisible(false); } // テスト用: 山のメッシュを隠す
+		if (FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPNoCardShadows"))) { Field->DebugSetCardShadows(false); } // テスト用: カードの影を消す
 		Field->SetCoverRange(O.CardRangeFront, O.CardRangeBack);
 		Field->SetCardBudget(static_cast<int32>(O.MaxCards));
 		if (!bForcedDepth) { Field->SetShellLayers(O.CardLayers); }
 	}
 
+#if JIP_DEBUG_TOOLS
 	// テスト用: -JIPCVars=名前=値,名前=値 で任意の cvar を最後に上書きする (影の設定などを見比べる用)
 	{
 		FString CVarStr;
-		if (FParse::Value(FCommandLine::Get(), TEXT("JIPCVars="), CVarStr))
+		if (FParse::Value(JIPLaunch::DebugArgs(), TEXT("JIPCVars="), CVarStr))
 		{
 			TArray<FString> Pairs;
 			CVarStr.ParseIntoArray(Pairs, TEXT(","));
@@ -1280,6 +1499,7 @@ void AJIPGameMode::ApplyOptions(bool bDisplay)
 			}
 		}
 	}
+#endif
 
 	// ---- ウィンドウ (一度でも画面の設定を変えたときだけ。自動テストでは触らない) ----
 	// その場では変えず、Tick で少し待ってから反映する。ボーダーレス全画面 (仮想フルスクリーン) は、モニターの解像度に合わせる
@@ -1287,14 +1507,6 @@ void AJIPGameMode::ApplyOptions(bool bDisplay)
 	{
 		WinPendingMode = FMath::Clamp(O.WindowMode, 0, 2);
 		WinPendingRes = JIPOptions::Resolutions[FMath::Clamp(O.ResolutionIndex, 0, JIPOptions::NumResolutions - 1)];
-		if (WinPendingMode == 1)
-		{
-			if (const UGameUserSettings* GUS = GEngine->GetGameUserSettings())
-			{
-				const FIntPoint Desktop = GUS->GetDesktopResolution();
-				if (Desktop.X > 0 && Desktop.Y > 0) { WinPendingRes = Desktop; }
-			}
-		}
 		bWinPending = true;
 		WinApplyDelay = 0.35f;
 	}
@@ -1304,9 +1516,32 @@ void AJIPGameMode::ApplyWindowNow()
 {
 	bWinPending = false;
 	if (!GEngine) { return; }
-	if (WinPendingMode == WinAppliedMode && WinPendingRes == WinAppliedRes) { return; }   // 変わっていなければ何もしない
 	if (UGameUserSettings* GUS = GEngine->GetGameUserSettings())
 	{
+		// 適用直前に画面を選び直す。UE は保存された ID を番号より優先する。
+		int32 Monitor = INDEX_NONE;
+		FString DisplayID;
+		if (FSlateApplication::IsInitialized())
+		{
+			const UGameViewportClient* Client = GetWorld()->GetGameViewport();
+			const FSceneViewport* Viewport = Client ? Client->GetGameViewport() : nullptr;
+			const auto& Monitors = FSlateApplication::Get().GetCachedDisplayMetricsByRef().MonitorInfo;
+			Monitor = Viewport ? Viewport->GetCurrentMonitorIndex() : INDEX_NONE;
+			if (!Monitors.IsValidIndex(Monitor))
+			{
+				Monitor = Monitors.IndexOfByPredicate([](const FMonitorInfo& Info) { return Info.bIsPrimary; });
+				if (Monitor == INDEX_NONE && !Monitors.IsEmpty()) { Monitor = 0; }
+			}
+			if (Monitors.IsValidIndex(Monitor)) { DisplayID = Monitors[Monitor].ID; }
+		}
+		const bool bSameDisplay = GUS->GetDisplayID() == DisplayID && GUS->GetDisplayIndex() == Monitor;
+		GUS->SetDisplayProperties(DisplayID, Monitor);
+		if (WinPendingMode == 1)
+		{
+			const FIntPoint Desktop = GUS->GetDesktopResolution();
+			if (Desktop.X > 0 && Desktop.Y > 0) { WinPendingRes = Desktop; }
+		}
+		if (bSameDisplay && WinPendingMode == WinAppliedMode && WinPendingRes == WinAppliedRes) { return; }
 		static const EWindowMode::Type Modes[3] = { EWindowMode::Windowed, EWindowMode::WindowedFullscreen, EWindowMode::Fullscreen };
 		GUS->SetFullscreenMode(Modes[WinPendingMode]);
 		GUS->SetScreenResolution(WinPendingRes);
@@ -1336,7 +1571,8 @@ void AJIPGameMode::EndRun()
 	Phase = EJIPPhase::Results;
 	SaveRecords(true);
 	UploadRankings(true);
-	if (!bAutoTest || FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest"))) { JIPAutoSave::Delete(); }
+	if (bNoRunSave) { return; }
+	if ((!bAutoTest || JIPLaunch::IsSaveTest()) && !JIPAutoSave::Delete()) { ShowDeleteFailure(); return; }
 	ContinueSummary = JIPAutoSave::FSummary();
 }
 
@@ -1645,7 +1881,7 @@ void AJIPGameMode::TickAutoTest(float DeltaSeconds)
 		return;
 	}
 	if (FParse::Param(FCommandLine::Get(), TEXT("JIPMenuShots"))) { TickMenuShots(DeltaSeconds); return; }
-	if (FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest")) || FParse::Param(FCommandLine::Get(), TEXT("JIPCollectTest"))) { TickSaveTest(DeltaSeconds); return; }
+	if (JIPLaunch::IsSaveTest() || FParse::Param(FCommandLine::Get(), TEXT("JIPCollectTest"))) { TickSaveTest(DeltaSeconds); return; }
 	if (FParse::Param(FCommandLine::Get(), TEXT("JIPOptShots")))
 	{
 		// 設定の全タブを順に撮影する
@@ -2177,6 +2413,7 @@ void AJIPGameMode::BuildRunSave(FJIPRunSave& Out) const
 	Out.Held.Reset();
 	Out.Held.Reserve(static_cast<int32>(Held.size()));
 	for (const jip::Card& C : Held) { Out.Held.Add(C); }
+	Out.HeldPacks = HeldPacks;
 	if (const APlayerController* PC = GetWorld()->GetFirstPlayerController())
 	{
 		if (const APawn* Pawn = PC->GetPawn()) { Out.PlayerLocation = Pawn->GetActorLocation(); }
@@ -2187,6 +2424,14 @@ void AJIPGameMode::BuildRunSave(FJIPRunSave& Out) const
 	}
 	Out.MissionIndex = MissionIndex;
 	Out.MissionProgress = MissionProgress;
+	Out.VacuumCards = VacuumCards;
+	Out.bConveyorDelivered = bConveyorDelivered;
+	Out.bPileEmptyAcknowledged = bPileEmptyAcknowledged;
+	Out.bUnranked = !Setup.Ranked;
+	Out.Earnings.Reset();
+	Out.CardEvents.Reset();
+	for (const FJIPEarning& E : Earnings) { if (E.Time >= Elapsed - 60.0) { Out.Earnings.Add(E); } }
+	for (const TPair<double, int32>& E : CardEvents) { if (E.Key >= Elapsed - 60.0) { Out.CardEvents.Add(E); } }
 	Out.PeakChips = Stats.PeakChips; Out.TotalIncome = Stats.TotalIncome; Out.CardsSold = Stats.CardsSold;
 	Out.BestCpm = Stats.BestCpm; Out.Builds = Stats.Builds; Out.BeltMax = Stats.BeltMax; Out.BestCardsPm = Stats.BestCardsPm;
 	Out.Machines.Reset();
@@ -2201,6 +2446,7 @@ void AJIPGameMode::BuildRunSave(FJIPRunSave& Out) const
 		SM.bEnabled = M->IsEnabled();
 		SM.PaidCents = M->GetCostCents();
 		M->PeekCards(SM.Cards);
+		M->SaveExtra(SM.Extra);
 		Out.Machines.Add(MoveTemp(SM));
 	}
 	for (const jip::Card& C : PendingMachine) { Out.PendingMachine.Add(C); }
@@ -2209,10 +2455,10 @@ void AJIPGameMode::BuildRunSave(FJIPRunSave& Out) const
 	if (Field) { Field->ExportSnapshot(Out.Field); }
 }
 
-void AJIPGameMode::DoAutoSave(bool bSync)
+bool AJIPGameMode::DoAutoSave(bool bSync)
 {
-	if ((bAutoTest && !FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest"))) || bBenchmarkUsed || !Field) { return; }
-	if (Phase != EJIPPhase::Playing && Phase != EJIPPhase::Paused) { return; }
+	if (bNoRunSave || (bAutoTest && !JIPLaunch::IsSaveTest()) || bBenchmarkUsed || !Field) { return true; }
+	if (Phase != EJIPPhase::Playing && Phase != EJIPPhase::Paused) { return true; }
 	FJIPRunSave Save;
 	BuildRunSave(Save);
 	JIPAutoSave::FSummary Sum;
@@ -2222,13 +2468,13 @@ void AJIPGameMode::DoAutoSave(bool bSync)
 	Sum.Jokers = FoundJokers.Num();
 	Sum.JokersTotal = GetJokersTotal();
 	AutoSaveDelay = -1.f;
+	JIPSteam::RememberRun(Save);
 	UploadRankings(bSync);
 	JIPAutoSave::WriteAsync(MoveTemp(Save), Sum, RequestedSetup);
-	if (bSync)
-	{
-		JIPAutoSave::Flush();
-		JIPAutoSave::TakeSavedSummary(ContinueSummary);
-	}
+	if (!bSync) { return true; }
+	const bool bSaved = JIPAutoSave::Flush();
+	JIPAutoSave::TakeSavedSummary(ContinueSummary);
+	return bSaved;
 }
 
 void AJIPGameMode::PlacePlayerFromSave(const FJIPRunSave& Save)
@@ -2286,7 +2532,10 @@ void AJIPGameMode::RestoreMachines(const FJIPRunSave& Save)
 		M->SetPaidCents(SM.PaidCents);
 		Machines.Add(M);
 		// 中に入っていたカードは、装置の場所に散らばる
-		Spilled += SpillCards(SM.Cards, SM.Location, FMath::Max(40.f, M->GetFootprint() * 0.6f));
+		TArray<jip::Card> Cards = SM.Cards;
+		M->LoadExtra(SM.Extra);
+		M->ExpandSavedCards(Cards);   // 帯付き・箱は、詰めた時の 52 枚に戻す
+		Spilled += SpillCards(Cards, SM.Location, FMath::Max(40.f, M->GetFootprint() * 0.6f));
 	}
 	RefreshObstacles();
 	if (Spilled > 0)
@@ -2313,10 +2562,10 @@ void AJIPGameMode::TickSaveTest(float DeltaSeconds)
 	{
 	case 0:
 		if (SaveTestTime < 2.f) { break; }
-		if (FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest")) && FParse::Param(FCommandLine::Get(), TEXT("JIPSaveResume")))
+		if (JIPLaunch::IsSaveTest() && FParse::Param(FCommandLine::Get(), TEXT("JIPSaveResume")))
 		{
 			// 置いてあるセーブ (古い版・壊れた本体と .bak など) を読むところから始める
-			ContinueSummary = JIPAutoSave::ReadSummary();
+			ContinueSummary = JIPAutoSave::ReadSummary(RequestedSetup);
 			AutoTestReport += FString::Printf(TEXT("SAVE resume: valid=%d issue=%d\n"), ContinueSummary.bValid ? 1 : 0, static_cast<int32>(ContinueSummary.Issue));
 			if (!HasContinue()) { ShowLoadFailure(); return; }
 			StartContinue();
@@ -2339,7 +2588,7 @@ void AJIPGameMode::TickSaveTest(float DeltaSeconds)
 			{
 				jip::Card C;
 				C.Kind = 0; C.Suit = static_cast<uint8>(I % 4); C.Rank = static_cast<uint8>(1 + I % 13); C.Back = static_cast<uint8>(I % 3); C.Condition = 1;
-				Held.push_back(C);
+				HeldPacks.ReplaceTail(Held, Held.size(), { &C, 1 });
 			}
 			OnJokerFound(3);
 			float X = PileCfg.OriginX - 300.f;
@@ -2412,7 +2661,7 @@ void AJIPGameMode::TickSaveTest(float DeltaSeconds)
 						}
 					}
 				}
-				Held.clear();
+				HeldPacks.ReplaceTail(Held, 0);
 			}
 			if (SaveTestTime >= 120.f) { AutoTestFinish(); SaveTestStep = 99; }
 			break;
@@ -2537,6 +2786,8 @@ bool AJIPGameMode::MissionAlreadyDone(const FMissionDef& D) const
 	case EMissionKind::BuildMachine:
 		for (const AJIPMachine* M : Machines) { if (M && static_cast<int32>(M->GetKind()) == D.Param) { return true; } }
 		return false;
+	case EMissionKind::UseVacuum: return VacuumCards >= D.Target;
+	case EMissionKind::ConveyorDeliver: return bConveyorDelivered;
 	case EMissionKind::FindJoker: return FoundJokers.Num() >= D.Target;
 	default: return false;
 	}
@@ -2553,7 +2804,7 @@ void AJIPGameMode::CompleteMission()
 	AddToast(jip::IsJapanese() ? FString::Printf(TEXT("ミッション達成: %s   +%s"), D.TitleJa, *Money(D.RewardCents))
 		: FString::Printf(TEXT("Mission complete: %s   +%s"), D.TitleEn, *Money(D.RewardCents)), FLinearColor(0.6f, 1.f, 0.7f), 4.f, true);
 	++MissionIndex;
-	MissionProgress = 0;
+	MissionProgress = MissionIndex < NumMissions() && MissionDefs[MissionIndex].Kind == EMissionKind::UseVacuum ? VacuumCards : 0;
 	if (MissionIndex >= NumMissions())
 	{
 		UnlockAchievement(JIPAch::AllMissions);
@@ -2569,9 +2820,11 @@ void AJIPGameMode::MissionEvent(EMissionKind Kind, int32 Param, int32 Amount)
 	if (Kind == EMissionKind::UseBlower) { BlowerMs += Amount; if (BlowerMs >= 2000) { UnlockAchievement(JIPAch::Blower); } }
 	if (MissionIndex >= NumMissions()) { return; }
 	const FMissionDef& D = MissionDefs[MissionIndex];
+	if (Kind == EMissionKind::UseVacuum) { VacuumCards += FMath::Clamp(Amount, 0, MAX_int32 - VacuumCards); }
+	if (Kind == EMissionKind::ConveyorDeliver) { bConveyorDelivered = true; }
 	if (D.Kind != Kind) { return; }
 	if ((Kind == EMissionKind::BuySkill || Kind == EMissionKind::BuildMachine) && D.Param != Param) { return; }
-	MissionProgress += Amount;
+	MissionProgress = Kind == EMissionKind::UseVacuum ? VacuumCards : MissionProgress + Amount;
 	if (MissionProgress >= D.Target) { CompleteMission(); }
 }
 
@@ -2594,12 +2847,13 @@ bool AJIPGameMode::HasAchievement(int32 Index) const
 
 void AJIPGameMode::UnlockAchievement(int32 Index)
 {
-	if (!SaveData || Index < 0 || Index >= JIPAch::Count || HasAchievement(Index)) { return; }
-	if (bAutoTest && !FParse::Param(FCommandLine::Get(), TEXT("JIPSteamTest"))) { return; }   // 自動テストでは、プロフィールを汚さない
+	if (!SaveData || Index < 0 || Index >= JIPAch::Count) { return; }
+	if (bAutoTest && !FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPSteamTest"))) { return; }   // 自動テストでは、プロフィールを汚さない
+	JIPSteam::UnlockAchievement(Index);   // 共通プロフィールで解除済みでも、本人が条件を満たせば送る
+	if (HasAchievement(Index)) { return; }
 	const FJIPAchievementDef& D = JIPAch::Get(Index);
 	SaveData->Achievements.Add(FName(D.Api));
 	SaveData->Save();
-	JIPSteam::UnlockAchievement(D.Api);
 	JIPAudio::Play(this, EJIPSound::Hand3, 0.6f);
 	AddToast(jip::IsJapanese() ? FString::Printf(TEXT("実績解除: %s"), D.TitleJa) : FString::Printf(TEXT("Achievement unlocked: %s"), D.TitleEn), FLinearColor(1.f, 0.82f, 0.35f), 5.f, true);
 }
@@ -2615,8 +2869,9 @@ void AJIPGameMode::NoteCardsSold(int32 Count)
 
 void AJIPGameMode::UploadRankings(bool bFinal)
 {
-	if (!JIPSteam::IsReady() || !IsRanked()) { return; }
-	if (bAutoTest && !FParse::Param(FCommandLine::Get(), TEXT("JIPSteamTest"))) { return; }
+	if (!IsRanked() || !jip::IsRankedCardCount(Setup.TotalCards) ||
+		Setup.Stage != jip::EStage::Casino || Setup.Difficulty != jip::EDifficulty::Normal) { return; }
+	if (bAutoTest && !FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPSteamTest"))) { return; }
 	const double Now = FPlatformTime::Seconds();
 	if (!bFinal && Now - LastRankUpload < 120.0) { return; }   // 続けて送りすぎない
 	LastRankUpload = Now;
@@ -2633,12 +2888,5 @@ void AJIPGameMode::UploadRankings(bool bFinal)
 		Stats.Builds,
 		static_cast<int64>(Elapsed),
 	};
-	for (int32 C = 0; C < JIPRanking::NumCats; ++C)
-	{
-		if (Values[C] <= 0) { continue; }
-		for (int32 P = 0; P < JIPRanking::NumPeriods; ++P)
-		{
-			JIPSteam::SubmitScore(JIPRanking::BoardName(C, P, JIPRanking::SizeIndexFromCards(Setup.TotalCards)), Values[C], JIPRanking::Cat(C).bHigherIsBetter, JIPRanking::Cat(C).bTime);
-		}
-	}
+	JIPSteam::SubmitScores(JIPRanking::SizeIndexFromCards(Setup.TotalCards), Values, Phase == EJIPPhase::Results);
 }

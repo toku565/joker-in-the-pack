@@ -2,6 +2,8 @@
 #include "CanvasItem.h"
 #include "RenderUtils.h"
 #include "Game/JIPOptions.h"
+#include "Misc/App.h"
+#include "Misc/ScopeExit.h"
 
 #include "Cards/JIPCardField.h"
 #include "Core/JIPRules.h"
@@ -33,18 +35,6 @@ static_assert(sizeof("あ") == 4, "Source files must be compiled as UTF-8");
 
 namespace
 {
-	FString ActionKey(const AJIPGameMode* GM, EJIPAction Action)
-	{
-		return JIPInput::KeyText(GM->GetSave() ? JIPInput::GetKey(GM->GetSave()->Options, Action) : JIPInput::DefaultKey(Action));
-	}
-
-	FString WithActionKey(const AJIPGameMode* GM, const FString& Text, EJIPAction Action = EJIPAction::Interact, const TCHAR* Token = TEXT("[Q]"))
-	{
-		if (!Text.Contains(Token)) { return Text; }
-		const FString Key = FString::Printf(TEXT("[%s]"), *ActionKey(GM, Action));
-		return JIPLoc::Localize(Text).Replace(Token, *Key);
-	}
-
 	static const TCHAR* HandJa[9] = { TEXT(""), TEXT("ツーペア"), TEXT("スリーカード"), TEXT("ストレート"), TEXT("フラッシュ"), TEXT("フルハウス"), TEXT("フォーカード"), TEXT("ストレートフラッシュ"), TEXT("ロイヤルフラッシュ") };
 	static const TCHAR* RarJa[4] = { TEXT("コモン"), TEXT("アンコモン"), TEXT("レア"), TEXT("レジェンダリー") };
 	FString HudRarity(jip::ERarity Value)
@@ -100,6 +90,73 @@ using JIPFormat::Money;
 using JIPFormat::Clock;
 using JIPFormat::Num;
 
+bool AJIPHUD::UsesGamepad() const
+{
+	const AJIPPlayerController* PC = Cast<AJIPPlayerController>(GetOwningPlayerController());
+	return PC && PC->UsesGamepad();
+}
+
+FString AJIPHUD::ActionKey(const AJIPGameMode* GM, EJIPAction Action) const
+{
+	if (UsesGamepad())
+	{
+		switch (Action)
+		{
+		case EJIPAction::Pick: return TEXT("LT");
+		case EJIPAction::Flip:
+		case EJIPAction::ConveyorLen: return TEXT("Y");
+		case EJIPAction::Interact: return TEXT("X");
+		case EJIPAction::Demolish: return TEXT("B");
+		case EJIPAction::SkillTree: return TEXT("View");
+		case EJIPAction::Pause: return TEXT("Start");
+		case EJIPAction::Codex: return JIP_TR("D-Up", "十字上");
+		case EJIPAction::Help: return JIP_TR("D-Down", "十字下");
+		case EJIPAction::BuildCycle: return JIP_TR("D-Left", "十字左");
+		case EJIPAction::TogglePower: return JIP_TR("D-Right", "十字右");
+		default: return TEXT("LB/RB");
+		}
+	}
+	return JIPInput::KeyText(GM->GetSave() ? JIPInput::GetKey(GM->GetSave()->Options, Action) : JIPInput::DefaultKey(Action));
+}
+
+// 訳してから一度だけ差し込む。Q と G を交換した場合も再置換しない
+FString AJIPHUD::Controls(const AJIPGameMode* GM, const FString& Text) const
+{
+	const FString Source = JIPLoc::Localize(Text);
+	if (!Source.Contains(TEXT("["))) { return Source; }
+	struct FBinding { const TCHAR* Token; EJIPAction Action; };
+	static const FBinding Bindings[] = {
+		{ TEXT("Q"), EJIPAction::Interact }, { TEXT("G"), EJIPAction::TogglePower }, { TEXT("R"), EJIPAction::BuildCycle },
+		{ TEXT("V"), EJIPAction::Demolish }, { TEXT("C"), EJIPAction::ConveyorLen }, { TEXT("E"), EJIPAction::Pick },
+		{ TEXT("F"), EJIPAction::Flip }, { TEXT("Tab"), EJIPAction::SkillTree }, { TEXT("X"), EJIPAction::Codex },
+		{ TEXT("2"), EJIPAction::Hotbar2 }, { TEXT("3"), EJIPAction::Hotbar3 }, { TEXT("4"), EJIPAction::Hotbar4 }, { TEXT("5"), EJIPAction::Hotbar5 }
+	};
+	FString Result;
+	int32 Pos = 0;
+	while (Pos < Source.Len())
+	{
+		const int32 Open = Source.Find(TEXT("["), ESearchCase::CaseSensitive, ESearchDir::FromStart, Pos);
+		if (Open == INDEX_NONE) { break; }
+		const int32 Close = Source.Find(TEXT("]"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Open + 1);
+		if (Close == INDEX_NONE) { break; }
+		Result += Source.Mid(Pos, Open - Pos + 1);
+		FString Token = Source.Mid(Open + 1, Close - Open - 1);
+		if (Token == TEXT("RMB")) { Token = UsesGamepad() ? TEXT("RT") : JIPLoc::Localize(JIP_TR("RMB", "右クリック")); }
+		else if (Token == TEXT("LMB")) { Token = UsesGamepad() ? TEXT("LT") : JIPLoc::Localize(JIP_TR("LMB", "左クリック")); }
+		else
+		{
+			for (const FBinding& Binding : Bindings)
+			{
+				if (Token == Binding.Token) { Token = ActionKey(GM, Binding.Action); break; }
+			}
+		}
+		Result += Token;
+		Result.AppendChar(TEXT(']'));
+		Pos = Close + 1;
+	}
+	return Result + Source.Mid(Pos);
+}
+
 void AJIPHUD::BeginPlay()
 {
 	Super::BeginPlay();
@@ -124,9 +181,9 @@ FString AJIPHUD::CardName(const jip::Card& C)
 // ============================================================================
 // 描画の部品
 // ============================================================================
-void AJIPHUD::Label(const FString& RawStr, float X, float Y, const FLinearColor& Color, UFont* Font, float Scale, int32 Align, float MaxWidth, float MaxHeight)
+void AJIPHUD::Label(const FString& RawStr, float X, float Y, const FLinearColor& Color, UFont* Font, float Scale, int32 Align, float MaxWidth, float MaxHeight, bool bTranslate)
 {
-	const FString Str = JIPLoc::Localize(RawStr);   // 中国語のときだけ、ここで置き換わる
+	const FString Str = bTranslate ? JIPLoc::Localize(RawStr) : RawStr;   // 中国語のときだけ、ここで置き換わる
 	float Sc = Scale * S * TextBoost;
 	float W = 0.f, H = 0.f;
 	GetTextSize(Str, W, H, Font, Sc);
@@ -135,6 +192,9 @@ void AJIPHUD::Label(const FString& RawStr, float X, float Y, const FLinearColor&
 		MaxWidth = CenterWidth;
 		if (MaxHeight <= 0.f) { MaxHeight = 28.f * S; }
 	}
+	// 長い名前も影のぶんまで画面内に収める
+	const float Edge = (Align == 1 ? 2.f * FMath::Min(X, Canvas->ClipX - X) : Align == 2 ? X : Canvas->ClipX - X) - 4.f * S;
+	if (Edge > 0.f) { MaxWidth = MaxWidth > 0.f ? FMath::Min(MaxWidth, Edge) : Edge; }
 	const float Fit = FMath::Min(MaxWidth > 0.f && W > MaxWidth ? MaxWidth / W : 1.f,
 		MaxHeight > 0.f && H > MaxHeight ? MaxHeight / H : 1.f);
 	Sc *= Fit;
@@ -200,15 +260,18 @@ void AJIPHUD::DrawHUD()
 	struct FExtProf { double T0 = FPlatformTime::Seconds(); ~FExtProf() { GJIPProfExt[2] += (FPlatformTime::Seconds() - T0) * 1000.0; } } ExtProf;
 	Super::DrawHUD();
 	if (!Canvas || Canvas->ClipX <= 0.f || Canvas->ClipY <= 0.f) { return; }
-	S = Canvas->ClipY / 1080.f;
+	S = FMath::Min(Canvas->ClipY / 1080.f, Canvas->ClipX / 1680.f);
 	TextBoost = 1.f;
 
 	const float Dt = GetWorld()->GetDeltaSeconds();
 	if (Dt > 0.f) { SmoothFps = FMath::Lerp(SmoothFps, 1.f / Dt, 0.05f); }
 
-	const AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
+	AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
 	if (!GM) { return; }
+	// 各画面の早期 return でも最後に重ねる
+	ON_SCOPE_EXIT { DrawSaveNotices(GM, Dt); };
 
+	bReduceFlashing = GM->GetSave() && GM->GetSave()->Options.bReduceFlashing;
 	if (GM->GetPhase() == EJIPPhase::Results)
 	{
 		DrawResults();
@@ -222,12 +285,16 @@ void AJIPHUD::DrawHUD()
 	}
 	if (GM->GetPhase() == EJIPPhase::Title)
 	{
-		if (GM->IsOptionsOpen()) { DrawOptions(); }   // 設定は、後ろの景色を見ながら調整できる
-		else { DrawTitle(); }
+		if (GM->IsOptionsOpen()) { DrawOptions(); return; }
+		DrawTitle();
+		if (UsesGamepad() && Ui != EUi::TitleRanking)
+		{
+			Label(Ui == EUi::TitleLanguage ? JIP_TR("[A] Select", "[A] 決定") : JIP_TR("[A] Select    [B] Back", "[A] 決定    [B] 戻る"), Canvas->ClipX * 0.5f, Canvas->ClipY - 48.f * S, HudDim, GEngine->GetMediumFont(), 1.35f, 1);
+		}
 		bLabelBg = true;
-		NoticeX = Canvas->ClipX * 0.5f;
+		NoticeX = Canvas->ClipX * 0.74f;
 		NoticeWidth = CenterWidth = Canvas->ClipX * 0.48f;
-		DrawToasts(FMath::Min(S, Canvas->ClipX / 1740.f));   // セーブを読めなかったときの知らせ
+		DrawToasts(FMath::Min(S, Canvas->ClipX / 1740.f));
 		bLabelBg = false;
 		return;
 	}
@@ -242,6 +309,13 @@ void AJIPHUD::DrawHUD()
 	// 設定の HUD: 隠す・大きさ・ホットバー・コマンド一覧
 	const FJIPOptions DefaultOpt;
 	const FJIPOptions& HO = GM->GetSave() ? GM->GetSave()->Options : DefaultOpt;
+	if (!GM->IsOptionsOpen())
+	{
+		if (GM->GetPhase() == EJIPPhase::Paused) { DrawPause(); return; }
+		if (GM->IsInspectOpen()) { DrawJokerInspect(); return; }
+		if (GM->IsCodexOpen()) { DrawCodex(); return; }
+	}
+	else if (OptTab != JIPOptions::TabHud) { DrawOptions(); return; }
 	const float BaseS = S;
 	// 設定のプレビューも同じ配置。1倍の寸法を基準に、各領域の空きに応じて拡大する。
 	const float ScreenW = Canvas->ClipX, ScreenH = Canvas->ClipY;
@@ -265,7 +339,7 @@ void AJIPHUD::DrawHUD()
 	const AJIPCharacter* HudPawn = Cast<AJIPCharacter>(GetOwningPawn());
 	const bool bBuilding = HudPawn && HudPawn->IsBuildSelected();
 	const float MissionBottom = bBuilding ? ScreenH * 0.4f - 48.f * S : ScreenH * 0.47f;
-	const float MissionScale = GM->GetHandRevealTimeLeft() > 0.f ? S : FMath::Min3(Desired, ScreenW * 0.4f / 484.f, MissionBottom / 332.f);
+	const float MissionScale = (GM->GetHandRevealTimeLeft() > 0.f || GM->GetJokerRevealTimeLeft() > 0.f) ? S : FMath::Min3(Desired, ScreenW * 0.4f / 484.f, MissionBottom / 332.f);
 	const float NoticeLeft = 500.f * (HO.bShowMissions ? MissionScale : S);
 	const float NoticeRight = ScreenW - FMath::Max(ScreenW * 0.25f + 7.f * Desired, 500.f * S);
 	NoticeX = FMath::Max(ScreenW * 0.5f, (NoticeLeft + NoticeRight) * 0.5f);
@@ -294,7 +368,7 @@ void AJIPHUD::DrawHUD()
 		}
 	}
 	bLabelBg = true;
-	DrawCrosshair(HintScale);
+	if (!HO.bHideHud) { DrawCrosshair(HintScale); }
 	if (!HO.bHideHud)
 	{
 		DrawSeer();
@@ -308,22 +382,27 @@ void AJIPHUD::DrawHUD()
 			TGuardValue<float> CardScale(S, MissionScale);
 			DrawMissionCard();
 		}
-		DrawHandReveal();
 		DrawJokerReveal();
+		DrawHandReveal();
 	}
 	bLabelBg = false;
 	TextBoost = 1.f;
 	S = BaseS;
 	if (GM->IsOptionsOpen()) { DrawOptions(); return; }
-	if (GM->IsCodexOpen()) { DrawCodex(); }
-	if (GM->IsInspectOpen()) { DrawJokerInspect(); }
-	if (GM->GetPhase() == EJIPPhase::Paused) { DrawPause(); }
 
 	const AJIPPlayerController* PC = Cast<AJIPPlayerController>(GetOwningPlayerController());
 	if ((PC && PC->IsDebugVisible()) || GM->GetPhase() == EJIPPhase::Benchmark)
 	{
 		DrawDebug();
 	}
+}
+
+static const AJIPMachine* JokerInteractionTarget(const AJIPCharacter* Ch)
+{
+	if (!Ch) { return nullptr; }
+	const FVector PlayerLocation = Ch->GetActorLocation();
+	const AJIPMachine* Target = Ch->GetInteractionMachine(PlayerLocation);
+	return Target && Target->GetHeldJokers() > 0 && FVector::Dist2D(PlayerLocation, Target->GetActorLocation()) < 230. ? Target : nullptr;
 }
 
 // ---- 右上 ----
@@ -373,7 +452,8 @@ void AJIPHUD::DrawStats()
 	float Meters = 0.f;
 	if (GM->GetHeldJokerAlert(Count, Meters))
 	{
-		const FString Detail = Meters <= 2.3f
+		const AJIPCharacter* Ch = Cast<AJIPCharacter>(GetOwningPawn());
+		const FString Detail = JokerInteractionTarget(Ch)
 			? FString::Printf(TEXT("[%s] %s"), *ActionKey(GM, EJIPAction::Interact), JIP_TR("Retrieve", "で取り出す"))
 			: FString::Printf(TEXT("%.0fm"), Meters);
 		Add(jip::IsJapanese() ? FString::Printf(TEXT("仕分け機にジョーカー %d枚 %s"), Count, *Detail)
@@ -388,10 +468,18 @@ void AJIPHUD::DrawStats()
 	{
 		Add(JIP_TR("Autosaved", "オートセーブ"), FLinearColor(0.6f, 1.f, 0.7f, FMath::Min(GM->GetAutoSaveFlash(), 1.f)), 1.f);
 	}
+	// 後半は2列にして、一覧のために統計全体が小さくなるのを防ぐ
+	const int32 JokerStart = Rows.Num();
+	const bool bColumns = GM->GetFoundJokers().Num() > 5;
 	for (int32 Id : GM->GetFoundJokers())
 	{
-		if (const jip::JokerDef* J = jip::FindJoker(Id)) { Add(UTF8_TO_TCHAR(J->Name), RarityColor(J->Rarity), 1.f); }
+		if (const jip::JokerDef* J = jip::FindJoker(Id))
+		{
+			Add(UTF8_TO_TCHAR(J->Name), RarityColor(J->Rarity), 1.f);
+			if (bColumns && (Rows.Num() - JokerStart) % 2 == 0) { Height -= Rows.Last().Height; }
+		}
 	}
+	if (bColumns) { Width = FMath::Max(Width, 300.f * S); }
 
 	const bool bHelp = GM->GetSave() && GM->GetSave()->Options.bShowHelp;
 	const float Fit = FMath::Min3(1.f, Canvas->ClipX * 0.25f / (Width + 44.f * S),
@@ -401,10 +489,14 @@ void AJIPHUD::DrawStats()
 	float Y = 2.f * Pad;
 	StatsBottom = Y + Height * Fit + Pad;
 	Box(R - Width * Fit - Pad, Pad, Width * Fit + 2.f * Pad, StatsBottom - Pad, FLinearColor(0.f, 0.f, 0.f, 0.64f));
-	for (const FStatRow& Row : Rows)
+	for (int32 I = 0; I < Rows.Num(); ++I)
 	{
-		Label(Row.Text, R, Y, Row.Color, Row.Font, Row.Scale * Fit, 2);
-		Y += Row.Height * Fit;
+		const FStatRow& Row = Rows[I];
+		const bool bPair = bColumns && I >= JokerStart;
+		const bool bFirst = bPair && (I - JokerStart) % 2 == 0;
+		const float Cell = Width * Fit * (bPair ? 0.5f : 1.f);
+		Label(Row.Text, bFirst ? R - Cell : R, Y, Row.Color, Row.Font, Row.Scale * Fit, 2, Cell - (bPair ? Pad : 0.f), (bPair && !bFirst ? Rows[I - 1].Height : Row.Height) * Fit);
+		if (!bFirst) { Y += (bPair ? Rows[I - 1].Height : Row.Height) * Fit; }
 	}
 }
 
@@ -422,12 +514,12 @@ void AJIPHUD::DrawHotbarAndGauges(float Slot, float Desired, float HintScale, fl
 	const float TotalW = Slots * Slot + (Slots - 1) * Gap;
 	const float CX = Canvas->ClipX * 0.5f;
 	const float X0 = CX - TotalW * 0.5f;
-	const float PromptWidth = FMath::Min(TotalW, MaxPromptWidth);
+	const float PromptWidth = FMath::Min(MaxPromptWidth, CenterWidth);
 	const float Y0 = Canvas->ClipY - 114.f * S;
 	const float SavedBoost = TextBoost;
 	TextBoost = FMath::Max(1.f, Desired / S);
 	const int32 NewSlot = GM->GetNewToolSlot();
-	const float NewPulse = 0.5f + 0.5f * FMath::Sin(static_cast<float>(FPlatformTime::Seconds()) * 6.f);
+	const float NewPulse = bReduceFlashing ? 0.65f : 0.5f + 0.5f * FMath::Sin(static_cast<float>(FPlatformTime::Seconds()) * 6.f);
 	for (int32 I = 0; bShow && I < Slots; ++I)
 	{
 		const float X = X0 + I * (Slot + Gap);
@@ -449,7 +541,11 @@ void AJIPHUD::DrawHotbarAndGauges(float Slot, float Desired, float HintScale, fl
 			Label(JIP_TR("NEW", "新着"), X + Slot - 6.f * S, Y0 + 6.f * S, HudGold, Mid, 1.f, 2, 38.f * S, 21.f * S);
 		}
 		const EJIPAction Action = static_cast<EJIPAction>(static_cast<int32>(EJIPAction::Hotbar1) + I);
-		Label(ActionKey(GM, Action), X + 7.f * S, Y0 + 6.f * S, HudDim, Mid, 1.15f, 0, 38.f * S, 24.f * S);
+		if (!UsesGamepad() || I == 0 || I == Slots - 1)
+		{
+			const FString Shortcut = UsesGamepad() ? FString(I == 0 ? TEXT("LB") : TEXT("RB")) : ActionKey(GM, Action);
+			Label(Shortcut, X + 7.f * S, Y0 + 6.f * S, HudDim, Mid, 1.15f, 0, 37.f * S, 24.f * S);
+		}
 		const FString Name = Ch ? Ch->GetHotbarName(I) : FString();
 		if (!Name.IsEmpty())
 		{
@@ -471,7 +567,7 @@ void AJIPHUD::DrawHotbarAndGauges(float Slot, float Desired, float HintScale, fl
 	// 新しく使えるようになった道具の案内 (しばらくのあいだ、画面上部に大きく出す)
 	if (bShow && NewSlot >= 0 && Ch && Ch->GetHotbarSlot() != NewSlot && GM->GetNewToolAge() < 12.f && GM->GetSave())
 	{
-		const FString KeyText = JIPInput::KeyText(JIPInput::GetKey(GM->GetSave()->Options, static_cast<EJIPAction>(static_cast<int32>(EJIPAction::Hotbar1) + NewSlot)));
+		const FString KeyText = ActionKey(GM, static_cast<EJIPAction>(static_cast<int32>(EJIPAction::Hotbar1) + NewSlot));
 		const FString Tool = Ch->GetHotbarName(NewSlot);
 		const FString Msg = jip::IsJapanese()
 			? FString::Printf(TEXT("「%s」が使えるようになった!  [%s] で持ち替え"), *Tool, *KeyText)
@@ -507,9 +603,24 @@ void AJIPHUD::DrawHotbarAndGauges(float Slot, float Desired, float HintScale, fl
 		}
 	}
 
+	// 納品・装置操作は最低16px。キー差し替え後に収まらない分は上へ折り返す。
+	auto DrawPrompt = [&](const FString& Text, const FLinearColor& Color, float Offset)
+	{
+		const float FontHeight = FMath::Max(1.f, Mid->GetMaxCharHeight()) * S * TextBoost;
+		const float LineHeight = FMath::Max(16.f, FMath::Min(26.f * S, 1.05f * FontHeight));
+		const float PromptScale = (LineHeight + 0.01f) / FontHeight;   // GetTextSize の整数切り捨てで 1px 減らないように
+		const TArray<FString> Lines = WrapLines(Text, Mid, PromptScale, PromptWidth - 1.f);
+		const float Step = LineHeight + 6.f * S;
+		PromptTop = FMath::Min(GY - Offset * S, PromptTop - Lines.Num() * Step);
+		for (int32 I = 0; I < Lines.Num(); ++I)
+		{
+			Label(Lines[I], CX, PromptTop + I * Step, Color, Mid, PromptScale, 1, PromptWidth, LineHeight, false);
+		}
+	};
 	const AJIPDiscardTray* Tray = GM->GetTray();
 	const int32 HandN = static_cast<int32>(GM->GetStack().Cards().size());
-	if (Ch && Tray && Tray->IsInReach(Ch->GetActorLocation()) && (HeldN || HandN))
+	const FString MachinePrompt = Ch ? GM->GetMachinePrompt(Ch->GetActorLocation()) : FString();
+	if (Ch && Tray && MachinePrompt.IsEmpty() && Tray->IsInReach(Ch->GetActorLocation()) && (HeldN || HandN))
 	{
 		const bool bBoth = GM->GetSave() && GM->GetSave()->bDepositHandCards;
 		const FString Key = ActionKey(GM, EJIPAction::Interact);
@@ -518,33 +629,114 @@ void AJIPHUD::DrawHotbarAndGauges(float Slot, float Desired, float HintScale, fl
 		{
 			const int32 Need = GM->GetStack().GetCapacity() - HandN;
 			Prompt = jip::IsJapanese() ? FString::Printf(TEXT("所持 0枚　右手は役づくり用。あと%d枚で判定"), Need)
-				: FString::Printf(TEXT("Carrying 0. Right hand is for poker. %d more to score."), Need);
+				: FString::Printf(TEXT("Carrying 0. Pick up %d more for a poker hand."), Need);
 		}
 		else
 		{
 			const int32 Sale = HeldN + (bBoth ? HandN : 0);
-			Prompt = jip::IsJapanese() ? FString::Printf(TEXT("[%s] %d枚を納品"), *Key, Sale)
-				: FString::Printf(TEXT("[%s] Sell %d cards"), *Key, Sale);
-			Prompt += bBoth ? JIP_TR(" (right hand included)", "（右手を含む）") : JIP_TR(" (keep right hand)", "（右手は残る）");
+			Prompt = jip::IsJapanese() ? FString::Printf(TEXT("[%s] 所持%d枚を納品"), *Key, Sale)
+				: FString::Printf(TEXT("[%s] Sell: %d"), *Key, Sale);
+			if (bBoth && HandN)
+			{
+				Prompt = jip::IsJapanese() ? FString::Printf(TEXT("[%s] 右手も含めて%d枚を納品"), *Key, Sale)
+					: FString::Printf(TEXT("[%s] Sell including right hand: %d"), *Key, Sale);
+			}
+			else if (HandN)
+			{
+				Prompt += jip::IsJapanese() ? FString::Printf(TEXT("　右手%d枚は役づくり用"), HandN)
+					: FString::Printf(TEXT("   Right hand kept for poker: %d"), HandN);
+			}
 		}
-		PromptTop = GY - 94.f * S;
-		Label(Prompt, CX, PromptTop, HudGold, Mid, 1.05f, 1, PromptWidth, 26.f * S);
+		DrawPrompt(JIPLoc::Localize(Prompt), HudGold, 94.f);
 	}
 	if (Ch && !Ch->IsDigging() && GM->GetHandRevealTimeLeft() <= 0.f && GM->GetJokerRevealTimeLeft() <= 0.f)
 	{
-		const FString MachinePrompt = WithActionKey(GM, GM->GetMachinePrompt(Ch->GetActorLocation()));
-		if (!MachinePrompt.IsEmpty() && (!Ch->GetAimedMachine() || Ch->GetInspectedMachine()))
+		const AJIPMachine* Inspected = Ch->GetInspectedMachine();
+		if (!MachinePrompt.IsEmpty() && (!Inspected || Inspected->GetKind() != jip::EMachine::Sorter || MachinePrompt != Inspected->GetStatus()))
 		{
-			PromptTop = GY - 126.f * S;
-			Label(MachinePrompt, CX, PromptTop, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1, PromptWidth, 26.f * S);
+			DrawPrompt(Controls(GM, MachinePrompt), FLinearColor(0.7f, 0.92f, 1.f), 126.f);
 		}
 		TGuardValue<float> BuildBoost(TextBoost, 1.24f);
 		TGuardValue<float> GuideWidth(CenterWidth, FMath::Min(CenterWidth, MaxPromptWidth));
 		// 照準から最終行の下端まで (建設・納品ボックス・装置)。下側の案内とは間を空ける。
-		const float HintHeight = Ch->IsBuildSelected() ? 260.f : (Ch->IsAimingTray() ? 220.f : 120.f);
+		const float HintHeight = Ch->IsBuildSelected() ? 260.f : (Ch->IsAimingTray() ? 220.f : 154.f);
 		DrawBuildInfo(FMath::Min(HintScale, (PromptTop - Canvas->ClipY * 0.5f - 6.f * S) / HintHeight));
 	}
 	bLabelBg = false;
+}
+
+FString AJIPHUD::MachineStatus(const AJIPGameMode* GM, const AJIPMachine* Machine) const
+{
+	const AJIPConveyor* Belt = Cast<AJIPConveyor>(Machine);
+	if (Machine->GetHeldJokers() > 0)
+	{
+		if (JokerInteractionTarget(Cast<AJIPCharacter>(GetOwningPawn())) != Machine)
+		{
+			return JIPLoc::Localize(Machine->GetDisplayName()) + TEXT("   ") + JIPLoc::Localize(JIP_TR("Joker", "ジョーカー"));
+		}
+		return JIPLoc::Localize(Machine->GetDisplayName()) + Controls(GM, JIP_TR("   Joker inside. Press [Q] at the center.", "   ジョーカーあり。本体の近くで [Q]"));
+	}
+	if (!Belt)
+	{
+		FString Status = Machine->GetStatus();
+		// 回収機・仕分け機の状態文は基本速度。画面には電力とバフを反映する。
+		const bool bCollector = Machine->GetKind() == jip::EMachine::Collector;
+		if (bCollector || Machine->GetKind() == jip::EMachine::Sorter)
+		{
+			const float BaseRate = bCollector ? jip::CollectorCardsPerSec(GM->GetSkills().Level(jip::ESkill::CollectorSpeed))
+				: jip::SorterCardsPerSec(GM->GetSkills().Level(jip::ESkill::SorterSpeed));
+			const float Power = Machine->IsEnabled() && Machine->IsPowered() && Machine->GetPowerFactor() > 0.01f ? Machine->GetPowerFactor() : 0.f;
+			const float EffectiveRate = BaseRate * Power * GM->GetBuffs().MachineSpeed;
+			if (EffectiveRate != BaseRate)
+			{
+				const TCHAR* Unit = JIP_TR("/s", "枚/秒");
+				Status.ReplaceInline(*FString::Printf(TEXT(" %.0f%s"), BaseRate, Unit), *FString::Printf(TEXT(" %.1f%s"), EffectiveRate, Unit));
+			}
+		}
+		return Controls(GM, Status);
+	}
+	const AJIPMachine* Source = Belt->GetSource();
+	const AJIPMachine* Sink = Belt->GetSink();
+	// 納品口だけは GetSink に入らない。RefreshSink と同じ判定
+	const bool bTray = !Sink && GM->GetTray() && FVector::Dist2D(GM->GetTray()->GetDeliveryPoint(), Belt->GetEndPort()) < 160.;
+	const bool bBlocked = Sink && Belt->IsOutputBlocked();
+	FString State;
+	if (!Source && !Sink && !bTray) { State = JIP_TR("Both ends disconnected", "入口・出口とも未接続"); }
+	else if (!Sink && !bTray) { State = JIP_TR("Output disconnected", "出口未接続"); }
+	else if (!Source) { State = JIP_TR("Input disconnected", "入口未接続"); }
+	else if (!Belt->HasContents())
+	{
+		if (Source->NeedsPower() && !Source->IsEnabled()) { State = JIP_TR("Source switched off", "上流の電源が OFF"); }
+		else if (Source->NeedsPower() && !Source->IsPowered()) { State = JIP_TR("Source has no power", "上流に電力なし"); }
+		else { State = JIP_TR("Waiting for cards", "上流からのカード待ち"); }
+	}
+	else if (Sink && Sink->NeedsPower() && !Sink->IsEnabled()) { State = JIP_TR("Destination switched off", "下流の電源が OFF"); }
+	else if (Sink && Sink->NeedsPower() && !Sink->IsPowered()) { State = JIP_TR("Destination has no power", "下流に電力なし"); }
+	else if (!bBlocked) { State = JIP_TR("Connected", "接続済み"); }
+	State = JIPLoc::Localize(State);
+	if (bBlocked)
+	{
+		if (!State.IsEmpty()) { State += TEXT("   "); }
+		State += JIPLoc::Localize(JIP_TR("Downstream full", "下流が満杯"));
+	}
+	const FString Destination = Sink ? Sink->GetDisplayName() : bTray ? FString(JIP_TR("Delivery Box", "納品ボックス")) : FString();
+	const float Rate = Belt->GetCardsPerSecond();
+	const FString Head = jip::IsJapanese()
+		? FString::Printf(TEXT("コンベア %.1fm  約%.1f枚/秒  積載%d個"), Belt->GetLengthCm() / 100.f, Rate, Belt->NumItems())
+		: FString::Printf(TEXT("Conveyor %.1fm  ~%.1f/s  Items: %d"), Belt->GetLengthCm() / 100.f, Rate, Belt->NumItems());
+	return JIPLoc::Localize(Head) + TEXT("   ") + State + TEXT("   ") + JIPLoc::Localize(Destination);
+}
+
+void AJIPHUD::DrawCollectorRange(float Y)
+{
+	const AJIPCharacter* Ch = Cast<AJIPCharacter>(GetOwningPawn());
+	if (!Ch || !Ch->HasCollectorSample()) { return; }
+	const AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
+	const float SampleRadius = jip::CollectorRadiusCm(GM->GetSkills().Level(jip::ESkill::CollectorRange)) / 100.f;
+	const FString Info = Ch->HasCollectorTarget()
+		? (jip::IsJapanese() ? FString::Printf(TEXT("半径 %.1fm　範囲内にカードあり"), SampleRadius) : FString::Printf(TEXT("Radius %.1f m   Cards in range"), SampleRadius))
+		: (jip::IsJapanese() ? FString::Printf(TEXT("半径 %.1fm　範囲内にカードなし。山の縁へ寄せよう"), SampleRadius) : FString::Printf(TEXT("Radius %.1f m   No cards in range. Move closer to the pile."), SampleRadius));
+	Label(Info, Canvas->ClipX * 0.5f, Y, Ch->HasCollectorTarget() ? FLinearColor(0.5f, 1.f, 0.6f) : HudGold, GEngine->GetMediumFont(), 1.f, 1);
 }
 
 // ---- 建設 (ホットバー5) ----
@@ -559,17 +751,17 @@ void AJIPHUD::DrawBuildInfo(float HintScale)
 		TGuardValue<float> InspectScale(S, HintScale);
 		if (const AJIPMachine* Aimed = Ch->GetInspectedMachine())
 		{
-			Label(WithActionKey(GM, Aimed->GetStatus()), Canvas->ClipX * 0.5f, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), GEngine->GetMediumFont(), 1.05f, 1);
-			if (Aimed->NeedsPower())
+			Label(MachineStatus(GM, Aimed), Canvas->ClipX * 0.5f, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), GEngine->GetMediumFont(), 1.05f, 1);
+			if (Aimed->GetKind() == jip::EMachine::Collector) { DrawCollectorRange(Canvas->ClipY * 0.5f + 121.f * S); }
+			if (Aimed == Ch->GetAimedMachine() && Aimed->NeedsPower())
 			{
-				Label(WithActionKey(GM, JIP_TR("[G] Switch ON / OFF", "[G] 電源 ON / OFF"), EJIPAction::TogglePower, TEXT("[G]")), Canvas->ClipX * 0.5f, Canvas->ClipY * 0.5f + 87.f * S, HudDim, GEngine->GetMediumFont(), 0.95f, 1);
+				Label(Controls(GM, JIP_TR("[G] Switch ON / OFF", "[G] 電源 ON / OFF")), Canvas->ClipX * 0.5f, Canvas->ClipY * 0.5f + 87.f * S, HudDim, GEngine->GetMediumFont(), 0.95f, 1);
 			}
 		}
 		else if (Ch->IsAimingTray()) { DrawTrayInfo(); }
 		return;
 	}
 	UFont* Mid = GEngine->GetMediumFont();
-	UFont* Small = GEngine->GetSmallFont();
 	jip::EMachine Chosen = jip::EMachine::Generator;
 	const AJIPCharacter::EBuildTool Tool = Ch->GetBuildTool();
 	const bool bPlaceTool = Ch->GetBuildChoice(Chosen);
@@ -580,7 +772,7 @@ void AJIPHUD::DrawBuildInfo(float HintScale)
 	const float RowH = 30.f * S * TextBoost;
 	const float X0 = 28.f * S;
 	float Y = Canvas->ClipY * 0.40f;
-	Label(JIP_TR("BUILD   [Wheel] or [R] to switch", "建設   [ホイール] か [R] で切り替え"), X0, Y - 34.f * S * TextBoost, HudGold, Mid, 1.05f, 0, RowW);
+	Label(Controls(GM, JIP_TR("BUILD   [R] Switch machine", "建設   [R] で装置を切り替え")), X0, Y - 34.f * S * TextBoost, HudGold, Mid, 1.05f, 0, RowW, RowH);
 	for (int32 I = 0; I < jip::NumBuildable; ++I)
 	{
 		const jip::EMachine Kind = jip::BuildOrder[I];
@@ -593,7 +785,7 @@ void AJIPHUD::DrawBuildInfo(float HintScale)
 		const FLinearColor C = bOwned ? FLinearColor::White : FLinearColor(0.45f, 0.45f, 0.5f);
 		Label(Name, X0 + 10.f * S, Y + 3.f * S, C, Mid, 1.f, 0, RowW * 0.5f - 16.f * S, RowH - 8.f * S);
 		const FString Price = Kind == jip::EMachine::Conveyor ? FString::Printf(TEXT("%s/m"), *Money(GM->BuildCostFor(Kind, 100.f))) : Money(GM->BuildCostFor(Kind, Ch->GetConveyorLengthCm()));
-		Label(bOwned ? Price : FString(JIP_TR("Skill tree [Tab]", "スキルツリー [Tab]")), X0 + RowW - 10.f * S, Y + 3.f * S, bOwned ? HudGold : C, Mid, 1.f, 2, RowW * 0.5f - 16.f * S, RowH - 8.f * S);
+		Label(bOwned ? Price : Controls(GM, JIP_TR("Skill tree [Tab]", "スキルツリー [Tab]")), X0 + RowW - 10.f * S, Y + 3.f * S, bOwned ? HudGold : C, Mid, 1.f, 2, RowW * 0.5f - 16.f * S, RowH - 8.f * S);
 		Y += RowH + 6.f * S;
 	}
 	// 置いた装置の 移動 / 撤去
@@ -610,8 +802,8 @@ void AJIPHUD::DrawBuildInfo(float HintScale)
 			const bool bSel = Tool == R.Tool;
 			Box(X0, Y, RowW, RowH, FLinearColor(0.04f, 0.04f, 0.05f, 1.f));
 			Frame(X0, Y, RowW, RowH, bSel ? R.Color : FLinearColor(1.f, 1.f, 1.f, 0.2f), bSel ? 3.f : 1.f);
-			Label(R.Name, X0 + 10.f * S, Y + 3.f * S, R.Color, Mid, 1.f);
-			Label(R.Note, X0 + RowW - 10.f * S, Y + 3.f * S, HudDim, Mid, 1.f, 2);
+			Label(R.Name, X0 + 10.f * S, Y + 3.f * S, R.Color, Mid, 1.f, 0, RowW * 0.5f - 16.f * S, RowH - 8.f * S);
+			Label(R.Note, X0 + RowW - 10.f * S, Y + 3.f * S, HudDim, Mid, 1.f, 2, RowW * 0.5f - 16.f * S, RowH - 8.f * S);
 			Y += RowH + 6.f * S;
 		}
 	}
@@ -635,31 +827,33 @@ void AJIPHUD::DrawBuildInfo(float HintScale)
 			? (jip::IsJapanese() ? FString::Printf(TEXT("コンベア  %.1fm   %s"), Ch->GetConveyorRunLengthCm() / 100.f, *Money(Ch->GetConveyorRunCost()))
 				: FString::Printf(TEXT("Conveyor  %.1f m   %s"), Ch->GetConveyorRunLengthCm() / 100.f, *Money(Ch->GetConveyorRunCost())))
 			: (jip::IsJapanese() ? FString::Printf(TEXT("コンベア   %s/m"), *Money(GM->BuildCostFor(Chosen, 100.f))) : FString::Printf(TEXT("Conveyor   %s/m"), *Money(GM->BuildCostFor(Chosen, 100.f))));
-		Label(Head, CX, PY, HudGold, Mid, 1.3f, 1);
+		const float Rate = jip::BeltFeed::CardsPerSecond(GM->GetSkills().Level(jip::ESkill::ConveyorSpeed), GM->GetBuffs().MachineSpeed);
+		const FString SpeedText = jip::IsJapanese() ? FString::Printf(TEXT("約%.1f枚/秒"), Rate) : FString::Printf(TEXT("~%.1f cards/s"), Rate);
+		Label(JIPLoc::Localize(Head) + TEXT("   ") + JIPLoc::Localize(SpeedText), CX, PY, HudGold, Mid, 1.3f, 1);
 		PY += 32.f * S * TextBoost;
 		if (Ch->HasBuildLoc())
 		{
 			if (Ch->IsBuildLocValid())
 			{
-				Label(bChain ? JIP_TR("[RMB] Lay it up to here (then keep going to bend)", "[右クリック] ここまで置く (続けて置くと曲げられる)")
-					: JIP_TR("[RMB] Choose the start", "[右クリック] 始点を決める"), CX, PY, FLinearColor(0.5f, 1.f, 0.6f), Mid, 1.1f, 1);
+				Label(Controls(GM, bChain ? JIP_TR("[RMB] Lay to here. Continue to bend.", "[RMB] ここまで置く（続けて置くと曲がる）")
+					: JIP_TR("[RMB] Choose the start", "[RMB] 始点を決める")), CX, PY, FLinearColor(0.5f, 1.f, 0.6f), Mid, 1.1f, 1);
 			}
 			else if (!Ch->GetBuildReason().IsEmpty())
 			{
-				Label(Ch->GetBuildReason(), CX, PY, FLinearColor(1.f, 0.55f, 0.4f), Mid, 1.1f, 1);
+				Label(Ch->GetBuildReason().Replace(TEXT("ディスカードトレイ"), TEXT("納品ボックス")).Replace(TEXT("Discard Tray"), TEXT("Delivery Box")), CX, PY, FLinearColor(1.f, 0.55f, 0.4f), Mid, 1.1f, 1);
 			}
 			PY += 28.f * S * TextBoost;
 		}
 		const FString SnapText = Ch->IsConveyorSnapOn()
 			? FString(JIP_TR("[C] Snap: ON  (sticks to ports, double ring = linked)", "[C] 吸着: ON  (接続部にくっつく。二重の輪 = つながる)"))
 			: FString(JIP_TR("[C] Snap: OFF  (free placement)", "[C] 吸着: OFF  (自由に置ける)"));
-		Label(SnapText, CX, PY, Ch->IsConveyorSnapOn() ? FLinearColor(0.6f, 0.9f, 1.f) : HudDim, Mid, 0.95f, 1);
+		Label(Controls(GM, SnapText), CX, PY, Ch->IsConveyorSnapOn() ? FLinearColor(0.6f, 0.9f, 1.f) : HudDim, Mid, 0.95f, 1);
 		PY += 26.f * S * TextBoost;
-		Label(bChain ? JIP_TR("[LMB] Finish     [V] Remove the machine you aim at", "[左クリック] 置き終わる     [V] 照準を向けた装置を撤去")
-			: JIP_TR("[V] Remove the machine you aim at (full refund)     [E] Pick up cards", "[V] 照準を向けた装置を撤去 (全額返金)     [E] カードを拾う"), CX, PY, HudDim, Mid, 0.9f, 1);
+		Label(Controls(GM, bChain ? JIP_TR("[LMB] Finish    [V] Remove machine", "[LMB] 敷設を終える    [V] 装置を撤去")
+			: JIP_TR("[V] Remove machine (full refund)", "[V] 装置を撤去（全額返金）")), CX, PY, HudDim, Mid, 0.95f, 1);
 		if (const AJIPMachine* Aimed = Ch->GetInspectedMachine())
 		{
-			Label(WithActionKey(GM, Aimed->GetStatus()), CX, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1);
+			Label(MachineStatus(GM, Aimed), CX, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1);
 		}
 		return;
 	}
@@ -670,24 +864,26 @@ void AJIPHUD::DrawBuildInfo(float HintScale)
 	{
 		if (Ch->IsBuildLocValid())
 		{
-			Label(JIP_TR("[RMB] Place", "[右クリック] 置く"), CX, PY, FLinearColor(0.5f, 1.f, 0.6f), Mid, 1.1f, 1);
+			Label(Controls(GM, JIP_TR("[RMB] Place", "[RMB] 置く")), CX, PY, FLinearColor(0.5f, 1.f, 0.6f), Mid, 1.1f, 1);
 			if (Ch->IsBuildOutOfPower())
 			{
 				PY += 26.f * S * TextBoost;
-				Label(JIP_TR("Out of generator range: it will have no power until a generator is built within 15 m.", "発電機の電力が届かない場所 (15m以内に発電機を置くまで動かない)"), CX, PY, FLinearColor(1.f, 0.8f, 0.3f), Mid, 1.f, 1);
+				Label(JIP_TR("No power. Place a generator within 15 m.", "電力なし。15m以内に発電機を置こう"), CX, PY, FLinearColor(1.f, 0.8f, 0.3f), Mid, 1.f, 1);
 			}
 		}
 		else if (!Ch->GetBuildReason().IsEmpty())
 		{
-			Label(Ch->GetBuildReason(), CX, PY, FLinearColor(1.f, 0.55f, 0.4f), Mid, 1.1f, 1);
+			Label(Ch->GetBuildReason().Replace(TEXT("ディスカードトレイ"), TEXT("納品ボックス")).Replace(TEXT("Discard Tray"), TEXT("Delivery Box")), CX, PY, FLinearColor(1.f, 0.55f, 0.4f), Mid, 1.1f, 1);
 		}
 		PY += 28.f * S * TextBoost;
 	}
-	Label(JIP_TR("[Hold LMB + move mouse] Rotate     [V] Remove the machine you aim at (full refund)     [E] Pick up cards", "[左クリック長押し + マウス左右] 回転     [V] 照準を向けた装置を撤去 (全額返金)     [E] カードを拾う"), CX, PY, HudDim, Mid, 0.9f, 1);
+	Label(Controls(GM, UsesGamepad() ? JIP_TR("[LT + RS] Rotate    [V] Remove", "[LT + 右スティック] 回転    [V] 撤去")
+		: JIP_TR("[LMB + mouse] Rotate    [V] Remove    [E] Pick up", "[左ドラッグ] 回転    [V] 撤去    [E] 拾う")), CX, PY, HudDim, Mid, 0.95f, 1);
+	if (Chosen == jip::EMachine::Collector && Ch->HasBuildLoc()) { DrawCollectorRange(PY + 32.f * S); }
 
 	if (const AJIPMachine* Aimed = Ch->GetInspectedMachine())
 	{
-		Label(WithActionKey(GM, Aimed->GetStatus()), CX, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1);
+		Label(MachineStatus(GM, Aimed), CX, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1);
 	}
 }
 
@@ -711,14 +907,14 @@ void AJIPHUD::DrawMoveDemolishInfo()
 		{
 			TArray<jip::Card> Inside;
 			Aimed->PeekCards(Inside);
-			Label(bJa ? FString::Printf(TEXT("[右クリック] 「%s」を撤去  (+%s 全額返金)"), *Aimed->GetDisplayName(), *Money(Aimed->GetCostCents()))
-				: FString::Printf(TEXT("[RMB] Remove %s  (+%s, full refund)"), *Aimed->GetDisplayName(), *Money(Aimed->GetCostCents())), CX, PY, Bad, Mid, 1.1f, 1);
+			Label(Controls(GM, bJa ? FString::Printf(TEXT("[RMB] 「%s」を撤去  (+%s 全額返金)"), *Aimed->GetDisplayName(), *Money(Aimed->GetCostCents()))
+				: FString::Printf(TEXT("[RMB] Remove %s  (+%s, full refund)"), *Aimed->GetDisplayName(), *Money(Aimed->GetCostCents()))), CX, PY, Bad, Mid, 1.1f, 1);
 			if (Inside.Num() > 0)
 			{
 				PY += 26.f * S * TextBoost;
 				Label(bJa ? FString::Printf(TEXT("中のカード %d枚は、その場に散らばる"), Inside.Num()) : FString::Printf(TEXT("The %d cards inside will spill out."), Inside.Num()), CX, PY, FLinearColor(1.f, 0.8f, 0.3f), Mid, 1.f, 1);
 			}
-			Label(WithActionKey(GM, Aimed->GetStatus()), CX, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1);
+			Label(MachineStatus(GM, Aimed), CX, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1);
 		}
 		else { Label(JIP_TR("Aim at the machine to remove", "撤去する装置に照準を向けよう"), CX, PY, HudDim, Mid, 1.05f, 1); }
 		return;
@@ -731,8 +927,8 @@ void AJIPHUD::DrawMoveDemolishInfo()
 		PY += 32.f * S * TextBoost;
 		if (Aimed)
 		{
-			Label(bJa ? FString::Printf(TEXT("[右クリック] 「%s」を持ち上げる"), *Aimed->GetDisplayName()) : FString::Printf(TEXT("[RMB] Pick up %s"), *Aimed->GetDisplayName()), CX, PY, Good, Mid, 1.1f, 1);
-			Label(WithActionKey(GM, Aimed->GetStatus()), CX, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1);
+			Label(Controls(GM, bJa ? FString::Printf(TEXT("[RMB] 「%s」を持ち上げる"), *Aimed->GetDisplayName()) : FString::Printf(TEXT("[RMB] Pick up %s"), *Aimed->GetDisplayName())), CX, PY, Good, Mid, 1.1f, 1);
+			Label(MachineStatus(GM, Aimed), CX, Canvas->ClipY * 0.5f + 53.f * S, FLinearColor(0.7f, 0.92f, 1.f), Mid, 1.05f, 1);
 		}
 		else { Label(JIP_TR("Aim at the machine to move", "移動する装置に照準を向けよう"), CX, PY, HudDim, Mid, 1.05f, 1); }
 		PY += 28.f * S * TextBoost;
@@ -745,23 +941,58 @@ void AJIPHUD::DrawMoveDemolishInfo()
 	{
 		if (Ch->IsBuildLocValid())
 		{
-			Label(JIP_TR("[RMB] Put it here", "[右クリック] ここに置き直す"), CX, PY, Good, Mid, 1.1f, 1);
+			Label(Controls(GM, JIP_TR("[RMB] Put it here", "[RMB] ここに置き直す")), CX, PY, Good, Mid, 1.1f, 1);
 			if (Ch->IsBuildOutOfPower())
 			{
 				PY += 26.f * S * TextBoost;
 				Label(JIP_TR("Out of generator range: it will have no power here.", "発電機の電力が届かない場所 (ここでは動かない)"), CX, PY, FLinearColor(1.f, 0.8f, 0.3f), Mid, 1.f, 1);
 			}
 		}
-		else if (!Ch->GetBuildReason().IsEmpty()) { Label(Ch->GetBuildReason(), CX, PY, Bad, Mid, 1.1f, 1); }
+		else if (!Ch->GetBuildReason().IsEmpty()) { Label(Ch->GetBuildReason().Replace(TEXT("ディスカードトレイ"), TEXT("納品ボックス")).Replace(TEXT("Discard Tray"), TEXT("Delivery Box")), CX, PY, Bad, Mid, 1.1f, 1); }
 		PY += 28.f * S * TextBoost;
 	}
 	if (Moving->GetKind() == jip::EMachine::Conveyor)
 	{
-		Label(Ch->IsConveyorSnapOn() ? JIP_TR("[C] Snap: ON  (the near end sticks to an exit)", "[C] 吸着: ON  (手前の端が出口にくっつく)") : JIP_TR("[C] Snap: OFF", "[C] 吸着: OFF"),
+		Label(Controls(GM, Ch->IsConveyorSnapOn() ? JIP_TR("[C] Snap: ON  (the near end sticks to an exit)", "[C] 吸着: ON  (手前の端が出口にくっつく)") : JIP_TR("[C] Snap: OFF", "[C] 吸着: OFF")),
 			CX, PY, Ch->IsConveyorSnapOn() ? FLinearColor(0.6f, 0.9f, 1.f) : HudDim, Mid, 0.95f, 1);
 		PY += 26.f * S * TextBoost;
 	}
-	Label(JIP_TR("[Hold LMB + move mouse] Rotate     [V] Cancel", "[左クリック長押し + マウス左右] 回転     [V] やめる"), CX, PY, HudDim, Mid, 0.9f, 1);
+	Label(Controls(GM, UsesGamepad() ? JIP_TR("[LT + RS] Rotate    [V] Cancel", "[LT + 右スティック] 回転    [V] やめる")
+		: JIP_TR("[LMB + mouse] Rotate    [V] Cancel", "[左ドラッグ] 回転    [V] やめる")), CX, PY, HudDim, Mid, 0.9f, 1);
+	if (Moving->GetKind() == jip::EMachine::Collector && Ch->HasBuildLoc()) { DrawCollectorRange(PY + 32.f * S); }
+}
+
+// 翻訳・キーの差し替えを済ませた文を実際のフォントで折り返す
+TArray<FString> AJIPHUD::WrapLines(const FString& Text, UFont* Font, float Scale, float Width) const
+{
+	TArray<FString> Lines;
+	int32 Start = 0;
+	while (Start < Text.Len())
+	{
+		int32 Low = Start + 1, High = Text.Len();
+		float RemainingW = 0.f, RemainingH = 0.f;
+		GetTextSize(Text.Mid(Start), RemainingW, RemainingH, Font, Scale * S * TextBoost);
+		if (RemainingW <= Width) { Lines.Add(Text.Mid(Start)); break; }
+		while (Low < High)
+		{
+			const int32 Probe = (Low + High + 1) / 2;
+			float TW = 0.f, TH = 0.f;
+			GetTextSize(Text.Mid(Start, Probe - Start), TW, TH, Font, Scale * S * TextBoost);
+			if (TW <= Width) { Low = Probe; }
+			else { High = Probe - 1; }
+		}
+		int32 End = Low;
+		if (End < Text.Len() && Text[End] < 128 && Text[End] != TEXT(' '))
+		{
+			int32 Cut = End;
+			while (Cut > Start && Text[Cut - 1] < 128 && Text[Cut - 1] != TEXT(' ')) { --Cut; }
+			if (Cut > Start) { End = Cut; }
+		}
+		Lines.Add(Text.Mid(Start, End - Start));
+		Start = End;
+		while (Start < Text.Len() && Text[Start] == TEXT(' ')) { ++Start; }
+	}
+	return Lines;
 }
 
 // 左上のミッションカード: いまのミッションと、進み具合・報酬
@@ -792,7 +1023,8 @@ void AJIPHUD::DrawMissionCard()
 		{
 			const FString DigKey = ActionKey(GM, EJIPAction::Hotbar2);
 			const FString BatKey = ActionKey(GM, EJIPAction::Hotbar3);
-			Next = bJa ? FString::Printf(TEXT("[%s] で掘り、[%s] の目が光る場所を探す"), *DigKey, *BatKey)
+			Next = UsesGamepad() ? FString(JIP_TR("[LB/RB] Switch between blower and bat plush", "[LB/RB] でブロアーとコウモリを持ち替えよう"))
+				: bJa ? FString::Printf(TEXT("[%s] で掘り、[%s] の目が光る場所を探す"), *DigKey, *BatKey)
 				: FString::Printf(TEXT("Dig with [%s], then look for glowing eyes on [%s]"), *DigKey, *BatKey);
 		}
 		Box(X, Y, W, 80.f * S, HudPanelBg);
@@ -804,47 +1036,74 @@ void AJIPHUD::DrawMissionCard()
 	const float Scale = 1.05f;
 	// 説明を、カードの幅で折り返す
 	FString Desc = bJa ? D.DescJa : D.DescEn;
-	Desc = JIPLoc::Localize(Desc);
-	TArray<FString> Lines;
+	// 操作を含むミッションだけ、現在の割り当てで案内する
+	switch (D.Kind)
 	{
-		FString Line;
-		for (int32 I = 0; I < Desc.Len(); ++I)
+	case EMissionKind::PickCards:
+		Desc = JIP_TR("Walk up to the pile. Hold [E] to pick up cards one after another.", "山に近づいて [E] で拾う。押し続けると連続で拾える。");
+		break;
+	case EMissionKind::Deliver:
+		Desc = JIP_TR("Use [Q] at the green Delivery Box to sell the cards you carry. Your right hand is for poker.", "緑の台が納品ボックス。近くで [Q] を押すと所持カードを売れる。右手は役づくり用。");
+		break;
+	case EMissionKind::BuySkill:
+		if (D.Param == static_cast<int32>(jip::ESkill::Stack4))
 		{
-			const TCHAR Ch = Desc[I];
-			float TW = 0.f, TH = 0.f;
-			GetTextSize(Line + Ch, TW, TH, Mid, Scale * S);
-			if (TW > W - Pad * 2.f && !Line.IsEmpty())
-			{
-				int32 Cut = INDEX_NONE;
-				if (Ch < 128 && Line.FindLastChar(TEXT(' '), Cut) && Cut > 0)
-				{
-					Lines.Add(Line.Left(Cut));
-					Line = Line.Mid(Cut + 1) + Ch;
-				}
-				else
-				{
-					Lines.Add(Line);
-					Line = FString(1, &Ch);
-				}
-			}
-			else { Line += Ch; }
+			Desc = JIP_TR("Open the skill tree with [Tab] and unlock Hand of 4 ($10).", "[Tab] でスキルツリーを開き、「手札4枚」（$10）を開放しよう。");
 		}
-		if (!Line.IsEmpty()) { Lines.Add(Line); }
+		else if (D.Param == static_cast<int32>(jip::ESkill::Stack5))
+		{
+			Desc = JIP_TR("Unlock Hand of 5 ($60) in the YOU row. Fill your hand to check for a bonus. Aim for two pair, a straight or a flush!", "「本人」で「手札5枚」（$60）を開放。右手が満杯になると役を判定し、役ができるとボーナス。ツーペア、ストレート、フラッシュをねらおう！");
+		}
+		break;
+	case EMissionKind::UseVacuum:
+		Desc = JIP_TR("Select the vacuum with [4]. Aim at the pile and hold [RMB]. Cards go straight into your inventory.", "[4] で掃除機を選び、山に向けて [RMB] を長押し。吸ったカードは所持に入る。");
+		break;
+	case EMissionKind::BuildMachine:
+		if (D.Param == static_cast<int32>(jip::EMachine::Collector))
+		{
+			Desc = JIP_TR("[5] Build. Select the collector with [R]. Face the yellow outlet toward the Delivery Box. Use [RMB] on the floor near the pile with cards in range ($150).", "[5] 建設で [R] を押して回収機を選ぶ。黄色い出口は納品ボックス側へ。山の縁で範囲内にカードがある床に [RMB] で置こう（$150）。");
+		}
+		else if (D.Param == static_cast<int32>(jip::EMachine::Generator))
+		{
+			Desc = JIP_TR("[5] Build. Select the generator with [R]. Use [RMB] on the floor within 15 m of the collector ($100). Use [Q] at the collector to take cards out.", "[5] 建設で [R] を押して発電機を選ぶ。回収機から15m以内の床に [RMB] で置こう（$100）。回収機の近くで [Q] を押すとカードを取り出せる。");
+		}
+		else if (D.Param == static_cast<int32>(jip::EMachine::Conveyor))
+		{
+			Desc = JIP_TR("[5] Build. Choose the conveyor with [R]. Press [RMB] at the yellow outlet, then again at the end ($10/m). Continue to bend or press [LMB] to finish. No power needed.", "[5] 建設で [R] を押してコンベアを選ぶ。回収機の黄色い出口で [RMB]、終点でもう一度 [RMB]（1mあたり$10）。続けて置くと曲がる。[LMB] で終了。電力は不要。");
+		}
+		break;
+	case EMissionKind::ConveyorDeliver:
+		Desc = JIP_TR("Connect the yellow outlet to the Delivery Box by conveyor. If both ends are green but no cards arrive, check the collector's box, range and power.", "回収機の黄色い出口から納品ボックスまでコンベアをつなごう。両端が緑でも流れないときは、回収機の箱・範囲・電源を確認。");
+		break;
+	case EMissionKind::FindJoker:
+		Desc = JIP_TR("Look for a face-up Joker on the pile. Pick it up with [E]. Its effect lasts for this run. The bat plush helps you find buried Jokers.", "山の表面で表向きのジョーカーを探し、[E] で拾おう。効果はこのランの間続く。埋まったジョーカーはコウモリのぬいぐるみで探せる。");
+		break;
+	default: break;
 	}
+	if (UsesGamepad() && (D.Kind == EMissionKind::PickCards || D.Kind == EMissionKind::FindJoker))
+	{
+		const AJIPCharacter* Ch = Cast<AJIPCharacter>(GetOwningPawn());
+		if (Ch && Ch->IsBuildSelected())
+		{
+			Desc = JIP_TR("Leave Build with [LB], then pick up cards or Jokers with [LT].", "[LB] で建設を抜け、[LT] でカードやジョーカーを拾おう。");
+		}
+	}
+	Desc = Controls(GM, Desc);
+	const TArray<FString> Lines = WrapLines(Desc, Mid, Scale, W - Pad * 2.f);
 	const float LineH = FMath::Min(25.f, 164.f / FMath::Max(1, Lines.Num())) * S;
 	const bool bBar = D.Target > 1;
 	const float H = Pad + 22.f * S + 38.f * S + Lines.Num() * LineH + (bBar ? 30.f * S : 0.f) + 30.f * S + Pad * 0.5f;
-	const float Flash = FMath::Clamp(GM->GetMissionFlash(), 0.f, 1.f);
+	const float Flash = bReduceFlashing ? 0.f : FMath::Clamp(GM->GetMissionFlash(), 0.f, 1.f);
 	Box(X, Y, W, H, FLinearColor(0.02f, 0.02f, 0.03f, 0.82f));
 	Frame(X, Y, W, H, FMath::Lerp(HudGold, FLinearColor(0.5f, 1.f, 0.6f), Flash), Flash > 0.f ? 3.f : 1.5f);
 	float Cy = Y + Pad * 0.7f;
 	Label(FString::Printf(TEXT("%s %d / %d"), bJa ? TEXT("ステップ") : TEXT("STEP"), Idx + 1, Total), X + Pad, Cy, HudDim, Mid, 0.9f, 0, W - 2.f * Pad, 22.f * S);
 	Cy += 24.f * S;
-	Label(bJa ? D.TitleJa : D.TitleEn, X + Pad, Cy, HudGold, Mid, 1.35f, 0, W - 2.f * Pad, 34.f * S);
+	Label(D.Kind == EMissionKind::ConveyorDeliver ? JIP_TR("Connect to the Delivery Box", "回収機と納品ボックスをつなごう") : (bJa ? D.TitleJa : D.TitleEn), X + Pad, Cy, HudGold, Mid, 1.35f, 0, W - 2.f * Pad, 34.f * S);
 	Cy += 38.f * S;
 	for (const FString& L : Lines)
 	{
-		Label(L, X + Pad, Cy, FLinearColor::White, Mid, Scale, 0, W - 2.f * Pad, LineH - S);
+		Label(L, X + Pad, Cy, FLinearColor::White, Mid, Scale, 0, W - 2.f * Pad, LineH - S, false);
 		Cy += LineH;
 	}
 	if (bBar)
@@ -869,12 +1128,12 @@ void AJIPHUD::DrawTrayInfo()
 	const float CX = Canvas->ClipX * 0.5f;
 	float Y = Canvas->ClipY * 0.5f + 53.f * S;
 	const float Step = 34.f * S;
-	Label(JIP_TR("Delivery Box (Discard Tray)", "納品ボックス（ディスカードトレイ）"), CX, Y, FLinearColor(1.f, 0.88f, 0.45f), Mid, 1.1f, 1);
+	Label(JIP_TR("Delivery Box", "納品ボックス"), CX, Y, FLinearColor(1.f, 0.88f, 0.45f), Mid, 1.1f, 1);
 	const TCHAR* Lines[] = {
-		JIP_TR("Turn cards into chips. A sale is paid out right here.", "カードを売ってチップに変える場所。売った代金は、ここで払い出される。"),
-		JIP_TR("Throw cards in from above: only the green top counts (the sides bounce them back)", "カードは緑の天板の真上へ投げ入れる（横から当たると跳ね返る）"),
-		JIP_TR("Conveyors can end here too. A Joker is never sold: it goes back into the pile", "コンベアの先をつないでもよい。ジョーカーは売らず、山の中へ戻る"),
-		JIP_TR("Machine deliveries pop up in blue, hand and thrown ones in gold", "機械の納品は水色、手や投げた納品は金色で金額が出る"),
+		JIP_TR("Sell cards here for chips.", "カードを売ってチップに変える場所。"),
+		JIP_TR("Throw onto the green top. Cards bounce off the sides.", "緑の天板へ投げ入れよう。側面だと跳ね返る。"),
+		JIP_TR("Connect conveyors here. Jokers return to the pile.", "コンベアも接続可。ジョーカーは山に戻る。"),
+		JIP_TR("Sales in blue are automatic. Gold means manual.", "売上は自動納品なら水色、手動なら金色。"),
 	};
 	for (const TCHAR* L : Lines)
 	{
@@ -887,7 +1146,7 @@ void AJIPHUD::DrawTrayInfo()
 void AJIPHUD::DrawHandReveal()
 {
 	const AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
-	if (!GM || GM->GetHandRevealTimeLeft() <= 0.f || GM->GetJokerRevealTimeLeft() > 0.f) { return; }
+	if (!GM || GM->GetHandRevealTimeLeft() <= 0.f) { return; }
 	const float Left = GM->GetHandRevealTimeLeft();
 	const float Age = AJIPGameMode::HandRevealSeconds - Left;
 	const float Pop = FMath::Clamp(Age / 0.3f, 0.f, 1.f);
@@ -899,6 +1158,12 @@ void AJIPHUD::DrawHandReveal()
 
 	const float CX = Canvas->ClipX * 0.5f;
 	const float CY = Canvas->ClipY * 0.40f;
+	// 仕分け機からの回収と役の演出が重なるときは、役と金額を上に寄せる
+	if (GM->GetJokerRevealTimeLeft() > 0.f)
+	{
+		Label(Name + TEXT("  +") + Money(GM->GetHandRevealBonus()), CX, CY - 197.f * S, HudGold, GEngine->GetMediumFont(), 1.4f, 1, CenterWidth, 30.f * S);
+		return;
+	}
 	UFont* Big = GEngine->GetLargeFont();
 	UFont* Mid = GEngine->GetMediumFont();
 	// 後ろを少し暗くする帯
@@ -991,42 +1256,54 @@ void AJIPHUD::DrawCommandHelp(float HandScale)
 
 	struct FRow { FString Key; const TCHAR* Text; };
 	TArray<FRow> Rows;
-	const FJIPOptions& KO = GM->GetSave()->Options;
-	auto K = [&KO](EJIPAction A) { return JIPInput::KeyText(JIPInput::GetKey(KO, A)); };
+	const bool bPad = UsesGamepad();
+	const bool bBuild = Ch->IsBuildSelected();
+	const bool bMove = bBuild && Ch->GetMovingMachine();
+	const bool bBelt = bBuild && (Ch->IsConveyorSelected() || (bMove && Ch->GetMovingMachine()->GetKind() == jip::EMachine::Conveyor));
+	auto K = [this, GM](EJIPAction A) { return ActionKey(GM, A); };
+	const TCHAR* Use = bPad ? TEXT("RT") : JIP_TR("RMB", "右クリック");
 	Rows.Add({ K(EJIPAction::SkillTree), JIP_TR("Skill tree", "スキルツリー") });
-	Rows.Add({ JIP_TR("RMB", "右クリック"), JIP_TR("Use the tool", "道具を使う") });
-	Rows.Add({ K(EJIPAction::Pick) + JIP_TR(" / LMB", " / 左クリック"), JIP_TR("Pick up a card", "カードを拾う") });
-	Rows.Add({ K(EJIPAction::Interact), JIP_TR("Machines nearby / Discard Tray", "近くの装置 / 納品ボックス") });
-	Rows.Add({ K(EJIPAction::Hotbar1) + TEXT("-") + K(EJIPAction::Hotbar5) + JIP_TR(" / Wheel", " / ホイール"), JIP_TR("Switch tools", "道具を切り替え") });
-	Rows.Add({ K(EJIPAction::TogglePower), JIP_TR("Aimed machine ON/OFF", "照準の装置 ON/OFF") });
-	Rows.Add({ K(EJIPAction::Flip), JIP_TR("Flip a card", "カードをめくる") });
-	Rows.Add({ K(EJIPAction::Codex), JIP_TR("Joker codex", "ジョーカー図鑑") });
-	Rows.Add({ K(EJIPAction::Options), JIP_TR("Options", "オプション") });
-	Rows.Add({ K(EJIPAction::Pause) + TEXT(" / Esc"), JIP_TR("Pause menu", "一時停止メニュー") });
-	if (Ch->IsBuildSelected())
+	if (!bBuild)
 	{
-		Rows.Add({ JIP_TR("Wheel / ", "ホイール / ") + K(EJIPAction::BuildCycle), JIP_TR("Machine / Move / Remove", "装置 / 移動 / 撤去") });
+		if (Ch->GetHotbarSlot() != AJIPCharacter::SlotBat) { Rows.Add({ Use, Ch->GetHotbarSlot() == AJIPCharacter::SlotThrow ? JIP_TR("Throw", "投げる") : JIP_TR("Use tool", "道具を使う") }); }
+		Rows.Add({ K(EJIPAction::Pick) + (bPad ? TEXT("") : JIP_TR(" / LMB", " / 左クリック")), JIP_TR("Pick up a card", "カードを拾う") });
+		if (bPad)
+		{
+			Rows.Add({ TEXT("A"), JIP_TR("Jump", "ジャンプ") });
+			Rows.Add({ TEXT("L3 / R3"), JIP_TR("Sprint / crouch", "ダッシュ / しゃがむ") });
+		}
+	}
+	else if (!bPad) { Rows.Add({ K(EJIPAction::Pick), JIP_TR("Pick up a card", "カードを拾う") }); }
+	Rows.Add({ K(EJIPAction::Interact), JIP_TR("Machine / Delivery Box", "装置 / 納品ボックス") });
+	Rows.Add({ bPad ? TEXT("LB/RB") : JIP_TR("Wheel", "ホイール"), JIP_TR("Switch tools", "道具を切り替え") });
+	Rows.Add({ K(EJIPAction::TogglePower), JIP_TR("Machine power", "装置の電源 ON/OFF") });
+	if (!bPad || !bBelt) { Rows.Add({ K(EJIPAction::Flip), JIP_TR("Flip a card", "カードをめくる") }); }
+	Rows.Add({ K(EJIPAction::Codex), JIP_TR("Joker codex", "ジョーカー図鑑") });
+	if (!bPad) { Rows.Add({ K(EJIPAction::Options), JIP_TR("Options", "設定") }); }
+	Rows.Add({ K(EJIPAction::Pause) + (bPad ? TEXT("") : TEXT(" / Esc")), JIP_TR("Pause menu", "一時停止メニュー") });
+	if (bBuild)
+	{
+		Rows.Add({ K(EJIPAction::BuildCycle), JIP_TR("Machine / Move / Remove", "装置 / 移動 / 撤去") });
 		if (Ch->GetBuildTool() == AJIPCharacter::EBuildTool::Move)
 		{
-			Rows.Add({ JIP_TR("RMB", "右クリック"), Ch->GetMovingMachine() ? JIP_TR("Put it here", "ここに置き直す") : JIP_TR("Pick up the aimed machine", "照準の装置を持ち上げる") });
-			if (Ch->GetMovingMachine())
-			{
-				Rows.Add({ JIP_TR("Hold LMB", "左長押し"), JIP_TR("Rotate (move the mouse)", "回転 (マウス左右)") });
-				Rows.Add({ K(EJIPAction::Demolish), JIP_TR("Cancel", "やめる") });
-			}
+			Rows.Add({ Use, bMove ? JIP_TR("Put it here", "ここに置き直す") : JIP_TR("Lift machine", "装置を持ち上げる") });
 		}
 		else if (Ch->GetBuildTool() == AJIPCharacter::EBuildTool::Demolish)
 		{
-			Rows.Add({ JIP_TR("RMB", "右クリック"), JIP_TR("Remove the aimed machine", "照準の装置を撤去") });
+			Rows.Add({ Use, JIP_TR("Remove machine", "照準の装置を撤去") });
 		}
-		else if (Ch->IsConveyorSelected())
+		else if (bBelt)
 		{
-			Rows.Add({ JIP_TR("RMB", "右クリック"), JIP_TR("Start / lay up to here", "始点 / ここまで置く") });
-			Rows.Add({ JIP_TR("LMB", "左クリック"), JIP_TR("Finish the conveyor", "置き終わる") });
-			Rows.Add({ K(EJIPAction::ConveyorLen), JIP_TR("Snap ON/OFF", "吸着 ON/OFF") });
+			Rows.Add({ Use, JIP_TR("Start / end point", "始点 / 終点") });
+			if (Ch->IsConveyorChaining()) { Rows.Add({ bPad ? TEXT("LT") : JIP_TR("LMB", "左クリック"), JIP_TR("Finish conveyor", "置き終わる") }); }
 		}
-		else { Rows.Add({ JIP_TR("Hold LMB", "左長押し"), JIP_TR("Rotate (move the mouse)", "回転 (マウス左右)") }); }
-		if (!Ch->GetMovingMachine()) { Rows.Add({ K(EJIPAction::Demolish), JIP_TR("Remove the aimed machine", "照準の装置を撤去") }); }
+		else { Rows.Add({ Use, JIP_TR("Place", "置く") }); }
+		if (bMove || (!bBelt && Ch->GetBuildTool() == AJIPCharacter::EBuildTool::Place))
+		{
+			Rows.Add({ bPad ? TEXT("LT + RS") : JIP_TR("Hold LMB", "左長押し"), bPad ? JIP_TR("Rotate", "回転") : JIP_TR("Rotate (move mouse)", "回転 (マウス左右)") });
+		}
+		if (bBelt) { Rows.Add({ K(EJIPAction::ConveyorLen), JIP_TR("Snap ON/OFF", "吸着 ON/OFF") }); }
+		Rows.Add({ K(EJIPAction::Demolish), bMove ? JIP_TR("Cancel move", "移動をやめる") : JIP_TR("Remove machine", "照準の装置を撤去") });
 	}
 	Rows.Add({ K(EJIPAction::Help), JIP_TR("Hide this list", "この一覧を隠す") });
 
@@ -1072,7 +1349,7 @@ void AJIPHUD::DrawStack()
 			Frame(X, Y0, W, H, FLinearColor(1.f, 1.f, 1.f, 0.25f), 1.f);
 		}
 	}
-	Label(FString::Printf(TEXT("%s %d / %d"), JIP_TR("Hand", "右手"), static_cast<int32>(Cards.size()), Cap), Canvas->ClipX - 28.f * S, Y0 - 34.f * S, HudDim, GEngine->GetMediumFont(), 0.95f, 2, 300.f * S, 28.f * S);
+	Label(FString::Printf(TEXT("%s %d / %d"), JIP_TR("Right hand", "右手"), static_cast<int32>(Cards.size()), Cap), Canvas->ClipX - 28.f * S, Y0 - 34.f * S, HudDim, GEngine->GetMediumFont(), 0.95f, 2, 300.f * S, 28.f * S);
 }
 
 // ---- 左下 ----
@@ -1081,7 +1358,7 @@ void AJIPHUD::DrawLeftHand()
 	const AJIPCharacter* Ch = Cast<AJIPCharacter>(GetOwningPawn());
 	if (!Ch) { return; }
 	const FString Tool = Ch->GetHotbarName(Ch->GetHotbarSlot());
-	Label(JIP_TR("TOOL  [RMB]", "道具  [右クリック]"), 28.f * S, Canvas->ClipY - 84.f * S, HudDim, GEngine->GetSmallFont(), 1.f, 0, 370.f * S, 26.f * S);
+	Label(UsesGamepad() ? JIP_TR("TOOL  [LB/RB]", "道具  [LB/RB]") : JIP_TR("TOOL  [Wheel]", "道具  [ホイール]"), 28.f * S, Canvas->ClipY - 84.f * S, HudDim, GEngine->GetSmallFont(), 1.f, 0, 370.f * S, 26.f * S);
 	Label(Tool, 28.f * S, Canvas->ClipY - 50.f * S, FLinearColor::White, GEngine->GetMediumFont(), 1.2f, 0, 370.f * S, 36.f * S);
 }
 
@@ -1203,9 +1480,16 @@ void AJIPHUD::DrawCrosshair(float HintScale)
 	}
 
 	if (GM->GetHandRevealTimeLeft() > 0.f || GM->GetJokerRevealTimeLeft() > 0.f) { return; }
-	if (Ch && (Ch->IsDigging() || Ch->GetAimedMachine() || Ch->IsAimingTray() || Ch->IsBuildSelected())) { return; }
+	if (Ch && Ch->IsBuildSelected() && !Ch->IsConveyorChaining() && !Ch->GetMovingMachine()
+		&& Ch->GetAimedScreen() >= 0)
+	{
+		Label(Controls(GM, JIP_TR("Tap [LMB] to inspect", "[LMB] 短押しで拡大")), CX, CY - 90.f * S, HudGold, GEngine->GetMediumFont(), 1.f, 1);
+	}
+	if (!Ch || Ch->IsDigging() || Ch->IsBuildSelected()) { return; }
+	// 装置の案内と重なるときは札・拡大の操作を照準の上へ。
+	if (Ch->GetAimedMachine() || Ch->IsAimingTray()) { HintY = CY - (HintY - CY) - 62.f * HintScale; }
 	TGuardValue<float> AimScale(S, HintScale);
-	if (bAim && GM->GetField())
+	if (bAim && GM->GetField() && Ch->GetAimedScreen() < 0)
 	{
 		const jip::Card* C = GM->GetField()->GetLiveCardData(Ch->GetAimedCard());
 		if (C)
@@ -1213,21 +1497,21 @@ void AJIPHUD::DrawCrosshair(float HintScale)
 			const FString Name = C->FaceUp ? CardName(*C) : JIP_TR("Face down", "裏向き");
 			Label(Name, CX, HintY, FLinearColor::White, GEngine->GetMediumFont(), 1.f, 1);
 			const int32 Slot = Ch->GetHotbarSlot();
-			const TCHAR* Rmb = Slot == AJIPCharacter::SlotThrow ? JIP_TR("    [RMB] Throw", "    [右クリック] 投げる")
-				: Slot == AJIPCharacter::SlotBlower ? JIP_TR("    [RMB] Blow", "    [右クリック] 吹き飛ばす")
-				: Slot == AJIPCharacter::SlotVacuum ? JIP_TR("    [RMB] Vacuum", "    [右クリック] 吸い込む") : TEXT("");
-			Label(WithActionKey(GM, FString(JIP_TR("[LMB] Pick up    [F] Flip", "[左クリック] 拾う    [F] めくる")) + Rmb, EJIPAction::Flip, TEXT("[F]")), CX, HintY + 34.f * S, HudDim, GEngine->GetSmallFont(), 1.f, 1);
+			const TCHAR* Rmb = Slot == AJIPCharacter::SlotThrow ? JIP_TR("    [RMB] Throw", "    [RMB] 投げる")
+				: Slot == AJIPCharacter::SlotBlower ? JIP_TR("    [RMB] Blow", "    [RMB] 吹き飛ばす")
+				: Slot == AJIPCharacter::SlotVacuum ? JIP_TR("    [RMB] Vacuum", "    [RMB] 吸い込む") : TEXT("");
+			Label(Controls(GM, FString(JIP_TR("[LMB] Pick up    [F] Flip", "[LMB] 拾う    [F] めくる")) + Rmb), CX, HintY + 34.f * S, HudDim, GEngine->GetSmallFont(), 1.f, 1);
 		}
 	}
 	else if (Ch && !Ch->IsConveyorChaining() && !Ch->GetMovingMachine())
 	{
 		// ジョーカーを飾ったスロットマシンを狙っている: クリックで拡大表示できることを出す
-		const int32 Scr = GM->GetJokerScreenInView(Ch->GetViewLocation(), Ch->GetViewDirection());
+		const int32 Scr = Ch->GetAimedScreen();
 		if (Scr >= 0 && GM->GetFoundJokers().IsValidIndex(Scr))
 		{
 			const jip::JokerDef* J = jip::FindJoker(GM->GetFoundJokers()[Scr]);
 			if (J) { Label(UTF8_TO_TCHAR(J->Name), CX, HintY, RarityColor(J->Rarity), GEngine->GetMediumFont(), 1.f, 1); }
-			Label(JIP_TR("[LMB] Take a closer look", "[左クリック] 拡大して見る"), CX, HintY + 34.f * S, HudDim, GEngine->GetSmallFont(), 1.f, 1);
+			Label(Controls(GM, JIP_TR("[LMB] Take a closer look", "[LMB] 拡大して見る")), CX, HintY + 34.f * S, HudDim, GEngine->GetSmallFont(), 1.f, 1);
 		}
 	}
 }
@@ -1263,7 +1547,27 @@ void AJIPHUD::MenuChange(int32 Delta)
 // ゲーム進行側から英語で届く通知
 static FString HudToast(const FString& Message, const AJIPGameMode* GM)
 {
-	if (!jip::IsJapanese()) { return Message; }
+	if (Message == TEXT("Your hands are full. Drop cards at the Discard Tray [Q].") ||
+		Message == TEXT("Your box is full. Drop cards at the Discard Tray [Q].") || Message == TEXT("箱がいっぱい。ディスカードトレイで降ろそう [Q]"))
+	{
+		return JIP_TR("Full. Sell at the Delivery Box [Q].", "所持が満杯。納品ボックスで売ろう [Q]");
+	}
+	if (Message == TEXT("Benchmark started. Hands off - press [B] to cancel.")) { return JIP_TR("Benchmark running. Press keyboard B to cancel.", "計測中。キーボードの B で中止。"); }
+	if (Message == TEXT("Benchmark cancelled.")) { return JIP_TR("Benchmark cancelled.", "計測を中止しました。"); }
+	if (Message == TEXT("Benchmark finished. Results are in Saved/Benchmark (F3 to view).")) { return JIP_TR("Benchmark complete. Results in Saved/Benchmark. Press F3 to view.", "計測完了。結果は Saved/Benchmark に保存。F3 で表示。"); }
+	if (Message.StartsWith(TEXT("Hint: ")) || Message.StartsWith(TEXT("ヒント: ")))
+	{
+		if (Message.Contains(TEXT("Press Q")) || Message.Contains(TEXT(" Q "))) { return JIP_TR("Hint: Sell at the green Delivery Box with [Q].", "ヒント: 緑の納品ボックスで [Q] を押すと売れる。"); }
+		if (Message.Contains(TEXT("Press Tab")) || Message.Contains(TEXT("Tab で"))) { return JIP_TR("Hint: Spend chips in the skill tree [Tab].", "ヒント: [Tab] でスキルツリーを開き、チップで開放しよう。"); }
+		if (Message.Contains(TEXT("[5]"))) { return JIP_TR("Hint: [5] Build    [R] Choose machine    [RMB] Place on floor", "ヒント: [5] 建設    [R] 装置を選ぶ    [RMB] 床に置く"); }
+		if (Message.Contains(TEXT(" X ")) || Message.Contains(TEXT("X で"))) { return JIP_TR("Hint: See Jokers on the wall or in the codex [X].", "ヒント: 壁際のスロットか [X] の図鑑でジョーカーを見よう。"); }
+	}
+	if (Message == TEXT("Keep digging for chips, or press [P] to retreat.")) { return JIP_TR("Keep digging or save and exit from the pause menu.", "掘り続けるか、一時停止メニューでセーブして終了しよう。"); }
+	if (!jip::IsJapanese()) { return Message.Replace(TEXT("Discard Tray"), TEXT("Delivery Box")); }
+	for (const jip::JokerDef& Def : jip::JokerCatalog())
+	{
+		if (Message == UTF8_TO_TCHAR(Def.EffectEn)) { return UTF8_TO_TCHAR(Def.EffectJa); }
+	}
 	if (Message.Contains(TEXT("  -  Find all ")))
 	{
 		return FString::Printf(TEXT("%s　%s枚からジョーカー%d枚を探そう"), *RunName(GM->GetSetup()), *Num(GM->GetSetup().TotalCards), GM->GetJokersTotal());
@@ -1295,22 +1599,34 @@ static FString HudToast(const FString& Message, const AJIPGameMode* GM)
 	}
 	if (Message == TEXT("Walk up to the Discard Tray to drop your cards.")) { return TEXT("納品ボックスに近づこう"); }
 	if (Message == TEXT("You're not carrying any cards.")) { return TEXT("納品できるカードがない"); }
-	if (Message == TEXT("Your hands are full. Drop cards at the Discard Tray [Q].")) { return TEXT("満杯 — 納品ボックスで売ろう"); }
 	if (Message == TEXT("Custom card count or seed: this run is unranked.") || Message == TEXT("This run is now unranked.")) { return TEXT("ランキング対象外"); }
 	if (Message == TEXT("Lucky Seven! +$5")) { return TEXT("ラッキーセブン! +$5"); }
-	if (Message == TEXT("Keep digging for chips, or press [P] to retreat.")) { return TEXT("掘り続けるか、一時停止メニューから戻ろう"); }
 	if (Message == TEXT("JOKER?! ...it's an advertising card.")) { return TEXT("ジョーカー?! …広告カードだ。"); }
 	if (Message == TEXT("JOKER?! ...it's the rules card. Nice try.")) { return TEXT("ジョーカー?! …惜しい、ルール説明だ。"); }
 	if (Message == TEXT("JOKER?! ...a bridge score card. Whatever that means.")) { return TEXT("ジョーカー?! …ブリッジの得点表だ。"); }
-	return Message;
+	return Message.Replace(TEXT("ディスカードトレイ"), TEXT("納品ボックス")).Replace(TEXT("ブロワー"), TEXT("ブロアー"));
+}
+
+void AJIPHUD::DrawSaveNotices(AJIPGameMode* GM, float Dt)
+{
+	float Y = 12.f * S;
+	for (FJIPToast& Notice : GM->GetSaveNotices())
+	{
+		if (Notice.Text.IsEmpty() || Notice.TimeLeft <= 0.f) { continue; }
+		const float W = Canvas->ClipX;
+		Box(W * 0.02f, Y, W * 0.96f, 36.f * S, FLinearColor(0.f, 0.f, 0.f, 0.92f));
+		Label(Notice.Text, W * 0.5f, Y + 3.f * S, Notice.Color, GEngine->GetMediumFont(), 1.4f, 1, W * 0.94f, 28.f * S);
+		Y += 38.f * S;
+		if (FApp::HasFocus()) { Notice.TimeLeft -= Dt; }
+	}
 }
 
 void AJIPHUD::DrawToasts(float Desired)
 {
 	const AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
 	const bool bReveal = GM->GetHandRevealTimeLeft() > 0.f || GM->GetJokerRevealTimeLeft() > 0.f;
-	float Y = Canvas->ClipY * (bReveal ? 0.105f : 0.2f);
-	const float Limit = bReveal ? Canvas->ClipY * 0.4f - 204.f * S : Canvas->ClipY * 0.45f;
+	float Y = Canvas->ClipY * (bReveal ? 0.105f : 0.16f);
+	const float Limit = Canvas->ClipY * 0.4f - (bReveal ? 204.f : 40.f) * S;
 	float RowsHeight = 0.f;
 	for (const FJIPToast& Row : GM->GetToasts()) { RowsHeight += Row.bBig ? 40.f : 32.f; }
 	const float Fit = (Limit - Y) / FMath::Max(1.f, RowsHeight);
@@ -1321,8 +1637,26 @@ void AJIPHUD::DrawToasts(float Desired)
 		C.A = FMath::Clamp(T.TimeLeft / 0.6f, 0.f, 1.f);
 		const float Step = (T.bBig ? 40.f : 32.f) * S;
 		if (bReveal && Y + Step > Limit) { break; }
-		Label(HudToast(T.Text, GM), NoticeX, Y, C, T.bBig ? GEngine->GetLargeFont() : GEngine->GetMediumFont(), T.bBig ? 1.2f : 1.1f, 1, NoticeWidth, Step - 5.f * S);
-		Y += Step;
+		UFont* Face = T.bBig ? GEngine->GetLargeFont() : GEngine->GetMediumFont();
+		const float Scale = T.bBig ? 1.2f : 1.1f;
+		const FString Msg = Controls(GM, HudToast(T.Text, GM));
+		// 通知が少ないときは長い文を折り返し、極端な縮小を避ける
+		if (GM->GetToasts().Num() <= 2 && !bReveal)
+		{
+			const TArray<FString> Lines = WrapLines(Msg, Face, Scale, NoticeWidth);
+			const float Budget = (Limit - Canvas->ClipY * 0.16f) / GM->GetToasts().Num();
+			const float LineStep = FMath::Min(Step, Budget / FMath::Max(1, Lines.Num()));
+			for (const FString& Line : Lines)
+			{
+				Label(Line, NoticeX, Y, C, Face, Scale, 1, NoticeWidth, LineStep - 4.f * S, false);
+				Y += LineStep;
+			}
+		}
+		else
+		{
+			Label(Msg, NoticeX, Y, C, Face, Scale, 1, NoticeWidth, Step - 5.f * S, false);
+			Y += Step;
+		}
 	}
 	const FString Bench = GM->GetBenchStatus();
 	if (!Bench.IsEmpty())
@@ -1334,6 +1668,10 @@ void AJIPHUD::DrawToasts(float Desired)
 void AJIPHUD::DrawSeer()
 {
 	const AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
+	if (GM->GetHandRevealTimeLeft() > 0.f || GM->GetJokerRevealTimeLeft() > 0.f) { return; }
+	// 目印は対象を追い、文字は通知と照準の間にまとめる
+	const float CaptionY = Canvas->ClipY * 0.4f - 34.f * S;
+	const float CellW = NoticeWidth / 3.f;
 #if JIP_DEBUG_TOOLS
 	// テスト用の目印 (F10): いちばん近いジョーカーに、金色の光の柱と距離を出す
 	{
@@ -1346,9 +1684,9 @@ void AJIPHUD::DrawSeer()
 			if (bFront)
 			{
 				const FVector Scr = Project(BT, false);
-				const float BX = FMath::Clamp(static_cast<float>(Scr.X), 30.f * S, Canvas->ClipX - 30.f * S);
-				const float BY = FMath::Clamp(static_cast<float>(Scr.Y), 30.f * S, Canvas->ClipY - 30.f * S);
-				const float Pu = 0.6f + 0.4f * FMath::Sin(GetWorld()->GetTimeSeconds() * 6.f);
+				const float BX = FMath::Clamp(static_cast<float>(Scr.X), 126.f * S, Canvas->ClipX - 126.f * S);
+				const float BY = FMath::Clamp(static_cast<float>(Scr.Y), 30.f * S, Canvas->ClipY - 90.f * S);
+				const float Pu = bReduceFlashing ? 0.85f : 0.6f + 0.4f * FMath::Sin(GetWorld()->GetTimeSeconds() * 6.f);
 				for (int32 K = 0; K < 3; ++K)
 				{
 					const float Wd = (40.f - 12.f * K) * S;
@@ -1357,7 +1695,7 @@ void AJIPHUD::DrawSeer()
 				Frame(BX - 24.f * S, BY - 24.f * S, 48.f * S, 48.f * S, FLinearColor(1.f, 0.9f, 0.4f, Pu), 4.f);
 				float Dm = 0.f;
 				if (BPC && BPC->GetPawn()) { Dm = static_cast<float>(FVector::Dist(BT, BPC->GetPawn()->GetActorLocation())) / 100.f; }
-				Label(FString::Printf(TEXT("%s  %.0fm"), JIP_TR("JOKER", "ジョーカー"), Dm), BX, BY + 30.f * S, FLinearColor(1.f, 0.9f, 0.4f), GEngine->GetMediumFont(), 1.4f, 1);
+				Label(FString::Printf(TEXT("%s  %.0fm"), JIP_TR("JOKER", "ジョーカー"), Dm), NoticeX - CellW, CaptionY, FLinearColor(1.f, 0.9f, 0.4f), GEngine->GetMediumFont(), 1.4f, 1, CellW - 14.f * S, 27.f * S);
 			}
 		}
 	}
@@ -1373,17 +1711,17 @@ void AJIPHUD::DrawSeer()
 			FVector Scr = Project(GT, false);
 			const bool bBehind = FVector::DotProduct(GT - CamLoc, CamDir) <= 0.0;
 			if (bBehind) { Scr.X = Canvas->ClipX - Scr.X; Scr.Y = Canvas->ClipY - 40.f * S; }   // 後ろにあるときは、画面の下の端へ
-			const float M = 60.f * S;
+			const float M = 100.f * S;
 			const float GX = FMath::Clamp(static_cast<float>(Scr.X), M, Canvas->ClipX - M);
-			const float GY = FMath::Clamp(static_cast<float>(Scr.Y), M, Canvas->ClipY - M * 2.f);
-			const float Pu = 0.6f + 0.4f * FMath::Sin(GetWorld()->GetTimeSeconds() * 6.f);
+			const float GY = FMath::Clamp(static_cast<float>(Scr.Y), M, Canvas->ClipY - M * 2.5f);
+			const float Pu = bReduceFlashing ? 0.85f : 0.6f + 0.4f * FMath::Sin(GetWorld()->GetTimeSeconds() * 6.f);
 			const float R = (18.f + 6.f * Pu) * S;
 			HudLine(GX, GY - R, GX + R, GY, FLinearColor(1.f, 0.85f, 0.3f, Pu), 3.f * S);
 			HudLine(GX + R, GY, GX, GY + R, FLinearColor(1.f, 0.85f, 0.3f, Pu), 3.f * S);
 			HudLine(GX, GY + R, GX - R, GY, FLinearColor(1.f, 0.85f, 0.3f, Pu), 3.f * S);
 			HudLine(GX - R, GY, GX, GY - R, FLinearColor(1.f, 0.85f, 0.3f, Pu), 3.f * S);
 			const float Dm = GPC->GetPawn() ? static_cast<float>(FVector::Dist(GT, GPC->GetPawn()->GetActorLocation())) / 100.f : 0.f;
-			Label(FString::Printf(TEXT("%s  %.0fm"), JIP_TR("JOKER", "ジョーカー"), Dm), GX, GY + R + 6.f * S, FLinearColor(1.f, 0.85f, 0.3f), GEngine->GetMediumFont(), 1.1f, 1);
+			Label(FString::Printf(TEXT("%s  %.0fm"), JIP_TR("JOKER", "ジョーカー"), Dm), NoticeX, CaptionY, FLinearColor(1.f, 0.85f, 0.3f), GEngine->GetMediumFont(), 1.1f, 1, CellW - 14.f * S, 27.f * S);
 		}
 	}
 	FVector Target;
@@ -1399,10 +1737,10 @@ void AJIPHUD::DrawSeer()
 	}
 	const FVector Screen = Project(Target, false);
 	const float X = FMath::Clamp(static_cast<float>(Screen.X), 30.f * S, Canvas->ClipX - 30.f * S);
-	const float Y = FMath::Clamp(static_cast<float>(Screen.Y), 30.f * S, Canvas->ClipY - 30.f * S);
-	const float Pulse = 0.6f + 0.4f * FMath::Sin(GetWorld()->GetTimeSeconds() * 8.f);
+	const float Y = FMath::Clamp(static_cast<float>(Screen.Y), 30.f * S, Canvas->ClipY - 70.f * S);
+	const float Pulse = bReduceFlashing ? 0.85f : 0.6f + 0.4f * FMath::Sin(GetWorld()->GetTimeSeconds() * 8.f);
 	Frame(X - 14.f * S, Y - 14.f * S, 28.f * S, 28.f * S, FLinearColor(0.9f, 0.5f, 1.f, Pulse), 3.f);
-	Label(FString::Printf(TEXT("The Seer  %.0fs"), GM->GetSeerTimeLeft()), X, Y + 18.f * S, FLinearColor(0.9f, 0.5f, 1.f), GEngine->GetSmallFont(), 1.f, 1);
+	Label(FString::Printf(TEXT("The Seer  %.0fs"), GM->GetSeerTimeLeft()), NoticeX + CellW, CaptionY, FLinearColor(0.9f, 0.5f, 1.f), GEngine->GetSmallFont(), 1.f, 1, CellW - 14.f * S, 27.f * S);
 }
 
 // ---- ジョーカーの拡大表示 (スロットマシンの画面をクリック) ----
@@ -1426,11 +1764,11 @@ void AJIPHUD::DrawJokerInspect()
 	// ---- 日本語名・ひとこと ----
 	static const TCHAR* NameJa[10] = { TEXT("ランナー"), TEXT("モグラ"), TEXT("ためこみ屋"), TEXT("マジシャン"), TEXT("ケチ"), TEXT("ギャンブラー"), TEXT("梱包屋"), TEXT("現場監督"), TEXT("予言者"), TEXT("ディーラー") };
 	static const TCHAR* FlavorEn[10] = {
-		TEXT("Never stops. Never looks back at the pile."), TEXT("Dig first. Ask questions never."),
+		TEXT("Never stops. Never looks back at the pile."), TEXT("Dig first. Ask questions later."),
 		TEXT("One more pocket. There is always one more pocket."), TEXT("Pick a card. Any card. ...Yes, that one's mine too."),
 		TEXT("Every chip counts. Especially the ones that aren't yours."), TEXT("The house always wins. The house is nervous tonight."),
 		TEXT("52 cards, one band, zero regrets."), TEXT("Safety first. Production second. Jokes third."),
-		TEXT("It already knows which card you'll pick. It is patient."), TEXT("Whatever that means.") };
+		TEXT("I know your next card. Don't rush me."), TEXT("Whatever that means.") };
 	static const TCHAR* FlavorJa[10] = {
 		TEXT("止まらない。山なんて、振り返らない。"), TEXT("まず掘れ。話はそれからだ。"),
 		TEXT("ポケットはあと一つ。いつだって、あと一つ。"), TEXT("好きなカードを1枚。…それも、私のだ。"),
@@ -1510,44 +1848,45 @@ void AJIPHUD::DrawJokerInspect()
 
 	// ---- 右: 説明 (下から順にふわっと出る) ----
 	const float TX = W * 0.58f;
-	const float TW = W * 0.36f;
+	const float TW = W * 0.38f;
 	auto Rise = [&](float) { return 1.f; };
 	{
 		const float A = Rise(0.05f);
-		Label(FString::Printf(TEXT("%s  No.%02d"), JIP_TR("JOKER", "ジョーカー"), J->Id), TX, H * 0.17f + (1.f - A) * 20.f * S, FLinearColor(Rc.R, Rc.G, Rc.B, A), Mid, 1.7f);
+		Label(FString::Printf(TEXT("%s  No.%02d"), JIP_TR("JOKER", "ジョーカー"), J->Id), TX, H * 0.17f, FLinearColor(Rc.R, Rc.G, Rc.B, A), Mid, 1.7f, 0, TW, H * 0.04f);
 		Box(TX, H * 0.215f, TW * A, 3.f * S, FLinearColor(Rc.R, Rc.G, Rc.B, 0.9f));
 	}
 	{
 		const float A = Rise(0.12f);
-		Label(UTF8_TO_TCHAR(J->Name), TX, H * 0.225f + (1.f - A) * 20.f * S, FLinearColor(1.f, 1.f, 1.f, A), Crisp, 3.4f);
-		Label(jip::IsJapanese() ? NameJa[Ji] : UTF8_TO_TCHAR(jip::RarityName(J->Rarity)), TX, H * 0.335f + (1.f - A) * 20.f * S, FLinearColor(Rc.R, Rc.G, Rc.B, A), Mid, 2.2f);
+		Label(UTF8_TO_TCHAR(J->Name), TX, H * 0.225f, FLinearColor(1.f, 1.f, 1.f, A), Crisp, 3.4f, 0, TW, H * 0.10f);
+		if (jip::IsJapanese()) { Label(NameJa[Ji], TX, H * 0.335f, FLinearColor(Rc.R, Rc.G, Rc.B, A), Mid, 2.2f, 0, TW, H * 0.06f); }
 	}
 	{
 		const float A = Rise(0.2f);
 		FString Stars;
 		for (int32 K = 0; K <= Ri; ++K) { Stars += TEXT("\u2605 "); }
-		Label(Stars, TX, H * 0.4f, FLinearColor(1.f, 0.82f, 0.3f, A), Mid, 2.0f);
+		Label(Stars, TX, H * 0.4f, FLinearColor(1.f, 0.82f, 0.3f, A), Mid, 2.0f, 0, 210.f * S, H * 0.06f);
 		Label(HudRarity(J->Rarity), TX + 220.f * S, H * 0.405f, FLinearColor(Rc.R, Rc.G, Rc.B, A), Mid, 1.6f);
 	}
 	{
 		const float A = Rise(0.3f);
 		Box(TX, H * 0.455f, TW, 2.f * S, FLinearColor(1.f, 1.f, 1.f, 0.18f * A));
-		Label(JIP_TR("EFFECT", "効果"), TX, H * 0.47f, FLinearColor(0.7f, 0.7f, 0.75f, A), Mid, 1.4f);
-		Label(jip::IsJapanese() ? FString(UTF8_TO_TCHAR(J->EffectJa)) : FString(UTF8_TO_TCHAR(J->EffectEn)), TX, H * 0.51f + (1.f - A) * 14.f * S, FLinearColor(1.f, 0.95f, 0.8f, A), Mid, 1.9f);
-		Label(JIP_TR("This effect lasts for the rest of the run.", "この効果は、このランのあいだ続く。"), TX, H * 0.575f, FLinearColor(0.62f, 0.62f, 0.68f, A), Mid, 1.3f);
+		Label(JIP_TR("EFFECT", "効果"), TX, H * 0.47f, FLinearColor(0.7f, 0.7f, 0.75f, A), Mid, 1.4f, 0, TW, H * 0.035f);
+		Label(jip::IsJapanese() ? FString(UTF8_TO_TCHAR(J->EffectJa)) : FString(UTF8_TO_TCHAR(J->EffectEn)), TX, H * 0.51f, FLinearColor(1.f, 0.95f, 0.8f, A), Mid, 1.9f, 0, TW, H * 0.06f);
+		Label(JIP_TR("This effect lasts for the rest of the run.", "この効果は、このランのあいだ続く。"), TX, H * 0.575f, FLinearColor(0.62f, 0.62f, 0.68f, A), Mid, 1.3f, 0, TW, H * 0.035f);
 	}
 	{
 		const float A = Rise(0.42f);
 		Box(TX, H * 0.615f, TW, 2.f * S, FLinearColor(1.f, 1.f, 1.f, 0.18f * A));
-		Label(FString::Printf(TEXT("\"%s\""), jip::IsJapanese() ? FlavorJa[Ji] : FlavorEn[Ji]), TX, H * 0.65f, FLinearColor(0.82f, 0.82f, 0.9f, A), Mid, 1.6f);
+		Label(FString::Printf(TEXT("\"%s\""), jip::IsJapanese() ? FlavorJa[Ji] : FlavorEn[Ji]), TX, H * 0.65f, FLinearColor(0.82f, 0.82f, 0.9f, A), Mid, 1.6f, 0, TW, H * 0.09f);
 	}
 	{
 		const float A = Rise(0.55f);
 		Label(jip::IsJapanese() ? FString::Printf(TEXT("%d 枚目に見つけたジョーカー  (%d / %d)"), Idx + 1, Found.Num(), GM->GetJokersTotal())
-			: FString::Printf(TEXT("Found %d of %d  (%d / %d in this run)"), Idx + 1, Found.Num(), Found.Num(), GM->GetJokersTotal()), TX, H * 0.75f, FLinearColor(0.6f, 0.9f, 0.7f, A), Mid, 1.5f);
+			: FString::Printf(TEXT("Found %d of %d  (%d / %d in this run)"), Idx + 1, Found.Num(), Found.Num(), GM->GetJokersTotal()), TX, H * 0.75f, FLinearColor(0.6f, 0.9f, 0.7f, A), Mid, 1.5f, 0, TW, H * 0.08f);
 
 	}
-	Label(Found.Num() > 1 ? JIP_TR("[A/D / wheel] Prev / Next     [Click / Esc] Close", "[A/D・ホイール] 前後のジョーカー     [クリック / Esc] 閉じる")
+	Label(UsesGamepad() ? (Found.Num() > 1 ? JIP_TR("Left/Right: previous / next    [B] Close", "左右で前後のジョーカー    [B] 閉じる") : JIP_TR("[B] Close", "[B] 閉じる"))
+		: Found.Num() > 1 ? JIP_TR("[A/D / wheel] Prev / Next     [Click / Esc] Close", "[A/D・ホイール] 前後のジョーカー     [クリック / Esc] 閉じる")
 		: JIP_TR("[Click / Esc] Close", "[クリック / Esc] 閉じる"), W * 0.5f, H - 44.f * S, HudDim, Mid, 1.3f, 1);
 }
 
@@ -1557,7 +1896,7 @@ void AJIPHUD::DrawCodex()
 	const AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
 	const UJIPSaveGame* Save = GM->GetSave();
 	UFont* Mid = GEngine->GetMediumFont();
-	const float JokerW = 900.f * S;       // ジョーカー一覧 (2列)
+	const float JokerW = 900.f * S;       // ジョーカー一覧
 	const float HandW = 720.f * S;        // ポーカー役
 	const float W = JokerW + HandW;
 	const float H = 830.f * S;
@@ -1604,7 +1943,7 @@ void AJIPHUD::DrawCodex()
 			const float Y = Y0 + 62.f * S + (K - 1) * 80.f * S;
 			const bool bMade = Cnt > 0;
 			const FLinearColor C = bMade ? (K >= 7 ? FLinearColor(1.f, 0.8f, 0.2f) : FLinearColor(0.6f, 1.f, 0.7f)) : FLinearColor(0.5f, 0.5f, 0.52f);
-			Label(jip::IsJapanese() ? HandJa[K] : UTF8_TO_TCHAR(jip::HandName(Hand)), HX + 24.f * S, Y + 12.f * S, C, Mid, 1.15f);
+			Label(jip::IsJapanese() ? HandJa[K] : UTF8_TO_TCHAR(jip::HandName(Hand)), HX + 24.f * S, Y + 12.f * S, C, Mid, 1.15f, 0, 204.f * S, 26.f * S);
 			Label(FString::Printf(TEXT("+%s"), *Money(jip::HandBonusCents(Hand))), HX + 24.f * S, Y + 40.f * S, HudDim, GEngine->GetSmallFont(), 1.0f);
 			for (int32 Cd = 0; Cd < 5; ++Cd)
 			{
@@ -1612,12 +1951,12 @@ void AJIPHUD::DrawCodex()
 				const float Tint = bMade ? 1.f : 0.45f;
 				CardTinted(Sm.Suit * 13 + Sm.Rank - 1, HX + 236.f * S + Cd * (CardW + 6.f * S), Y, CardW, FLinearColor(Tint, Tint, Tint, 1.f));
 			}
-			Label(FText::AsNumber(Cnt).ToString() + (jip::IsJapanese() ? TEXT("回") : TEXT("x")), HX + HandW - 24.f * S, Y + 20.f * S, bMade ? FLinearColor::White : HudDim, Mid, 1.35f, 2);
+			Label(FText::AsNumber(Cnt).ToString() + JIPLoc::Localize(JIP_TR("x", "回")), HX + HandW - 24.f * S, Y + 20.f * S, bMade ? FLinearColor::White : HudDim, Mid, 1.35f, 2, 184.f * S, 42.f * S);
 		}
 		const float TY = Y0 + 62.f * S + 8.f * 80.f * S;
 		Box(HX + 24.f * S, TY + 2.f * S, HandW - 48.f * S, 1.f * S, FLinearColor(1.f, 1.f, 1.f, 0.25f));
 		Label(JIP_TR("Total", "合計"), HX + 24.f * S, TY + 12.f * S, HudDim, Mid, 1.05f);
-		Label(FText::AsNumber(Total).ToString() + (jip::IsJapanese() ? TEXT("回") : TEXT("x")), HX + HandW - 24.f * S, TY + 10.f * S, HudGold, Mid, 1.35f, 2);
+		Label(FText::AsNumber(Total).ToString() + JIPLoc::Localize(JIP_TR("x", "回")), HX + HandW - 24.f * S, TY + 10.f * S, HudGold, Mid, 1.35f, 2);
 	}
 
 	int32 Row = 0;
@@ -1625,8 +1964,8 @@ void AJIPHUD::DrawCodex()
 	{
 		const bool bThisRun = GM->GetFoundJokers().Contains(J.Id);
 		const bool bSeen = bThisRun;   // 効果はランごとにリセットされるので、前のランで見つけたものは真っ黒
-		const float Y = Y0 + 62.f * S + (Row % 10) * 74.f * S;
-		const float X = X0 + 24.f * S + (Row / 10) * (JokerW * 0.5f);
+		const float Y = Y0 + 62.f * S + Row * 74.f * S;
+		const float X = X0 + 24.f * S;
 		FLinearColor C = RarityColor(J.Rarity);
 		if (!bThisRun) { C *= 0.55f; C.A = 1.f; }
 		// 小さなサンプル: 見つけたジョーカーは絵柄、まだのものは真っ黒
@@ -1643,10 +1982,10 @@ void AJIPHUD::DrawCodex()
 		const float TX = X + CW + 14.f * S;
 		const float TextY = Y + 8.f * S;
 		Label(FString::Printf(TEXT("%02d  %s"), J.Id, bSeen ? UTF8_TO_TCHAR(J.Name) : TEXT("???")), TX, TextY, C, Mid, 1.1f);
-		Label(bSeen ? (jip::IsJapanese() ? FString(UTF8_TO_TCHAR(J.EffectJa)) : FString(UTF8_TO_TCHAR(J.EffectEn))) : HudRarity(J.Rarity), TX + 36.f * S, TextY + 28.f * S, HudDim, GEngine->GetSmallFont(), 1.0f);
+		Label(bSeen ? (jip::IsJapanese() ? FString(UTF8_TO_TCHAR(J.EffectJa)) : FString(UTF8_TO_TCHAR(J.EffectEn))) : HudRarity(J.Rarity), TX + 36.f * S, TextY + 28.f * S, HudDim, Mid, 1.05f, 0, JokerW - 144.f * S, 30.f * S);
 		++Row;
 	}
-	Label(WithActionKey(GM, JIP_TR("[X] Close", "[X] 閉じる"), EJIPAction::Codex, TEXT("[X]")), X0 + W * 0.5f, Y0 + H - 30.f * S, HudDim, Mid, 1.f, 1);
+	Label(UsesGamepad() ? JIP_TR("[B] Close", "[B] 閉じる") : JIP_TR("[Esc] Close", "[Esc] 閉じる"), X0 + W * 0.5f, Y0 + H - 30.f * S, HudDim, Mid, 1.f, 1);
 }
 
 // ============================================================================
@@ -1693,7 +2032,7 @@ void AJIPHUD::UiItems(TArray<FUiItem>& Out) const
 		Add(JIP_TR("Start over", "最初から始める")); Add(JIP_TR("Cancel", "やめる"));
 		break;
 	case EUi::PauseConfirmTitle:
-		Add(JIP_TR("Save and back to title", "セーブしてタイトルへ戻る")); Add(JIP_TR("Cancel", "やめる"));
+		Add(GM->IsNoSaveRun() ? JIP_TR("Return to title", "タイトルへ戻る") : JIP_TR("Save and return to title", "セーブしてタイトルへ戻る")); Add(JIP_TR("Cancel", "やめる"));
 		break;
 	case EUi::TitleNewSize:
 		Add(JIP_TR("2,000,000 cards   Small", "200万枚   小さな山"));
@@ -1711,8 +2050,8 @@ void AJIPHUD::UiItems(TArray<FUiItem>& Out) const
 		Add(JIP_TR("Resume", "再開"));
 		Add(JIP_TR("Options", "設定"));
 		Add(JIP_TR("Crosshair", "照準の設定"));
-		Add(JIP_TR("Save and back to title", "セーブしてタイトルへ戻る"));
-		Add(JIP_TR("Save and quit game", "セーブしてゲームを終了"));
+		Add(GM->IsNoSaveRun() ? JIP_TR("Return to title", "タイトルへ戻る") : JIP_TR("Save and return to title", "セーブしてタイトルへ戻る"));
+		Add(GM->IsNoSaveRun() ? JIP_TR("Quit game", "ゲームを終了") : JIP_TR("Save and quit game", "セーブしてゲームを終了"));
 		break;
 	default: break;
 	}
@@ -1842,7 +2181,7 @@ void AJIPHUD::UiMouse(bool bPressed)
 	{
 		if (MX >= H.X && MX <= H.X + H.W && MY >= H.Y && MY <= H.Y + H.H && Items.IsValidIndex(H.Index) && Items[H.Index].bEnabled) { Hit = H.Index; break; }
 	}
-	if (!M.Equals(UiLastMouse, 0.5))
+	if (!UsesGamepad() && !M.Equals(UiLastMouse, 0.5))
 	{
 		UiLastMouse = M;
 		if (Hit >= 0 && Hit != UiSel) { UiSel = Hit; JIPAudio::Play(this, EJIPSound::UIMove, 0.35f); }
@@ -1868,7 +2207,8 @@ void AJIPHUD::DrawUiButton(int32 Index, const FString& Text, bool bEnabled, floa
 	else if (!bEnabled) { Box(X, Y, W, H, FLinearColor(0.f, 0.f, 0.f, 0.15f)); }
 	const FLinearColor C = !bEnabled ? FLinearColor(0.4f, 0.4f, 0.42f) : (bSel ? HudGold : FLinearColor::White);
 	const float TX = Align == 1 ? X + W * 0.5f : X + 24.f * S;
-	Label(Text, TX, Y + H * 0.5f - 9.f * S * Scale, C, Font, Scale, Align);
+	const bool bContinue = Ui == EUi::TitleMain && Index == 1 && bEnabled;
+	Label(Text, TX, Y + H * 0.5f - 9.f * S * Scale, C, Font, Scale, Align, bContinue ? 184.f * S : W - 48.f * S, H * 0.5f + 8.f * S * Scale);
 	UiHits.Add({ Index, X, Y, W, H });
 }
 
@@ -1881,8 +2221,8 @@ void AJIPHUD::DrawUiDialog(const FString& Title, const FString& Body)
 	Box(X, Y, W, H, FLinearColor(0.02f, 0.02f, 0.03f, 0.95f));
 	Frame(X, Y, W, H, HudGold, 2.f);
 	UFont* Mid = GEngine->GetMediumFont();
-	Label(Title, X + W * 0.5f, Y + 34.f * S, HudGold, GEngine->GetLargeFont(), 2.0f, 1);
-	Label(Body, X + W * 0.5f, Y + 112.f * S, FLinearColor::White, Mid, 1.7f, 1);
+	Label(Title, X + W * 0.5f, Y + 34.f * S, HudGold, GEngine->GetLargeFont(), 2.0f, 1, W - 48.f * S, 66.f * S);
+	Label(Body, X + W * 0.5f, Y + 112.f * S, FLinearColor::White, Mid, 1.7f, 1, W - 48.f * S, 76.f * S);
 	TArray<FUiItem> Items;
 	UiItems(Items);
 	const float BW = 400.f * S, BH = 56.f * S;
@@ -1926,8 +2266,8 @@ void AJIPHUD::DrawTitle()
 	static TWeakObjectPtr<UFont> CrispFont;
 	if (!CrispFont.IsValid()) { CrispFont = LoadObject<UFont>(nullptr, TEXT("/Engine/EngineFonts/RobotoDistanceField.RobotoDistanceField")); }
 	UFont* Crisp = CrispFont.IsValid() ? CrispFont.Get() : Big;
-	Label(TEXT("JOKER"), L, 48.f * S, FLinearColor::White, Crisp, 4.2f);
-	Label(TEXT("IN THE PACK"), L, 48.f * S + 124.f * S, FLinearColor::White, Crisp, 4.2f);
+	Label(TEXT("JOKER"), L, 48.f * S, FLinearColor::White, Crisp, 4.2f, 0, Canvas->ClipX * 0.90f, 120.f * S);
+	Label(TEXT("IN THE PACK"), L, 48.f * S + 124.f * S, FLinearColor::White, Crisp, 4.2f, 0, Canvas->ClipX * 0.90f, 120.f * S);
 	Label(TEXT("Whatever That Means"), L + 6.f * S, 48.f * S + 276.f * S, HudGold, Mid, 2.0f);
 
 	if (Ui == EUi::TitleMain)
@@ -1942,7 +2282,7 @@ void AJIPHUD::DrawTitle()
 			{
 				// つづきから: 時間・チップ・ジョーカーの数を、ボタンの右に小さく出す
 				const JIPAutoSave::FSummary& Sm = GetWorld()->GetAuthGameMode<AJIPGameMode>()->GetContinueSummary();
-				Label(FString::Printf(TEXT("%s   %s   J %d/%d"), *Clock(Sm.Elapsed), *Money(Sm.ChipsCents), Sm.Jokers, Sm.JokersTotal), L - 8.f * S + 548.f * S, Y + 26.f * S, HudDim, Mid, 1.2f, 2);
+				Label(FString::Printf(TEXT("%s   %s   J %d/%d"), *Clock(Sm.Elapsed), *Money(Sm.ChipsCents), Sm.Jokers, Sm.JokersTotal), L - 8.f * S + 548.f * S, Y + 26.f * S, HudDim, Mid, 1.2f, 2, 324.f * S, 36.f * S);
 			}
 			Y += 84.f * S;
 		}
@@ -1987,22 +2327,23 @@ void AJIPHUD::DrawRanking()
 	const float W = Canvas->ClipX;
 	const float H = Canvas->ClipY;
 	Box(0.f, 0.f, W, H, FLinearColor(0.f, 0.f, 0.f, 0.88f));
-	if (UiSel < JIPRanking::NumCats) { RankCat = UiSel; }
+	if (UiSel >= 0 && UiSel < JIPRanking::NumCats) { RankCat = UiSel; }
 	TArray<FUiItem> Items;
 	UiItems(Items);
-	Label(JIP_TR("RANKING", "ランキング"), W * 0.5f, 34.f * S, HudGold, Big, 2.6f, 1);
+	Label(JIP_TR("RANKING", "ランキング"), W * 0.5f, 34.f * S, HudGold, Big, 2.6f, 1, W * 0.9f, 78.f * S);
 
 	// 期間のタブ
 	const float TabW = 190.f * S;
-	float TX = W * 0.5f - TabW * 2.f;
+	float TX = FMath::Max(W * 0.5f - TabW * 2.f, W * 0.06f + 470.f * S);
 	for (int32 P = 0; P < JIPRanking::NumPeriods; ++P)
 	{
 		const int32 Idx = JIPRanking::NumCats + 1 + P;
 		const bool bOn = P == RankPeriod;
 		const bool bSel = UiSel == Idx;
 		Box(TX, 118.f * S, TabW - 6.f * S, 52.f * S, bOn ? FLinearColor(1.f, 0.82f, 0.35f, 0.22f) : FLinearColor(1.f, 1.f, 1.f, bSel ? 0.12f : 0.05f));
+		if (bSel) { Frame(TX, 118.f * S, TabW - 6.f * S, 52.f * S, FLinearColor::White, 2.f * S); }
 		if (bOn) { Box(TX, 168.f * S, TabW - 6.f * S, 4.f * S, HudGold); }
-		Label(Items[Idx].Label, TX + (TabW - 6.f * S) * 0.5f, 130.f * S, bOn ? HudGold : FLinearColor::White, Mid, 1.5f, 1);
+		Label(Items[Idx].Label, TX + (TabW - 6.f * S) * 0.5f, 130.f * S, bOn ? HudGold : FLinearColor::White, Mid, 1.5f, 1, TabW - 18.f * S, 34.f * S);
 		UiHits.Add({ Idx, TX, 118.f * S, TabW - 6.f * S, 52.f * S });
 		TX += TabW;
 	}
@@ -2017,8 +2358,9 @@ void AJIPHUD::DrawRanking()
 			const bool bOn = Sz == RankSize;
 			const bool bSel = UiSel == Idx;
 			Box(SX, 118.f * S, SW - 6.f * S, 52.f * S, bOn ? FLinearColor(0.5f, 0.85f, 1.f, 0.22f) : FLinearColor(1.f, 1.f, 1.f, bSel ? 0.12f : 0.05f));
+			if (bSel) { Frame(SX, 118.f * S, SW - 6.f * S, 52.f * S, FLinearColor::White, 2.f * S); }
 			if (bOn) { Box(SX, 168.f * S, SW - 6.f * S, 4.f * S, FLinearColor(0.5f, 0.85f, 1.f)); }
-			Label(Items[Idx].Label, SX + (SW - 6.f * S) * 0.5f, 130.f * S, bOn ? FLinearColor(0.6f, 0.9f, 1.f) : FLinearColor::White, Mid, 1.3f, 1);
+			Label(Items[Idx].Label, SX + (SW - 6.f * S) * 0.5f, 130.f * S, bOn ? FLinearColor(0.6f, 0.9f, 1.f) : FLinearColor::White, Mid, 1.3f, 1, SW - 18.f * S, 34.f * S);
 			UiHits.Add({ Idx, SX, 118.f * S, SW - 6.f * S, 52.f * S });
 			SX += SW;
 		}
@@ -2043,8 +2385,8 @@ void AJIPHUD::DrawRanking()
 	Label(jip::IsJapanese() ? Cat.NameJa : Cat.NameEn, RX + 24.f * S, 214.f * S, HudGold, Big, 1.7f);
 	if (!JIPSteam::IsReady())
 	{
-		Label(JIP_TR("Steam is not connected.", "Steam に接続されていません。"), RX + RW * 0.5f, 420.f * S, FLinearColor::White, Mid, 1.6f, 1);
-		Label(JIP_TR("Start Steam and launch the game from it to see the ranking.", "Steam を起動して、Steam からゲームを始めると、ランキングが表示されます。"), RX + RW * 0.5f, 470.f * S, HudDim, Mid, 1.3f, 1);
+		Label(JIP_TR("Steam is not connected.", "Steam に接続されていません。"), RX + RW * 0.5f, 420.f * S, FLinearColor::White, Mid, 1.6f, 1, RW - 40.f * S, 42.f * S);
+		Label(JIP_TR("Start Steam and launch the game from it to see the ranking.", "Steam を起動して、Steam からゲームを始めると、ランキングが表示されます。"), RX + RW * 0.5f, 470.f * S, HudDim, Mid, 1.3f, 1, RW - 40.f * S, 44.f * S);
 		return;
 	}
 	const FString Board = JIPRanking::BoardName(RankCat, RankPeriod, RankSize);
@@ -2057,8 +2399,8 @@ void AJIPHUD::DrawRanking()
 	}
 	if (V.Top.Num() == 0)
 	{
-		const TCHAR* Msg = V.bLoading || V.AgeSeconds < 0.0 ? JIP_TR("Loading...", "読み込み中...") : (V.bFailed ? JIP_TR("Could not load the ranking.", "ランキングを取得できませんでした。") : JIP_TR("No records yet. Be the first!", "まだ記録がありません。一番乗りになろう!"));
-		Label(Msg, RX + RW * 0.5f, 420.f * S, FLinearColor::White, Mid, 1.6f, 1);
+		const TCHAR* Msg = V.bFailed ? JIP_TR("Could not load the ranking.", "ランキングを取得できませんでした。") : (V.bLoading || V.AgeSeconds < 0.0 ? JIP_TR("Loading...", "読み込み中...") : JIP_TR("No records yet. Be the first!", "まだ記録がありません。一番乗りになろう!"));
+		Label(Msg, RX + RW * 0.5f, 420.f * S, FLinearColor::White, Mid, 1.6f, 1, RW - 40.f * S, 42.f * S);
 	}
 	float RY = 272.f * S;
 	for (const JIPSteam::FEntry& E : V.Top)
@@ -2066,18 +2408,20 @@ void AJIPHUD::DrawRanking()
 		if (E.bIsMe) { Box(RX + 8.f * S, RY - 4.f * S, RW - 16.f * S, 44.f * S, FLinearColor(1.f, 0.82f, 0.35f, 0.16f)); }
 		const FLinearColor C = E.bIsMe ? HudGold : FLinearColor::White;
 		Label(FString::Printf(TEXT("%d"), E.Rank), RX + 80.f * S, RY, E.Rank <= 3 ? HudGold : C, Mid, 1.5f, 2);
-		Label(E.Name, RX + 110.f * S, RY, C, Mid, 1.5f);
-		Label(JIPRanking::FormatValue(RankCat, E.Score), RX + RW - 28.f * S, RY, C, Mid, 1.5f, 2);
+		// Steam の表示名は翻訳しない
+			const FString PlayerName = E.Name.Replace(TEXT("\n"), TEXT(" ")).Replace(TEXT("\r"), TEXT(" "));
+			Label(PlayerName, RX + 110.f * S, RY, C, Mid, 1.5f, 0, RW * 0.64f - 134.f * S, 40.f * S, false);
+		Label(JIPRanking::FormatValue(RankCat, E.Score), RX + RW - 28.f * S, RY, C, Mid, 1.5f, 2, RW * 0.36f - 28.f * S, 40.f * S);
 		RY += 46.f * S;
 	}
 	if (V.bHasMine)
 	{
 		Box(RX + 8.f * S, 726.f * S, RW - 16.f * S, 2.f * S, FLinearColor(1.f, 1.f, 1.f, 0.25f));
-		Label(FString::Printf(TEXT("%d"), V.Mine.Rank), RX + 80.f * S, 740.f * S, HudGold, Mid, 1.5f, 2);
+		Label(FString::Printf(TEXT("%d"), V.Mine.Rank), RX + 80.f * S, 740.f * S, HudGold, Mid, 1.5f, 2, 72.f * S, 40.f * S);
 		Label(JIP_TR("You", "あなた"), RX + 110.f * S, 740.f * S, HudGold, Mid, 1.5f);
 		Label(JIPRanking::FormatValue(RankCat, V.Mine.Score), RX + RW - 28.f * S, 740.f * S, HudGold, Mid, 1.5f, 2);
 	}
-	Label(JIP_TR("A / D: period    W / S: category    Updates about every 5 min.", "A / D: 期間    W / S: 部門    約5分ごとに更新されます。"), W * 0.5f, H - 60.f * S, HudDim, Mid, 1.2f, 1);
+	Label(UsesGamepad() ? JIP_TR("Up/Down select   Left/Right period   [A] Apply   [B] Back", "上下 選ぶ   左右 期間   [A] 決定   [B] 戻る") : JIP_TR("A / D: period    W / S: category    Updates about every 5 min.", "A / D: 期間    W / S: 部門    約5分ごとに更新されます。"), W * 0.5f, H - 60.f * S, HudDim, Mid, 1.2f, 1);
 }
 
 void AJIPHUD::DrawLoading()
@@ -2106,19 +2450,19 @@ void AJIPHUD::DrawLoading()
 	}
 	// ヒント (読み込みのたびに1つ)
 	static const TCHAR* TipsJa[] = {
-		TEXT("まず、E か左クリックでカードを拾って、Q でディスカードトレイ（納品ボックス）に入れよう。"),
+		TEXT("[E] でカードを拾い、納品ボックスで [Q] を押して売ろう。"),
 		TEXT("ジョーカーは、手で拾うか、仕分け機から取り出すと見つかる。"),
-		TEXT("Tab でスキルツリー。チップがたまったら、使い道を選ぼう。"),
+		TEXT("[Tab] でスキルツリー。チップがたまったら、使い道を選ぼう。"),
 		TEXT("コウモリのぬいぐるみは、ジョーカーが近いと目が光る。"),
 	};
 	static const TCHAR* TipsEn[] = {
-		TEXT("Pick cards with E or left click, then press Q at the Discard Tray to sell them."),
+		TEXT("Pick up cards with [E], then press [Q] at the Delivery Box to sell them."),
 		TEXT("You find a Joker by picking it up by hand, or by taking it out of a sorter."),
-		TEXT("Press Tab for the skill tree. Spend your chips wisely."),
+		TEXT("Press [Tab] for the skill tree. Spend your chips wisely."),
 		TEXT("The bat plush glows when a Joker is close."),
 	};
 	const int32 TipIdx = GM->GetRunCounter() % 4;
-	Label(jip::IsJapanese() ? TipsJa[TipIdx] : TipsEn[TipIdx], CX, Canvas->ClipY * 0.8f, HudDim, Mid, 1.45f, 1);
+	Label(Controls(GM, jip::IsJapanese() ? TipsJa[TipIdx] : TipsEn[TipIdx]), CX, Canvas->ClipY * 0.8f, HudDim, Mid, 1.45f, 1);
 	// 進み具合
 	const float BW = 520.f * S;
 	const float P = GM->GetLoadingProgress();
@@ -2157,22 +2501,22 @@ void AJIPHUD::DrawCrosshairPanel()
 		X->bOutline ? JIP_TR("On", "オン") : JIP_TR("Off", "オフ"),
 		bDepositHand ? JIP_TR("On", "オン") : JIP_TR("Off", "オフ"),
 	};
-	const TCHAR* Names[NumMenuItems] = { TEXT("Crosshair style"), TEXT("Crosshair color"), TEXT("Opacity"), TEXT("Length"), TEXT("Thickness"), TEXT("Gap"), TEXT("Outline"), TEXT("Drop hand cards at tray") };
+	const TCHAR* Names[NumMenuItems] = { TEXT("Crosshair style"), TEXT("Crosshair color"), TEXT("Opacity"), TEXT("Length"), TEXT("Thickness"), TEXT("Gap"), TEXT("Outline"), TEXT("Sell right hand too") };
 	const TCHAR* NamesJa[NumMenuItems] = { TEXT("照準の形"), TEXT("照準の色"), TEXT("不透明度"), TEXT("長さ"), TEXT("太さ"), TEXT("間隔"), TEXT("縁取り"), TEXT("右手のカードも納品") };
 	float RY = Y + 24.f * S;
 	for (int32 I = 0; I < NumMenuItems; ++I)
 	{
 		const bool bSel = (I == MenuIndex);
 		if (bSel) { Box(PX + 12.f * S, RY - 2.f * S, PW * 0.64f, 30.f * S, FLinearColor(1.f, 0.82f, 0.35f, 0.18f)); }
-		Label(jip::IsJapanese() ? NamesJa[I] : Names[I], PX + 24.f * S, RY, bSel ? HudGold : FLinearColor::White, GEngine->GetMediumFont(), 1.1f);
-		Label(FString::Printf(TEXT("<  %s  >"), *Values[I]), PX + PW * 0.64f, RY, bSel ? HudGold : FLinearColor::White, GEngine->GetMediumFont(), 1.1f, 2);
+		Label(jip::IsJapanese() ? NamesJa[I] : Names[I], PX + 24.f * S, RY, bSel ? HudGold : FLinearColor::White, GEngine->GetMediumFont(), 1.1f, 0, 262.f * S, 32.f * S);
+		Label(FString::Printf(TEXT("<  %s  >"), *JIPLoc::Localize(Values[I])), PX + PW * 0.64f, RY, bSel ? HudGold : FLinearColor::White, GEngine->GetMediumFont(), 1.1f, 2, 190.f * S, 32.f * S);
 		RY += 40.f * S;
 	}
 	const float PrevX = PX + PW * 0.8f;
 	const float PrevY = Y + PH * 0.5f;
 	Box(PrevX - 80.f * S, PrevY - 80.f * S, 160.f * S, 160.f * S, FLinearColor(0.35f, 0.3f, 0.25f, 0.9f));
 	DrawCrosshairShape(PrevX, PrevY, *X);
-	Label(JIP_TR("[Up/Down] select   [Left/Right] change   [Esc] back", "[上下] 選ぶ   [左右] 変える   [Esc] 戻る"), CX, Y + PH + 14.f * S, HudDim, GEngine->GetMediumFont(), 1.0f, 1);
+	Label(UsesGamepad() ? JIP_TR("Up/Down select    Left/Right change    [B] Back", "上下 選ぶ    左右 変える    [B] 戻る") : JIP_TR("[Up/Down] select   [Left/Right] change   [Esc] back", "[上下] 選ぶ   [左右] 変える   [Esc] 戻る"), CX, Y + PH + 14.f * S, HudDim, GEngine->GetMediumFont(), 1.0f, 1);
 }
 
 void AJIPHUD::DrawPause()
@@ -2183,16 +2527,18 @@ void AJIPHUD::DrawPause()
 	const float CX = Canvas->ClipX * 0.5f;
 	UFont* Big = GEngine->GetLargeFont();
 	UFont* Mid = GEngine->GetMediumFont();
+	const bool bNoSave = GetWorld()->GetAuthGameMode<AJIPGameMode>()->IsNoSaveRun();
+	const TCHAR* NoSaveText = JIP_TR("This run will not be saved.", "今回はランの進行が保存されません。");
 	if (Ui == EUi::PauseConfirmTitle)
 	{
 		DrawUiDialog(JIP_TR("Back to title?", "タイトルへ戻りますか？"),
-			JIP_TR("Your progress is saved. Pick CONTINUE on the title screen to resume.", "進み具合は保存されます。タイトルの「つづきから」で再開できます。"));
+			bNoSave ? NoSaveText : JIP_TR("Your progress is saved. Pick CONTINUE on the title screen to resume.", "進み具合は保存されます。タイトルの「つづきから」で再開できます。"));
 		return;
 	}
 	if (Ui == EUi::PauseConfirmQuit)
 	{
 		DrawUiDialog(JIP_TR("Quit the game?", "ゲームを終了しますか？"),
-			JIP_TR("Your progress is saved.", "進み具合は保存されます。"));
+			bNoSave ? NoSaveText : JIP_TR("Your progress is saved.", "進み具合は保存されます。"));
 		return;
 	}
 	Label(JIP_TR("PAUSED", "一時停止"), CX, Canvas->ClipY * 0.12f, HudGold, Big, 3.f, 1);
@@ -2204,7 +2550,7 @@ void AJIPHUD::DrawPause()
 		DrawUiButton(I, Items[I].Label, Items[I].bEnabled, CX - 280.f * S, Y, 560.f * S, 68.f * S, Big, 2.0f, 1);
 		Y += 80.f * S;
 	}
-	Label(JIP_TR("[Esc] Resume", "[Esc] 再開"), CX, Y + 24.f * S, HudDim, Mid, 1.4f, 1);
+	Label(UsesGamepad() ? JIP_TR("[A] Select    [B] Resume", "[A] 決定    [B] 再開") : JIP_TR("[Esc] Resume", "[Esc] 再開"), CX, Y + 24.f * S, HudDim, Mid, 1.4f, 1);
 }
 
 // ---- リザルト ----
@@ -2245,14 +2591,14 @@ void AJIPHUD::DrawResults()
 
 	// ---- タイトル ----
 	Label(TEXT("\u2605   \u2605   \u2605"), CX, Y(30.f), Gold, Mid, 1.4f, 1);
-	Label(JIP_TR("RUN COMPLETE", "ラン完了"), CX, Y(66.f), GoldHi, Big, 3.0f, 1);
+	Label(JIP_TR("RUN COMPLETE", "ラン完了"), CX, Y(66.f), GoldHi, Big, 3.0f, 1, PW - 52.f * S, 78.f * S);
 	const int32 FoundNum = GM->GetFoundJokers().Num();
 	const int32 TotalNum = GM->GetJokersTotal();
 	Label(FoundNum >= TotalNum ? JIP_TR("All Jokers found!", "全ジョーカーを見つけた!") : JIP_TR("Run finished", "ラン終了"), CX, Y(150.f), Cream, Mid, 1.7f, 1);
 	const jip::RunSetup& Setup = GM->GetSetup();
 	Label(FString::Printf(TEXT("%s  \u30fb  %s%s  \u30fb  %s"), *RunName(Setup),
 		*FText::AsNumber(Setup.TotalCards).ToString(), JIP_TR(" cards", " 枚"), GM->IsRanked() ? JIP_TR("Ranked", "ランキング対象") : JIP_TR("Unranked", "ランキング対象外")),
-		CX, Y(190.f), Soft, Mid, 1.15f, 1);
+		CX, Y(190.f), Soft, Mid, 1.15f, 1, PW - 52.f * S, 32.f * S);
 
 	// ---- 見つけたジョーカー (10 枠。見つけたものは本物の絵柄) ----
 	{
@@ -2292,7 +2638,7 @@ void AJIPHUD::DrawResults()
 		const float HalfW = 220.f * S;
 		Box(CX - HalfW, Y(346.f), HalfW * 2.f, 1.f * S, GoldDim);
 		Label(JIP_TR("Final chips", "最終チップ"), CX, Y(356.f), Soft, Mid, 1.15f, 1);
-		Label(Money(GM->GetChipsCents()), CX, Y(384.f), GoldHi, Big, 3.4f, 1);
+		Label(Money(GM->GetChipsCents()), CX, Y(384.f), GoldHi, Big, 3.4f, 1, PW - 52.f * S, 90.f * S);
 		Box(CX - HalfW, Y(474.f), HalfW * 2.f, 1.f * S, GoldDim);
 	}
 
@@ -2308,8 +2654,8 @@ void AJIPHUD::DrawResults()
 		for (int32 I = 0; I < 3; ++I)
 		{
 			const float SX = CX + (I - 1) * 250.f * S;
-			Label(Stats[I].Label, SX, Y(492.f), Soft, Mid, 1.15f, 1);
-			Label(Stats[I].Value, SX, Y(518.f), Cream, Mid, 1.8f, 1);
+			Label(Stats[I].Label, SX, Y(492.f), Soft, Mid, 1.15f, 1, 240.f * S, 24.f * S);
+			Label(Stats[I].Value, SX, Y(518.f), Cream, Mid, 1.8f, 1, 240.f * S, 42.f * S);
 		}
 	}
 
@@ -2320,7 +2666,7 @@ void AJIPHUD::DrawResults()
 		{
 			Label(FString::Printf(TEXT("%s   %s %s     %s %s"), JIP_TR("Personal best", "自己ベスト"),
 				JIP_TR("Speed", "速さ"), R->BestSpeedSeconds >= 0.f ? *Clock(R->BestSpeedSeconds) : TEXT("--"),
-				JIP_TR("Chips", "チップ"), R->BestChipsCents >= 0 ? *Money(R->BestChipsCents) : TEXT("--")), CX, Y(566.f), Soft, Mid, 1.15f, 1);
+				JIP_TR("Chips", "チップ"), R->BestChipsCents >= 0 ? *Money(R->BestChipsCents) : TEXT("--")), CX, Y(566.f), Soft, Mid, 1.15f, 1, PW - 52.f * S, 32.f * S);
 		}
 	}
 
@@ -2330,12 +2676,12 @@ void AJIPHUD::DrawResults()
 		const float BX = CX - BW * 0.5f, BY = Y(604.f);
 		Box(BX, BY, BW, BH, FLinearColor(0.04f, 0.008f, 0.016f, 1.f));
 		Frame(BX, BY, BW, BH, Gold, 1.5f);
-		Label(JIP_TR("Stay tuned for updates!", "アップデートをお楽しみに!"), CX, BY + 8.f * S, GoldHi, Mid, 1.6f, 1);
-		Label(JIP_TR("New stages and machines are on the way.", "新しいステージと機械を準備中です。"), CX, BY + 44.f * S, Soft, Mid, 1.15f, 1);
+		Label(JIP_TR("Stay tuned for updates!", "アップデートをお楽しみに!"), CX, BY + 8.f * S, GoldHi, Mid, 1.6f, 1, BW - 18.f * S, 32.f * S);
+		Label(JIP_TR("New stages and machines are on the way.", "新しいステージと機械を準備中です。"), CX, BY + 44.f * S, Soft, Mid, 1.15f, 1, BW - 18.f * S, 26.f * S);
 	}
 
 	// ---- 操作 ----
-	Label(JIP_TR("[Enter] Back to the game", "[Enter] プレイに戻る"), CX, Y(694.f), GoldHi, Mid, 1.5f, 1);
+	Label(UsesGamepad() ? JIP_TR("[A / B] Back to the game", "[A / B] プレイに戻る") : JIP_TR("[Enter] Back to the game", "[Enter] プレイに戻る"), CX, Y(694.f), GoldHi, Mid, 1.5f, 1);
 }
 
 // ---- デバッグ (F3) とベンチマーク結果 ----
@@ -2452,14 +2798,20 @@ namespace
 void AJIPHUD::ResetTreeCursor()
 {
 	LastMouse = FVector2D(-1.0, -1.0);
+	TreeHits.Reset();
+	bTreeFlying = false;
+	TreeIntroStart = -100.0;
 	// 開いたときは、いまのミッションで開放するスキルを選んでおく
 	const AJIPGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<AJIPGameMode>() : nullptr;
+	if (GM && !GM->GetSkills().Has(jip::ESkill::Stack4)) { TreeSel = static_cast<int32>(jip::ESkill::Stack4); return; }
 	const int32 Mission = GM ? GM->GetMissionSkill() : -1;
 	if (Mission >= 0 && Mission < jip::NumSkills && GM->GetSkills().Level(static_cast<jip::ESkill>(Mission)) == 0) { TreeSel = Mission; }
 }
 
 void AJIPHUD::TreeMove(int32 DX, int32 DY)
 {
+	const AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
+	if (!GM || !GM->GetSkills().Has(jip::ESkill::Stack4)) { return; }
 	const jip::SkillDef& Cur = jip::GetSkill(static_cast<jip::ESkill>(TreeSel));
 	int32 Best = -1;
 	int32 BestScore = TNumericLimits<int32>::Max();
@@ -2516,6 +2868,7 @@ void AJIPHUD::FillDisc(float CX, float CY, float R, const FLinearColor& Col)
 
 void AJIPHUD::DrawSkillGlow(float CX, float CY, float Size, const FLinearColor& Col, float Pulse, float Flash)
 {
+	if (bReduceFlashing) { Pulse = 0.5f; Flash = 0.f; }
 	// 外から内へ、だんだん濃くなる3重の円
 	for (int32 K = 0; K < 3; ++K)
 	{
@@ -2676,7 +3029,7 @@ void AJIPHUD::DrawTree()
 	if (PlayerOwner && PlayerOwner->GetMousePosition(MX, MY))
 	{
 		const FVector2D M(MX, MY);
-		if (!M.Equals(LastMouse, 0.5))
+		if (!UsesGamepad() && !M.Equals(LastMouse, 0.5))
 		{
 			LastMouse = M;
 			const int32 Under = GetTreeSkillUnderMouse();
@@ -2689,25 +3042,25 @@ void AJIPHUD::DrawTree()
 	}
 
 	Box(0.f, 0.f, Canvas->ClipX, Canvas->ClipY, FLinearColor(0.01f, 0.01f, 0.015f, 0.9f));
-	const float L = 70.f * S;
-	Label(JIP_TR("SKILL TREE", "スキルツリー"), L, 34.f * S, HudGold, Big, 1.6f);
+	const float L = 40.f * S;
+	Label(JIP_TR("SKILL TREE", "スキルツリー"), L, 34.f * S, HudGold, Big, 1.6f, 0, Canvas->ClipX * 0.45f, 46.f * S);
 	Label(JIP_TR("Spend chips to unlock along the lines. Everything resets when the run ends.",
-		"稼いだチップで、線でつながった先へ開放していきます。ランが終わるとすべてリセットされます。"), L, 84.f * S, HudDim, Mid, 1.f);
-	Label(Money(static_cast<int64>(ShownChips)), Canvas->ClipX - L, 34.f * S, HudGold, Big, 1.6f, 2);
+		"稼いだチップで、線でつながった先へ開放していきます。ランが終わるとすべてリセットされます。"), L, 84.f * S, HudDim, Mid, 1.f, 0, Canvas->ClipX - 2.f * L - 630.f * S, 38.f * S);
+	Label(Money(static_cast<int64>(ShownChips)), Canvas->ClipX - L, 34.f * S, HudGold, Big, 1.6f, 2, Canvas->ClipX * 0.45f, 46.f * S);
 
 	// ---- 木: 行 = 系統、列 = 左から右へ開放が進む。線は「前提のスキル」から引く ----
-	const float LabelW = 150.f * S;
+	const float LabelW = 140.f * S;
 	const float GridX = L + LabelW;
 	const float GridW = Canvas->ClipX - GridX - L;
 	const float ColW = GridW / static_cast<float>(jip::NumTiers);
 	const float GridY = 132.f * S;
-	const float TipH = 150.f * S;
+	const float TipH = 168.f * S;
 	const float RowH = (Canvas->ClipY - GridY - TipH - 40.f * S) / static_cast<float>(jip::NumBranches);
 
 	TreeHits.Reset();
 #if JIP_DEBUG_TOOLS
 	// テスト用ボタン: 押すたびに $100,000 (F9 でも)。ストア用の撮影 (-JIPStoreShots) では出さない
-	if (!FParse::Param(FCommandLine::Get(), TEXT("JIPStoreShots")))
+	if (!FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPStoreShots")))
 	{
 		const float BW = 300.f * S, BH = 38.f * S;
 		const float BX = Canvas->ClipX - L - BW;
@@ -2715,20 +3068,21 @@ void AJIPHUD::DrawTree()
 		const bool bHot = GetTreeSkillUnderMouse() == -100;
 		Box(BX, BY, BW, BH, bHot ? FLinearColor(0.3f, 0.22f, 0.04f, 0.95f) : FLinearColor(0.12f, 0.09f, 0.02f, 0.9f));
 		Frame(BX, BY, BW, BH, HudGold, bHot ? 3.f : 1.5f);
-		Label(JIP_TR("[TEST] +$100,000   (F9)", "[テスト用] +$100,000   (F9)"), BX + BW * 0.5f, BY + 7.f * S, HudGold, Mid, 1.05f, 1);
+		Label(JIP_TR("[TEST] +$100,000   (F9)", "[テスト用] +$100,000   (F9)"), BX + BW * 0.5f, BY + 7.f * S, HudGold, Mid, 1.05f, 1, BW - 8.f * S, BH - 12.f * S);
 		TreeHits.Add({ -100, BX, BY, BW, BH });
-		const float BY2 = BY + BH + 8.f * S;
+		const float BX2 = BX - BW - 10.f * S, BY2 = BY;
 		const bool bHot2 = GetTreeSkillUnderMouse() == -101;
-		Box(BX, BY2, BW, BH, bHot2 ? FLinearColor(0.3f, 0.22f, 0.04f, 0.95f) : FLinearColor(0.12f, 0.09f, 0.02f, 0.9f));
-		Frame(BX, BY2, BW, BH, HudGold, bHot2 ? 3.f : 1.5f);
-		Label(JIP_TR("[TEST] Drop a Joker ahead   (F10)", "[テスト用] ジョーカーを前に出す   (F10)"), BX + BW * 0.5f, BY2 + 7.f * S, HudGold, Mid, 1.05f, 1);
-		TreeHits.Add({ -101, BX, BY2, BW, BH });
+		Box(BX2, BY2, BW, BH, bHot2 ? FLinearColor(0.3f, 0.22f, 0.04f, 0.95f) : FLinearColor(0.12f, 0.09f, 0.02f, 0.9f));
+		Frame(BX2, BY2, BW, BH, HudGold, bHot2 ? 3.f : 1.5f);
+		Label(JIP_TR("[TEST] Drop a Joker ahead   (F10)", "[テスト用] ジョーカーを前に出す   (F10)"), BX2 + BW * 0.5f, BY2 + 7.f * S, HudGold, Mid, 1.05f, 1, BW - 8.f * S, BH - 12.f * S);
+		TreeHits.Add({ -101, BX2, BY2, BW, BH });
 	}
 #endif
 
 	// 最初は「手札4枚」だけ見せる。買うと、ほかのスキルが全部見える
 	if (!Tree.Has(jip::ESkill::Stack4))
 	{
+		bTreeFlying = false;
 		const jip::ESkill Sk = jip::ESkill::Stack4;
 		const int32 Id = static_cast<int32>(Sk);
 		TreeSel = Id;
@@ -2744,19 +3098,19 @@ void AJIPHUD::DrawTree()
 			if (bOk) { DrawSkillGlow(X + 24.f * S + IS * 0.5f, Y + H * 0.5f, IS * 0.8f, BranchColors[static_cast<int32>(jip::EBranch::Self)], 0.5f + 0.5f * FMath::Sin(static_cast<float>(FPlatformTime::Seconds()) * 3.f), 0.f); }
 			DrawSkillIcon(Id, X + 24.f * S + IS * 0.5f, Y + H * 0.5f, IS * 0.8f, bOk ? FLinearColor::White : FLinearColor(0.7f, 0.6f, 0.4f));
 		}
-		Label(UTF8_TO_TCHAR(jip::SkillName(Sk)), X + 100.f * S, Y + 14.f * S, FLinearColor::White, Mid, 1.5f);
-		Label(TreePriceText(Tree.NextPrice(Sk)), X + W - 24.f * S, Y + 14.f * S, HudGold, Mid, 1.5f, 2);
-		Label(UTF8_TO_TCHAR(jip::SkillDesc(Sk)), X + 100.f * S, Y + 56.f * S, HudDim, Mid, 1.f);
+		Label(UTF8_TO_TCHAR(jip::SkillName(Sk)), X + 100.f * S, Y + 14.f * S, FLinearColor::White, Mid, 1.5f, 0, 310.f * S, 38.f * S);
+		Label(TreePriceText(Tree.NextPrice(Sk)), X + W - 24.f * S, Y + 14.f * S, HudGold, Mid, 1.5f, 2, 116.f * S, 38.f * S);
+		Label(UTF8_TO_TCHAR(jip::SkillDesc(Sk)), X + 100.f * S, Y + 56.f * S, HudDim, Mid, 1.f, 0, W - 118.f * S, 29.f * S);
 		TreeHits.Add({ Id, X, Y, W, H });
 		bTreeLonePrev = true;
 		TreeLoneRect = FVector4(X, Y, W, H);
 		Label(JIP_TR("Start here. Unlock it and the rest of the tree appears.", "まずはここから。開放すると、ほかのスキルが見えるようになります。"),
 			Canvas->ClipX * 0.5f, Y + H + 36.f * S, FLinearColor::White, Mid, 1.15f, 1);
-		Label(bOk ? JIP_TR("Click or press [Space] to unlock.", "クリックか [Space] で開放できます。")
-			: JIP_TR("Pick up cards and drop them in the Discard Tray to earn chips.", "カードを拾って、納品ボックスに入れるとチップがたまります。"),
+		Label(bOk ? (UsesGamepad() ? JIP_TR("[A] Unlock", "[A] 開放") : JIP_TR("Click or press [Space] to unlock.", "クリックか [Space] で開放できます。"))
+			: JIP_TR("Sell cards at the Delivery Box to earn chips.", "カードを拾って、納品ボックスに入れるとチップがたまります。"),
 			Canvas->ClipX * 0.5f, Y + H + 72.f * S, bOk ? HudGold : HudDim, Mid, 1.05f, 1);
-		Label(JIP_TR("[Click] / [Space] Unlock     [Tab] Close", "[クリック] / [Space] 開放     [Tab] 閉じる"),
-			Canvas->ClipX * 0.5f, Canvas->ClipY - 26.f * S, HudDim, Small, 1.1f, 1);
+		Label(UsesGamepad() ? JIP_TR("[A] Unlock    [B] Close", "[A] 開放    [B] 閉じる") : JIP_TR("[Click / Space] Unlock    [Esc] Close", "[クリック / Space] 開放    [Esc] 閉じる"),
+			Canvas->ClipX * 0.5f, Canvas->ClipY - 26.f * S, HudDim, Small, 1.2f, 1, Canvas->ClipX - 40.f * S, 23.f * S);
 		return;
 	}
 
@@ -2773,7 +3127,7 @@ void AJIPHUD::DrawTree()
 		const float RY = GridY + RowH * static_cast<float>(D.Branch);
 		FNodeRect& R = Rects[I];
 		R.X = GridX + ColW * (D.Tier - 1) + 8.f * S;
-		R.W = ColW - 56.f * S;
+		R.W = ColW - 28.f * S;
 		R.H = NodeH;
 		R.Y = RY + (RowH - TotalH) * 0.5f + (NodeH + Gap) * D.Slot;
 	}
@@ -2784,7 +3138,7 @@ void AJIPHUD::DrawTree()
 		const FLinearColor BC = BranchColors[B];
 		Box(L, RY + 3.f * S, GridX + GridW - L, RowH - 6.f * S, FLinearColor(BC.R, BC.G, BC.B, 0.035f));
 		Box(L, RY + 3.f * S, 4.f * S, RowH - 6.f * S, BC);
-		Label(UTF8_TO_TCHAR(jip::BranchName(static_cast<jip::EBranch>(B))), L + 16.f * S, RY + RowH * 0.5f - 12.f * S, BC, Mid, 1.25f);
+		Label(UTF8_TO_TCHAR(jip::BranchName(static_cast<jip::EBranch>(B))), L + 16.f * S, RY + RowH * 0.5f - 12.f * S, BC, Mid, 1.25f, 0, LabelW - 22.f * S, 29.f * S);
 	}
 
 	// 前提のスキルから、開放できるスキルへ線を引く (前提を買っていれば系統の色で明るく)
@@ -2830,15 +3184,15 @@ void AJIPHUD::DrawTree()
 	}
 	constexpr double IntroDur = 3.2;
 	const double IntroT = Now - TreeIntroStart;
-	const bool bIntro = IntroT >= 0.0 && IntroT < IntroDur;
-	const bool bFlying = bIntro && IntroT < 0.9;   // 手札4枚のカードが、木の位置へ飛んでいる間
+	const bool bIntro = !bReduceFlashing && IntroT >= 0.0 && IntroT < IntroDur;
+	bTreeFlying = bIntro && IntroT < 0.9;   // 手札4枚のカードが、木の位置へ飛んでいる間
 
 	for (int32 Id = 0; Id < jip::NumSkills; ++Id)
 	{
 		const jip::ESkill Sk = static_cast<jip::ESkill>(Id);
 		const jip::SkillDef& D = jip::GetSkill(Sk);
 		if (D.Tier < 1) { continue; }   // 廃止したスキルは描かない
-		if (bFlying && Sk == jip::ESkill::Stack4) { continue; }   // 飛んでいるあいだは、飛ぶカードのほうを描く
+		if (bTreeFlying && Sk == jip::ESkill::Stack4) { continue; }   // 飛んでいるあいだは、飛ぶカードのほうを描く
 		const FLinearColor BC = BranchColors[static_cast<int32>(D.Branch)];
 		const FNodeRect& R = Rects[Id];
 		const jip::EBuyCheck C = Tree.Check(Sk, Chips);
@@ -2870,11 +3224,14 @@ void AJIPHUD::DrawTree()
 		{
 			Right = FString::Printf(TEXT("Lv %d  %s"), Lv, *TreePriceText(Tree.NextPrice(Sk)));
 		}
-		// いまのミッションで開放するスキル: 金色に点滅させて、「ミッション」の札を付ける
+		// ミッション対象は金枠で示す
 		const bool bMissionNode = Id == GM->GetMissionSkill() && Lv == 0;
-		const float MPulse = 0.5f + 0.5f * FMath::Sin(static_cast<float>(Now) * 5.f);
+		const float MPulse = bReduceFlashing ? 0.65f : 0.5f + 0.5f * FMath::Sin(static_cast<float>(Now) * 5.f);
 		if (bMissionNode)
 		{
+			const float TagY = GridY + RowH * (static_cast<float>(D.Branch) + 0.5f) + 23.f * S;
+			Box(L + 12.f * S, TagY, LabelW - 20.f * S, 28.f * S, HudGold);
+			Label(JIP_TR("MISSION", "ミッション"), L + LabelW * 0.5f + 2.f * S, TagY + 2.f * S, FLinearColor::Black, Mid, 1.f, 1, LabelW - 24.f * S, 24.f * S);
 			for (int32 K = 3; K >= 1; --K)
 			{
 				const float G = static_cast<float>(K) * 5.f * S;
@@ -2885,19 +3242,11 @@ void AJIPHUD::DrawTree()
 		if (C == jip::EBuyCheck::Ok || C == jip::EBuyCheck::NotEnoughChips) { Box(R.X, R.Y, 6.f * S, R.H, BC); }   // 系統の色の帯
 		const bool bSel = (Id == TreeSel);
 		Frame(R.X, R.Y, R.W, R.H, bMissionNode ? FLinearColor(1.f, 0.85f, 0.35f, 0.6f + 0.4f * MPulse) : (bSel ? FLinearColor(1.f, 0.82f, 0.35f) : Edge), (bSel || bMissionNode) ? 3.5f : EdgeW);
-		if (bMissionNode)
-		{
-			const FString Tag = JIP_TR("MISSION", "ミッション");
-			float TW = 0.f, TH = 0.f;
-			GetTextSize(Tag, TW, TH, Small, 0.95f * S);
-			const float TX = R.X + R.W - TW - 14.f * S, TY = R.Y - TH - 4.f * S;
-			Box(TX - 6.f * S, TY - 1.f * S, TW + 12.f * S, TH + 3.f * S, FLinearColor(1.f, 0.8f, 0.3f, 0.95f));
-			Label(Tag, TX, TY, FLinearColor(0.08f, 0.05f, 0.f), Small, 0.95f);
-		}
+		if (bSel) { Frame(R.X + 4.f * S, R.Y + 4.f * S, R.W - 8.f * S, R.H - 8.f * S, FLinearColor::White, 1.f); }
 		const float TextScale = R.H < 34.f * S ? 0.9f : 1.05f;
 		// アイコン: 開放済みは系統の色で光る / 買えるものは白 / ほかは暗く
 		const float IconSize = FMath::Min(R.H - 12.f * S, 30.f * S);
-		const float IconCX = R.X + 14.f * S + IconSize * 0.5f;
+		const float IconCX = R.X + 9.f * S + IconSize * 0.5f;
 		const float IconCY = R.Y + R.H * 0.5f;
 		const bool bOwnedNode = Lv > 0;
 		if (bOwnedNode)
@@ -2911,8 +3260,16 @@ void AJIPHUD::DrawTree()
 		else if (C == jip::EBuyCheck::Ok) { IconColor = FLinearColor::White; }
 		else if (C == jip::EBuyCheck::NotEnoughChips) { IconColor = FLinearColor(BC.R * 0.7f, BC.G * 0.7f, BC.B * 0.7f, 1.f); }
 		DrawSkillIcon(Id, IconCX, IconCY, IconSize * 0.8f, IconColor);
-		Label(UTF8_TO_TCHAR(jip::SkillName(Sk)), R.X + 14.f * S + IconSize + 10.f * S, R.Y + R.H * 0.5f - 10.f * S * TextScale, Text, Mid, TextScale);
-		Label(Right, R.X + R.W - 12.f * S, R.Y + R.H * 0.5f - 10.f * S * TextScale, PriceColor, Mid, TextScale, 2);
+		const float NameX = R.X + IconSize + 16.f * S;
+		const float Available = R.W - IconSize - 34.f * S;
+		float PriceW = 0.f, PriceH = 0.f;
+		GetTextSize(JIPLoc::Localize(Right), PriceW, PriceH, Mid, TextScale * S);
+		PriceW = FMath::Min(PriceW + 2.f * S, Available * 0.49f);
+		const float TextY = R.Y + R.H * 0.5f - 10.f * S * TextScale;
+		const FString Name = Sk == jip::ESkill::BatPlush ? FString(JIP_TR("Bat plush", "コウモリ")) :
+			FString(UTF8_TO_TCHAR(jip::SkillName(Sk))).Replace(TEXT("ブロワー"), TEXT("ブロアー"));
+		Label(Name, NameX, TextY, Text, Mid, TextScale, 0, Available - PriceW, R.H - 16.f * S);
+		Label(Right, R.X + R.W - 10.f * S, TextY, PriceColor, Mid, TextScale, 2, PriceW, R.H - 16.f * S);
 		TreeHits.Add({ Id, R.X, R.Y, R.W, R.H });
 	}
 
@@ -2925,15 +3282,71 @@ void AJIPHUD::DrawTree()
 		const FLinearColor BC = BranchColors[static_cast<int32>(D.Branch)];
 		Box(L, TY, Canvas->ClipX - L * 2.f, TipH, FLinearColor(0.f, 0.f, 0.f, 0.6f));
 		Frame(L, TY, Canvas->ClipX - L * 2.f, TipH, BC, 1.f);
-		Label(UTF8_TO_TCHAR(jip::SkillName(Sk)), L + 20.f * S, TY + 14.f * S, BC, Big, 1.1f);
-		Label(jip::IsJapanese()
-			? FString::Printf(TEXT("%s"), UTF8_TO_TCHAR(jip::BranchName(D.Branch)))
-			: FString::Printf(TEXT("%s"), UTF8_TO_TCHAR(jip::BranchName(D.Branch))), Canvas->ClipX - L - 20.f * S, TY + 20.f * S, HudDim, Mid, 1.f, 2);
-		Label(UTF8_TO_TCHAR(jip::SkillDesc(Sk)), L + 20.f * S, TY + 58.f * S, FLinearColor::White, Mid, 1.15f, 0, Canvas->ClipX - 2.f * L - 40.f * S);
+		const float DetailW = Canvas->ClipX - 2.f * L - 180.f * S;
+		const FString Name = FString(UTF8_TO_TCHAR(jip::SkillName(Sk))).Replace(TEXT("ブロワー"), TEXT("ブロアー"));
+		Label(Name, L + 20.f * S, TY + 10.f * S, BC, Big, 1.1f, 0, DetailW * 0.6f, 34.f * S);
+		const FString Branch = UTF8_TO_TCHAR(jip::BranchName(D.Branch));
+		const FString Caption = TreeSel == GM->GetMissionSkill() ? FString(JIP_TR("MISSION", "ミッション")) : Branch;
+		Label(Caption, L + 20.f * S + DetailW, TY + 15.f * S, HudGold, Mid, 1.f, 2, DetailW * 0.38f, 28.f * S);
+		FString Desc = UTF8_TO_TCHAR(jip::SkillDesc(Sk));
+		switch (Sk)
+		{
+		case jip::ESkill::ConveyorSpeed:
+		{
+			const float CurrentRate = jip::BeltFeed::CardsPerSecond(Tree.Level(Sk), GM->GetBuffs().MachineSpeed);
+			const float MaxRate = jip::BeltFeed::CardsPerSecond(D.MaxLevel, GM->GetBuffs().MachineSpeed);
+			Desc = jip::IsJapanese() ? FString::Printf(TEXT("通常札の搬出速度は現在約%.1f枚/秒、最大Lv%dで約%.1f枚/秒。"), CurrentRate, D.MaxLevel, MaxRate)
+				: FString::Printf(TEXT("Loose cards leave the machine at about %.1f cards/s now, rising to %.1f cards/s at max level (%d)."), CurrentRate, MaxRate, D.MaxLevel);
+			break;
+		}
+		case jip::ESkill::SorterSpeed:
+		{
+			const float CurrentRate = jip::SorterCardsPerSec(Tree.Level(Sk)) * GM->GetBuffs().MachineSpeed;
+			const float MaxRate = jip::SorterCardsPerSec(D.MaxLevel) * GM->GetBuffs().MachineSpeed;
+			Desc = jip::IsJapanese() ? FString::Printf(TEXT("仕分け機3種の速度は電力が十分なら現在%.1f枚/秒、最大Lv%dで%.1f枚/秒。"), CurrentRate, D.MaxLevel, MaxRate)
+				: FString::Printf(TEXT("At full power, all three sorters process %.1f cards/s now and %.1f cards/s at max level (%d)."), CurrentRate, MaxRate, D.MaxLevel);
+			break;
+		}
+		case jip::ESkill::SortBander:
+			Desc = jip::IsJapanese()
+				? FString::Printf(TEXT("バラ52枚で帯付き1束。傷物の基本額はバラで$5.20、帯付きで$7.80。消費8kW。基本速度は毎秒%.0f枚、仕分け速度Lv2で毎秒%.0f枚。処理が遅いと売上が下がることもある。"), jip::SorterCardsPerSec(0), jip::SorterCardsPerSec(2))
+				: FString::Printf(TEXT("Bands any 52 loose cards. Worn cards: $5.20 loose, $7.80 banded before bonuses. 8 kW. Base speed %.0f cards/s (%.0f at Sorting Speed Lv 2). A slow sorter can limit sales."), jip::SorterCardsPerSec(0), jip::SorterCardsPerSec(2));
+			break;
+		case jip::ESkill::BoxPacker:
+			Desc = JIP_TR("Packs 52 loose cards into a box. Sells for 1.8 times the mixed set price. The banding bonus does not stack.", "バラ52枚を箱詰めして払い出す。買取額は混在セットの1.8倍。帯掛けの倍率は重ならない。");
+			break;
+		case jip::ESkill::Sorter:
+			Desc = JIP_TR("Sorts cards from IN to OUT. When the beacon lights up, approach the center and press [Q] to retrieve a Joker.", "IN から OUT へカードを仕分ける。回転灯が光ったら本体に近づき、[Q] でジョーカーを取り出そう。");
+			break;
+		case jip::ESkill::LeafBlower:
+			Desc = JIP_TR("Select the blower with [2]. Hold [RMB] to dig. Power and range increase with each level (max Lv 5).", "[2] でブロアーを選び、[RMB] 長押しで山を掘る。レベルごとに強さと範囲が増す（最大Lv5）。");
+			break;
+		case jip::ESkill::Vacuum:
+			Desc = JIP_TR("Select the vacuum with [4]. Hold [RMB] to add cards directly to your inventory. Jokers cannot be vacuumed.", "[4] で掃除機を選び、[RMB] 長押しで吸い込む。カードは所持に入る。ジョーカーは吸えない。");
+			break;
+		case jip::ESkill::BatPlush:
+			Desc = JIP_TR("Select the bat plush with [3]. Its eyes glow within 1 m of a Joker.", "[3] でコウモリのぬいぐるみを選ぶ。1m以内にジョーカーがあると目が光る。");
+			break;
+		case jip::ESkill::CollectorRange:
+			Desc = JIP_TR("Collector radius starts at 1.2 m. Each level adds 0.3 m, up to 2.7 m.", "回収半径は初期1.2m。レベルごとに0.3m広がり、最大2.7m。");
+			break;
+		default:
+			Desc.ReplaceInline(TEXT("Discard Tray"), TEXT("Delivery Box"));
+			Desc.ReplaceInline(TEXT("ブロワー"), TEXT("ブロアー"));
+			Desc.ReplaceInline(TEXT("トレイの買い取り額"), TEXT("納品ボックスの買取額"));
+			break;
+		}
+		const TArray<FString> Lines = WrapLines(Controls(GM, Desc), Mid, 1.15f, DetailW);
+		const float LineH = FMath::Min(29.f, 78.f / FMath::Max(1, Lines.Num())) * S;
+		for (int32 I = 0; I < Lines.Num(); ++I)
+		{
+			Label(Lines[I], L + 20.f * S, TY + 47.f * S + I * LineH, FLinearColor::White, Mid, 1.15f, 0, DetailW, LineH - S, false);
+		}
 		FString Status = UTF8_TO_TCHAR(jip::BuyCheckText(C));
+		if (UsesGamepad() && C == jip::EBuyCheck::Ok) { Status = JIP_TR("[A] Unlock", "[A] 開放"); }
 		if (C == jip::EBuyCheck::NeedRequirement && D.Requires != jip::ESkill::None)
 		{
-			const FString Req = UTF8_TO_TCHAR(jip::SkillName(D.Requires));
+			const FString Req = FString(UTF8_TO_TCHAR(jip::SkillName(D.Requires))).Replace(TEXT("ブロワー"), TEXT("ブロアー"));
 			if (D.RequiresLevel > 1)
 			{
 				Status = jip::IsJapanese() ? FString::Printf(TEXT("先に「%s」を Lv%d にする必要があります"), *Req, D.RequiresLevel) : FString::Printf(TEXT("Needs %s at Lv %d first"), *Req, D.RequiresLevel);
@@ -2945,7 +3358,7 @@ void AJIPHUD::DrawTree()
 			Status = FString::Printf(TEXT("%s   -   %s"), *TreePriceText(Tree.NextPrice(Sk)), *Status);
 		}
 		const FLinearColor SC = C == jip::EBuyCheck::Ok ? HudGold : (C == jip::EBuyCheck::Owned || C == jip::EBuyCheck::MaxLevel ? BC : FLinearColor(1.f, 0.6f, 0.45f));
-		Label(Status, L + 20.f * S, TY + 96.f * S, SC, Mid, 1.1f);
+		Label(Status, L + 20.f * S, TY + 129.f * S, SC, Mid, 1.1f, 0, DetailW, 30.f * S);
 		// 右端に大きなアイコン
 		{
 			const float IS = 84.f * S;
@@ -2960,9 +3373,9 @@ void AJIPHUD::DrawTree()
 			DrawSkillIcon(static_cast<int32>(Sk), ICX, ICY, IS * 0.8f, Ic);
 		}
 	}
-	Label(JIP_TR("[Click] / [Space] Unlock     [WASD / Arrows] Move     [Tab] Close     [X] Jokers",
-		"[クリック] / [Space] 開放     [WASD / 矢印] 移動     [Tab] 閉じる     [X] ジョーカー図鑑"),
-		Canvas->ClipX * 0.5f, Canvas->ClipY - 26.f * S, HudDim, Small, 1.1f, 1);
+	Label(UsesGamepad() ? JIP_TR("[A] Unlock    D-pad Move    [B] Close    [Y] Joker codex", "[A] 開放    十字キー 移動    [B] 閉じる    [Y] ジョーカー図鑑")
+		: JIP_TR("[Click / Space] Unlock    [WASD / Arrows] Move    [Esc] Close", "[クリック / Space] 開放    [WASD / 矢印] 移動    [Esc] 閉じる"),
+		Canvas->ClipX * 0.5f, Canvas->ClipY - 26.f * S, HudDim, Small, 1.2f, 1, Canvas->ClipX - 40.f * S, 23.f * S);
 
 	// ---- 開放の演出 (映画のように): 黒帯が出て、カードが木の位置へ飛び、ツリーが左から広がる ----
 	if (bIntro)
@@ -2985,7 +3398,7 @@ void AJIPHUD::DrawTree()
 			Box(WipeX - 10.f * S, GridY - 14.f * S, 20.f * S, Ht - GridY + 14.f * S, FLinearColor(1.f, 0.85f, 0.4f, 0.18f));
 		}
 		// 飛ぶカード: 画面中央の大きなカードが、木の「本人」の列の位置へ縮みながら移動する
-		if (bFlying)
+		if (bTreeFlying)
 		{
 			const FNodeRect& R = Rects[static_cast<int32>(jip::ESkill::Stack4)];
 			const float F = Ease3(T / 0.9f);
@@ -3036,6 +3449,10 @@ void AJIPHUD::OptionsApplied(int32 ItemIndex)
 	const JIPOptions::FItem& It = JIPOptions::Items()[ItemIndex];
 	if (It.bDisplay) { GM->GetOptions().bDisplayCustomized = true; }
 	GM->ApplyOptions(It.bDisplay);
+	if (It.Tab == JIPOptions::TabGameplay && !GM->GetOptions().bScreenShake)
+	{
+		if (AJIPCharacter* Ch = Cast<AJIPCharacter>(GetOwningPawn())) { Ch->ResetToolMotion(); }
+	}
 }
 
 void AJIPHUD::OptionsMove(int32 Delta)
@@ -3075,14 +3492,37 @@ void AJIPHUD::OptionsActivate()
 	if (Rows.IsValidIndex(OptSel) && JIPOptions::Items()[Rows[OptSel]].Kind == JIPOptions::EKind::Key)
 	{
 		OptCaptureItem = Rows[OptSel];
+		AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
+		OptCandidate = JIPInput::GetKey(GM->GetOptions(), static_cast<EJIPAction>(JIPOptions::Items()[OptCaptureItem].Action));
 		JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f);
 	}
+	else if (Rows.IsValidIndex(OptSel) && !OptionsSelectedIsSlider()) { OptionsChange(1); }
+}
+
+// パッドでもキーボードの割り当てを選べる。パッド自体の操作は固定
+void AJIPHUD::OptionsCycleCandidate(int32 Dir)
+{
+	TArray<FKey> Candidates;
+	for (int32 I = 0; I < JIPInput::NumActions; ++I) { Candidates.AddUnique(JIPInput::DefaultKey(static_cast<EJIPAction>(I))); }
+	TArray<FKey> All;
+	EKeys::GetAllKeys(All);
+	for (const FKey& K : All)
+	{
+		if (JIPInput::IsBindingKey(K)) { Candidates.AddUnique(K); }
+	}
+	const int32 Pos = Candidates.IndexOfByKey(OptCandidate);
+	OptCandidate = Candidates[(FMath::Max(Pos, 0) + Dir + Candidates.Num()) % Candidates.Num()];
+}
+
+void AJIPHUD::OptionsConfirmCandidate()
+{
+	OptionsCaptureKey(OptCandidate);
 }
 
 void AJIPHUD::OptionsCaptureKey(const FKey& Key)
 {
 	AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
-	if (GM && OptCaptureItem >= 0)
+	if (GM && OptCaptureItem >= 0 && JIPInput::IsBindingKey(Key))
 	{
 		JIPInput::SetKey(GM->GetOptions(), static_cast<EJIPAction>(JIPOptions::Items()[OptCaptureItem].Action), Key);
 		JIPAudio::Play(this, EJIPSound::Buy, 0.5f);
@@ -3116,7 +3556,7 @@ void AJIPHUD::OptionsMouse(bool bPressed, bool bHeld)
 {
 	AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
 	float MX = 0.f, MY = 0.f;
-	if (!GM || !PlayerOwner || !PlayerOwner->GetMousePosition(MX, MY)) { return; }
+	if (!GM || !PlayerOwner || !PlayerOwner->GetMousePosition(MX, MY)) { OptDragItem = -1; return; }
 	const TArray<JIPOptions::FItem>& Items = JIPOptions::Items();
 	auto Inside = [MX, MY](float X, float Y, float W, float H) { return MX >= X && MX <= X + W && MY >= Y && MY <= Y + H; };
 
@@ -3149,7 +3589,7 @@ void AJIPHUD::OptionsMouse(bool bPressed, bool bHeld)
 			}
 			else if (It.Kind == JIPOptions::EKind::Key)
 			{
-				if (MX >= H.ValueX) { OptCaptureItem = H.Item; JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f); }
+				if (MX >= H.ValueX) { OptionsActivate(); }
 			}
 			else if (MX >= H.ValueX)
 			{
@@ -3191,7 +3631,7 @@ void AJIPHUD::DrawOptions()
 
 	// マウスが動いたら、マウスの下の項目を選ぶ
 	float MX = 0.f, MY = 0.f;
-	const bool bHaveMouse = PlayerOwner && PlayerOwner->GetMousePosition(MX, MY);
+	const bool bHaveMouse = !UsesGamepad() && !IsCapturingKey() && PlayerOwner && PlayerOwner->GetMousePosition(MX, MY);
 	bool bMouseMoved = false;
 	if (bHaveMouse)
 	{
@@ -3204,9 +3644,9 @@ void AJIPHUD::DrawOptions()
 	const float RowH = 38.f * S;
 	const float PX = 28.f * S;
 	const float PY = 30.f * S;
-	const float PW = 900.f * S;
+	const float PW = 1000.f * S;
 	const float HeaderH = 118.f * S;
-	const float FooterH = 128.f * S;
+	const float FooterH = 164.f * S;
 	// 項目が画面に収まらないときは、選んでいる行が見えるようにスクロールする
 	const int32 MaxRows = FMath::Max(6, FMath::FloorToInt((Canvas->ClipY - PY - HeaderH - FooterH - 20.f * S) / RowH));
 	if (OptSel < OptScroll) { OptScroll = OptSel; }
@@ -3214,9 +3654,9 @@ void AJIPHUD::DrawOptions()
 	OptScroll = FMath::Clamp(OptScroll, 0, FMath::Max(0, Rows.Num() - MaxRows));
 	const int32 VisCount = FMath::Min(Rows.Num() - OptScroll, MaxRows);
 	const float PH = HeaderH + RowH * static_cast<float>(VisCount) + FooterH;
-	Box(PX, PY, PW, PH, FLinearColor(0.02f, 0.02f, 0.03f, 0.82f));
+	Box(PX, PY, PW, PH, FLinearColor(0.02f, 0.02f, 0.03f, OptTab == JIPOptions::TabHud ? 1.f : 0.82f));
 	Frame(PX, PY, PW, PH, HudGold, 1.f);
-	Label(bJa ? TEXT("オプション") : TEXT("OPTIONS"), PX + 22.f * S, PY + 12.f * S, HudGold, Big, 1.2f);
+	Label(bJa ? TEXT("設定") : TEXT("OPTIONS"), PX + 22.f * S, PY + 12.f * S, HudGold, Big, 1.2f);
 	Label(FString::Printf(TEXT("%.0f FPS"), SmoothFps), PX + PW - 20.f * S, PY + 18.f * S, HudDim, Mid, 1.f, 2);
 
 	// タブ
@@ -3234,14 +3674,14 @@ void AJIPHUD::DrawOptions()
 		const bool bHover = bHaveMouse && MX >= TX && MX <= TX + TabW && MY >= TY && MY <= TY + TabH;
 		Box(TX, TY, TabW, TabH, bSelTab ? FLinearColor(1.f, 0.82f, 0.35f, 0.28f) : FLinearColor(1.f, 1.f, 1.f, bHover ? 0.12f : 0.05f));
 		Frame(TX, TY, TabW, TabH, bSelTab ? HudGold : FLinearColor(1.f, 1.f, 1.f, 0.25f), 1.f);
-		Label(JIPOptions::TabName(T, bJa), TX + TabW * 0.5f, TY + 6.f * S, bSelTab ? HudGold : FLinearColor::White, Mid, 0.9f, 1);
+		Label(JIPOptions::TabName(T, bJa), TX + TabW * 0.5f, TY + 6.f * S, bSelTab ? HudGold : FLinearColor::White, Mid, 0.9f, 1, TabW - 6.f * S, TabH - 10.f * S);
 		OptTabHits.Add({ T, TX, TY, TabW, TabH });
 	}
 
 	// 項目
 	const float ValueX = PX + 400.f * S;
 	const float ValueW = PW - 400.f * S - 20.f * S;
-	const float TrackW = 330.f * S;
+	const float TrackW = 390.f * S;
 	float RY = PY + HeaderH;
 	if (OptScroll > 0) { Label(TEXT("^"), PX + PW - 30.f * S, PY + HeaderH - 24.f * S, HudDim, Mid, 1.f, 1); }
 	if (OptScroll + VisCount < Rows.Num()) { Label(TEXT("v"), PX + PW - 30.f * S, PY + HeaderH + RowH * static_cast<float>(VisCount) - 4.f * S, HudDim, Mid, 1.f, 1); }
@@ -3253,7 +3693,7 @@ void AJIPHUD::DrawOptions()
 		const bool bSel = (R == OptSel);
 		if (bSel) { Box(PX + 10.f * S, RY, PW - 20.f * S, RowH - 4.f * S, FLinearColor(1.f, 0.82f, 0.35f, 0.16f)); }
 		const FLinearColor C = bSel ? HudGold : FLinearColor::White;
-		Label(bJa ? It.NameJa : It.NameEn, PX + 26.f * S, RY + 6.f * S, C, Mid, 1.1f);
+		Label(bJa ? It.NameJa : It.NameEn, PX + 26.f * S, RY + 6.f * S, C, Mid, 1.1f, 0, ValueX - PX - 44.f * S, RowH - 12.f * S);
 
 		FOptHit Hit;
 		Hit.Item = ItemIdx; Hit.RowInTab = R;
@@ -3267,7 +3707,7 @@ void AJIPHUD::DrawOptions()
 			Box(ValueX, TY - 2.f * S, TrackW, 4.f * S, FLinearColor(1.f, 1.f, 1.f, 0.22f));
 			Box(ValueX, TY - 2.f * S, TrackW * T01, 4.f * S, bSel ? HudGold : FLinearColor(0.85f, 0.85f, 0.9f, 0.9f));
 			Box(ValueX + TrackW * T01 - 5.f * S, TY - 10.f * S, 10.f * S, 20.f * S, bSel ? HudGold : FLinearColor::White);
-			Label(Val, PX + PW - 22.f * S, RY + 6.f * S, C, Mid, 1.05f, 2);
+			Label(Val, PX + PW - 22.f * S, RY + 6.f * S, C, Mid, 1.05f, 2, 170.f * S, RowH - 12.f * S);
 		}
 		else if (It.Kind == JIPOptions::EKind::Key)
 		{
@@ -3276,11 +3716,12 @@ void AJIPHUD::DrawOptions()
 			const float BX2 = ValueX + ValueW * 0.5f - BW2 * 0.5f;
 			Box(BX2, RY, BW2, RowH - 4.f * S, bCap ? FLinearColor(1.f, 0.82f, 0.35f, 0.3f) : FLinearColor(1.f, 1.f, 1.f, bSel ? 0.14f : 0.07f));
 			Frame(BX2, RY, BW2, RowH - 4.f * S, bCap ? HudGold : FLinearColor(1.f, 1.f, 1.f, 0.3f), 1.f);
-			Label(bCap ? (bJa ? FString(TEXT("キーを押してください")) : FString(TEXT("Press a key..."))) : Val, BX2 + BW2 * 0.5f, RY + 6.f * S, bCap ? HudGold : C, Mid, 1.0f, 1);
+			const FString Candidate = bCap && UsesGamepad() ? FString::Printf(TEXT("< %s >"), *JIPInput::KeyText(OptCandidate)) : FString(JIP_TR("Press a key...", "キーを押してください"));
+			Label(bCap ? Candidate : Val, BX2 + BW2 * 0.5f, RY + 6.f * S, bCap ? HudGold : C, Mid, 1.0f, 1, BW2 - 10.f * S, RowH - 12.f * S);
 		}
 		else
 		{
-			Label(FString::Printf(TEXT("<  %s  >"), *Val), ValueX + ValueW * 0.5f, RY + 6.f * S, C, Mid, 1.05f, 1);
+			Label(FString::Printf(TEXT("<  %s  >"), *JIPLoc::Localize(Val)), ValueX + ValueW * 0.5f, RY + 6.f * S, C, Mid, 1.05f, 1, ValueW - 16.f * S, RowH - 12.f * S);
 		}
 		OptRowHits.Add(Hit);
 		RY += RowH;
@@ -3291,25 +3732,40 @@ void AJIPHUD::DrawOptions()
 	{
 		const JIPOptions::FItem& It = Items[Rows[OptSel]];
 		const TCHAR* Hint = bJa ? It.HintJa : It.HintEn;
-		if (Hint && Hint[0]) { Label(Hint, PX + 26.f * S, RY + 8.f * S, FLinearColor(0.85f, 0.9f, 1.f), Small, 1.15f); }
+		if (UsesGamepad() && It.Kind == JIPOptions::EKind::Key)
+		{
+			Hint = JIP_TR("Keyboard bindings only. [A] edit, Left/Right choose a key, [A] swap, [B] cancel.", "キーボード用。 [A] 編集、左右でキーを選び [A] で入れ替え、[B] でやめる。");
+		}
+		if (Hint && Hint[0])
+		{
+			const float HintWidth = PW - 80.f * S;
+			const TArray<FString> Lines = WrapLines(JIPLoc::Localize(Hint), Mid, 1.f, HintWidth);
+			const float Step = FMath::Min(26.f, 62.f / FMath::Max(1, Lines.Num())) * S;
+			for (int32 I = 0; I < Lines.Num(); ++I)
+			{
+				Label(Lines[I], PX + 26.f * S, RY + 6.f * S + I * Step, FLinearColor(0.85f, 0.9f, 1.f), Mid, 1.f, 0, HintWidth, Step - S, false);
+			}
+		}
 	}
-	Label(bJa ? TEXT("[上下] 選ぶ   [左右] 変える   [Q / E] タブ   [R] このタブを初期値へ   [Esc] 閉じる")
+	if (IsCapturingKey()) { return; }
+	Label(UsesGamepad() ? JIP_TR("Up/Down select   Left/Right change   LB/RB tabs   Y reset tab   B close", "上下 選ぶ   左右 変える   LB/RB タブ   Y タブを初期化   B 閉じる")
+		: bJa ? TEXT("[上下] 選ぶ   [左右] 変える   [Q / E] タブ   [R] このタブを初期値へ   [Esc] 閉じる")
 		: TEXT("[Up/Down] select   [Left/Right] change   [Q / E] tab   [R] reset tab   [Esc] close"),
-		PX + 26.f * S, RY + 40.f * S, HudDim, Small, 1.1f);
+		PX + 26.f * S, RY + 72.f * S, HudDim, Small, 1.2f, 0, PW - 52.f * S, 22.f * S);
 	Label(bJa ? TEXT("変更はすぐ反映され、閉じたときに保存されます。開いている間はラン時間が止まります。")
 		: TEXT("Changes apply immediately and are saved when you close. The run timer is paused while this is open."),
-		PX + 26.f * S, RY + 62.f * S, HudDim, Small, 1.05f);
+		PX + 26.f * S, RY + 96.f * S, HudDim, Small, 1.15f, 0, PW - 52.f * S, 22.f * S);
 
 	// ボタン (マウス用)
 	const float BW = 170.f * S;
 	const float BH = 30.f * S;
-	const float BY = RY + 86.f * S;
+	const float BY = RY + 122.f * S;
 	auto Button = [&](FOptRect& Out, float BX, const FString& Text)
 	{
 		const bool bHover = bHaveMouse && MX >= BX && MX <= BX + BW && MY >= BY && MY <= BY + BH;
 		Box(BX, BY, BW, BH, FLinearColor(1.f, 1.f, 1.f, bHover ? 0.18f : 0.08f));
 		Frame(BX, BY, BW, BH, FLinearColor(1.f, 1.f, 1.f, 0.35f), 1.f);
-		Label(Text, BX + BW * 0.5f, BY + 4.f * S, FLinearColor::White, Mid, 1.0f, 1);
+		Label(Text, BX + BW * 0.5f, BY + 4.f * S, FLinearColor::White, Mid, 1.0f, 1, BW - 10.f * S, BH - 8.f * S);
 		Out = { 0, BX, BY, BW, BH };
 	};
 	Button(OptResetHit, PX + 26.f * S, bJa ? TEXT("初期値に戻す") : TEXT("Reset tab"));

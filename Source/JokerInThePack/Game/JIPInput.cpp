@@ -38,6 +38,17 @@ FKey JIPInput::DefaultKey(EJIPAction A)
 	}
 }
 
+// キーボードの直接入力とパッドで選べる候補をそろえる
+bool JIPInput::IsBindingKey(const FKey& K)
+{
+	if (!K.IsValid() || K == EKeys::AnyKey || K == EKeys::Escape || K == EKeys::F3) { return false; }
+#if !UE_BUILD_SHIPPING
+	if (K == EKeys::F10) { return false; }
+#endif
+	return K.GetMenuCategory() == EKeys::NAME_KeyboardCategory && K.IsDigital() && K.IsBindableToActions()
+		&& !K.IsTouch() && !K.IsGesture() && !K.IsDeprecated() && K != EKeys::MouseScrollUp && K != EKeys::MouseScrollDown;
+}
+
 FKey JIPInput::GetKey(const FJIPOptions& O, EJIPAction A)
 {
 	const int32 I = static_cast<int32>(A);
@@ -71,9 +82,9 @@ FString JIPInput::ActionName(EJIPAction A, bool bJa)
 		{ TEXT("Move forward"), TEXT("前進") }, { TEXT("Move back"), TEXT("後退") }, { TEXT("Move left"), TEXT("左") }, { TEXT("Move right"), TEXT("右") },
 		{ TEXT("Jump"), TEXT("ジャンプ") }, { TEXT("Sprint"), TEXT("ダッシュ") }, { TEXT("Crouch"), TEXT("しゃがむ") },
 		{ TEXT("Pick up a card"), TEXT("カードを拾う") }, { TEXT("Flip a card"), TEXT("カードをめくる") },
-		{ TEXT("Use machines / Discard Tray"), TEXT("装置・納品ボックスを操作") }, { TEXT("Machine power ON/OFF"), TEXT("装置の電源 ON/OFF") },
+		{ TEXT("Use machines / Delivery Box"), TEXT("装置・納品ボックスを操作") }, { TEXT("Machine power ON/OFF"), TEXT("装置の電源 ON/OFF") },
 		{ TEXT("Remove a machine"), TEXT("装置を撤去") }, { TEXT("Conveyor snap ON/OFF"), TEXT("コンベアの吸着 ON/OFF") }, { TEXT("Next machine (build)"), TEXT("装置の切り替え (建設)") },
-		{ TEXT("Skill tree"), TEXT("スキルツリー") }, { TEXT("Joker codex"), TEXT("ジョーカー図鑑") }, { TEXT("Options"), TEXT("オプション") },
+		{ TEXT("Skill tree"), TEXT("スキルツリー") }, { TEXT("Joker codex"), TEXT("ジョーカー図鑑") }, { TEXT("Options"), TEXT("設定") },
 		{ TEXT("Pause"), TEXT("一時停止") }, { TEXT("Command list"), TEXT("コマンド一覧の表示切り替え") },
 		{ TEXT("Hotbar slot 1"), TEXT("ホットバー 1") }, { TEXT("Hotbar slot 2"), TEXT("ホットバー 2") }, { TEXT("Hotbar slot 3"), TEXT("ホットバー 3") },
 		{ TEXT("Hotbar slot 4"), TEXT("ホットバー 4") }, { TEXT("Hotbar slot 5"), TEXT("ホットバー 5") }, { TEXT("Hotbar slot 6"), TEXT("ホットバー 6") },
@@ -93,5 +104,5 @@ FString JIPInput::KeyText(const FKey& K)
 	if (K == EKeys::RightShift) { return TEXT("R-Shift"); }
 	if (K == EKeys::LeftAlt) { return TEXT("L-Alt"); }
 	if (K == EKeys::RightAlt) { return TEXT("R-Alt"); }
-	return K.GetDisplayName().ToString();
+	return K.GetDisplayName(false).ToString();
 }

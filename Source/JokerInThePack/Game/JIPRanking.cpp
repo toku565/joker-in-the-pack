@@ -51,13 +51,28 @@ FString JIPRanking::SizeName(int32 Size, bool bJapanese)
 
 FString JIPRanking::BoardName(int32 CatIndex, int32 Period, int32 Size)
 {
-	const FDateTime Now = FDateTime::UtcNow();
+	return BoardNameForKey(CatIndex, Period, Size, PeriodKey(Period, FDateTime::UtcNow()));
+}
+
+int32 JIPRanking::PeriodKey(int32 Period, const FDateTime& Now)
+{
+	switch (Period)
+	{
+	case 0: return Now.GetYear() * 10000 + Now.GetMonth() * 100 + Now.GetDay();
+	case 1: return (Now - FDateTime(2000, 1, 3)).GetDays() / 7;   // 2000-01-03 は月曜日
+	case 2: return Now.GetYear() * 100 + Now.GetMonth();
+	default: return 0;
+	}
+}
+
+FString JIPRanking::BoardNameForKey(int32 CatIndex, int32 Period, int32 Size, int32 Key)
+{
 	FString Suffix;
 	switch (Period)
 	{
-	case 0: Suffix = TEXT("d") + Now.ToString(TEXT("%Y%m%d")); break;
-	case 1: Suffix = FString::Printf(TEXT("w%d"), static_cast<int32>((Now - FDateTime(2000, 1, 3)).GetDays() / 7)); break;   // 2000-01-03 は月曜日
-	case 2: Suffix = TEXT("m") + Now.ToString(TEXT("%Y%m")); break;
+	case 0: Suffix = FString::Printf(TEXT("d%08d"), Key); break;
+	case 1: Suffix = FString::Printf(TEXT("w%d"), Key); break;
+	case 2: Suffix = FString::Printf(TEXT("m%06d"), Key); break;
 	default: Suffix = TEXT("all"); break;
 	}
 	// 標準 (2000万枚) は今までと同じ名前。200万・2億枚は、名前の最後に大きさを付けて別のボードにする

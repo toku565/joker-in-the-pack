@@ -25,11 +25,15 @@ public class JokerInThePack : ModuleRules
 			"OnlineSubsystemUtils",
 		});
 
+		PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });   // 今のモニターを調べる (ApplyWindowNow)
+
 		// Steam (実績・ランキング)。Windows だけ。Steam が無い環境では、何もせず動く
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
 			PublicDefinitions.Add("JIP_WITH_STEAM=1");
 			AddEngineThirdPartyPrivateStaticDependencies(Target, "Steamworks");
+			PrivateDependencyModuleNames.Add("SteamShared");
+			PublicSystemLibraries.Add("Crypt32.lib");
 		}
 		else
 		{

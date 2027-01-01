@@ -161,11 +161,11 @@ namespace JIPOptions
 				[](const FJIPOptions& O) { return O.AmbientVolume; }, [](FJIPOptions& O, float V) { O.AmbientVolume = V; }, false));
 
 			// ---------------- 操作 ----------------
-			L.Add(MakeSlider(TabControls, TEXT("Mouse sensitivity"), TEXT("視点の感度"), 0.2f, 3.f, 0.1f, 1.f, 1, TEXT("x"),
+			L.Add(MakeSlider(TabControls, TEXT("Look sensitivity"), TEXT("視点の感度"), 0.2f, 3.f, 0.1f, 1.f, 1, TEXT("x"),
 				[](const FJIPOptions& O) { return O.MouseSens; }, [](FJIPOptions& O, float V) { O.MouseSens = V; }, false));
-			L.Add(MakeToggle(TabControls, TEXT("Invert mouse X"), TEXT("マウスの左右を反転"),
+			L.Add(MakeToggle(TabControls, TEXT("Invert horizontal look"), TEXT("視点の左右を反転"),
 				[](const FJIPOptions& O) { return O.bInvertX ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bInvertX = V > 0.5f; }));
-			L.Add(MakeToggle(TabControls, TEXT("Invert mouse Y"), TEXT("マウスの上下を反転"),
+			L.Add(MakeToggle(TabControls, TEXT("Invert vertical look"), TEXT("視点の上下を反転"),
 				[](const FJIPOptions& O) { return O.bInvertY ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bInvertY = V > 0.5f; }));
 			L.Add(MakeToggle(TabControls, TEXT("Sprint: toggle"), TEXT("ダッシュ切り替え"),
 				[](const FJIPOptions& O) { return O.bToggleSprint ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bToggleSprint = V > 0.5f; },
@@ -207,7 +207,7 @@ namespace JIPOptions
 				false, TEXT("The keys still work when hidden."), TEXT("隠しても、キーはそのまま使える。")));
 			L.Add(MakeToggle(TabHud, TEXT("Command list"), TEXT("操作ヒント (コマンド一覧)"),
 				[](const FJIPOptions& O) { return O.bShowHelp ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bShowHelp = V > 0.5f; },
-				false, TEXT("The list on the right side. You can also toggle it in-game with the Help key (H)."), TEXT("右側の一覧。ゲーム中は、ヘルプのキー (H) でも切り替えられる。")));
+				false, TEXT("Show controls on the right side of the screen."), TEXT("画面右側に操作方法を表示する。")));
 
 			// ---------------- ゲームプレイ ----------------
 			L.Add(MakeToggle(TabGameplay, TEXT("Mission card"), TEXT("ミッションカード"),
@@ -216,6 +216,12 @@ namespace JIPOptions
 			L.Add(MakeToggle(TabGameplay, TEXT("Hints"), TEXT("ヒント (1回きり)"),
 				[](const FJIPOptions& O) { return O.bShowHints ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bShowHints = V > 0.5f; },
 				false, TEXT("A short tip the first time you meet a new key or machine."), TEXT("新しいキーや機械に初めて出会ったとき、1回だけ出る短い説明。")));
+			L.Add(MakeToggle(TabGameplay, TEXT("Screen shake"), TEXT("画面の揺れ"),
+				[](const FJIPOptions& O) { return O.bScreenShake ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bScreenShake = V > 0.5f; },
+				false, TEXT("Turn off camera shake, tool sway and recoil."), TEXT("OFF にすると視点の揺れと道具の揺れ・反動がなくなる。")));
+			L.Add(MakeToggle(TabGameplay, TEXT("Reduce flashing"), TEXT("点滅をおさえる"),
+				[](const FJIPOptions& O) { return O.bReduceFlashing ? 1.f : 0.f; }, [](FJIPOptions& O, float V) { O.bReduceFlashing = V > 0.5f; },
+				false, TEXT("Keep the bat's eyes, HUD, light pillars and generator lights steady. Machine beacons still rotate."), TEXT("コウモリの目、HUD、光の柱、発電機の点滅をおさえる。装置の回転灯はそのまま。")));
 			return L;
 		}
 	}
@@ -248,7 +254,7 @@ namespace JIPOptions
 		const float V = Item.Get(O);
 		switch (Item.Kind)
 		{
-		case EKind::Toggle: return V > 0.5f ? TEXT("On") : TEXT("Off");
+		case EKind::Toggle: return V > 0.5f ? (bJapanese ? TEXT("オン") : TEXT("On")) : (bJapanese ? TEXT("オフ") : TEXT("Off"));
 		case EKind::Choice:
 		{
 			const int32 Idx = FMath::Clamp(FMath::RoundToInt(V), 0, Item.Choices.Num() - 1);
@@ -346,6 +352,7 @@ namespace JIPOptions
 			break;
 		case TabGameplay:
 			O.bShowMissions = D.bShowMissions; O.bShowHints = D.bShowHints;
+			O.bScreenShake = D.bScreenShake; O.bReduceFlashing = D.bReduceFlashing;
 			break;
 		default:
 			ApplyPreset(O, D.QualityPreset);

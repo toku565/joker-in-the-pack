@@ -8,6 +8,14 @@ namespace jip
 	void PileModel::Build(const PileConfig& InConfig)
 	{
 		Cfg = InConfig;
+		// JokerKey の上位24ビットがセル、下位40ビットが深さ
+		if (Cfg.CellsX <= 0 || Cfg.CellsY <= 0 || static_cast<int64_t>(Cfg.CellsX) * Cfg.CellsY > (1LL << 24)
+			|| Cfg.TotalCards < 0 || Cfg.TotalCards >= (1LL << 40) || !std::isfinite(Cfg.CellSize) || Cfg.CellSize <= 0.f
+			|| !std::isfinite(Cfg.CardsPerCellPerCm) || Cfg.CardsPerCellPerCm <= 0.f)
+		{
+			Cfg = PileConfig{};
+			Cfg.TotalCards = 0;
+		}
 		if (Cfg.NumBacks < 1) { Cfg.NumBacks = 1; }
 		if (Cfg.NumBacks > MaxBacks) { Cfg.NumBacks = MaxBacks; }
 		if (Cfg.NumJokers < 0) { Cfg.NumJokers = 0; }
@@ -17,6 +25,8 @@ namespace jip
 		Initial.assign(N, 0);
 		Taken.assign(N, 0);
 		Returned.clear();
+		ReturnedPacks.clear();
+		ReturnCounts.assign(N, 0);
 		JokerLookup.clear();
 		JokerSlots.clear();
 		DirtyFlags.assign(N, 0);
@@ -24,6 +34,9 @@ namespace jip
 		RelaxQueue.clear();
 		RelaxFlags.assign(N, 0);
 		RelaxHead = 0;
+
+		Remaining = 0;
+		if (Cfg.TotalCards == 0) { return; }
 
 		// ---- 山の形: 天井近くまで積み上がった急な円すい (頂上が一番急で、すそ野はなだらか) ----
 		//   高さ h(r) = H * (1 - r/R)^1.25。体積 V = 0.8593 * H * R^2、頂上付近の傾き = 1.25 * H / R
@@ -127,7 +140,11 @@ namespace jip
 				if (Weights[C] > 0.0) { ++Initial[C]; --Rest; }
 			}
 		}
-		Remaining = 0;
+		else
+		{
+			// 小さい山がセルの中心に届かない場合
+			Initial[CellIndex(Cfg.CellsX / 2, Cfg.CellsY / 2)] = Cfg.TotalCards;
+		}
 		for (int C = 0; C < N; ++C) { Remaining += Initial[C]; }
 
 		PlaceJokers();
@@ -141,7 +158,7 @@ namespace jip
 			if (JokerSlots[I].JokerId == JokerId) { Idx = static_cast<int>(I); break; }
 		}
 		const int N = NumCells();
-		if (Idx < 0 || N <= 0) { return false; }
+		if (Idx < 0 || !JokerSlots[Idx].Spawned || N <= 0) { return false; }
 		Rng R(HashCombine(Cfg.Seed ^ Seed, 0xB0B1ull + static_cast<uint64_t>(JokerId)));
 		for (int Try = 0; Try < 4000; ++Try)
 		{
@@ -153,6 +170,8 @@ namespace jip
 			const int64_t Depth = MinDepth + static_cast<int64_t>(R.Below(static_cast<uint64_t>(Initial[Cell] - MinDepth)));
 			const uint64_t Key = JokerKey(Cell, Depth);
 			if (JokerLookup.count(Key)) { continue; }
+			// 埋める位置にあった札を表面に戻す
+			ReturnToCell(Cell, GenerateCard(Cell, Depth));
 			JokerSlot& S = JokerSlots[Idx];
 			auto Old = JokerLookup.find(JokerKey(S.Cell, S.Depth));
 			if (Old != JokerLookup.end() && Old->second == Idx) { JokerLookup.erase(Old); }
@@ -188,12 +207,12 @@ namespace jip
 		S.Cell = Cell;
 		S.Depth = Taken[Cell];
 		JokerLookup[NewKey] = Idx;
-		std::vector<Card> Got;
-		// 戻されたカードが上に積まれていても、その下のジョーカーまでまとめて取り出す
-		const int Above = Returned.count(Cell) ? static_cast<int>(Returned[Cell].size()) : 0;
-		TakeFromCell(Cell, Above + 1, Got);
-		if (Got.empty() || !Got.back().IsJoker()) { return false; }
-		Out = Got.back();
+		// 上に戻した札を残し、元の山から1枚だけ取り出す
+		Out = GenerateCard(Cell, S.Depth);
+		S.Spawned = true;
+		++Taken[Cell];
+		--Remaining;
+		MarkDirty(Cell);
 		return true;
 	}
 
@@ -219,7 +238,21 @@ namespace jip
 
 		int Placed = 0;
 		int Guard = 0;
-		while (Placed < Cfg.NumJokers && Guard < 10000)
+		auto Place = [&](int Cell, int64_t Depth)
+		{
+			const uint64_t Key = JokerKey(Cell, Depth);
+			if (JokerLookup.count(Key)) { return; }
+			JokerSlot S;
+			S.JokerId = Ids[Placed++];
+			S.Cell = Cell;
+			S.Depth = Depth;
+			CellCenter(Cell, S.X, S.Y);
+			S.Z = Cfg.FloorZ + static_cast<float>(Initial[Cell] - Depth) / Cfg.CardsPerCellPerCm;
+			JokerLookup[Key] = static_cast<int>(JokerSlots.size());
+			JokerSlots.push_back(S);
+		};
+		const int Target = static_cast<int>(std::min<int64_t>(Cfg.NumJokers, Remaining));
+		while (Placed < Target && Guard < 10000)
 		{
 			++Guard;
 			const int64_t Pick = static_cast<int64_t>(R.Below(static_cast<uint64_t>(Acc)));
@@ -228,18 +261,12 @@ namespace jip
 			// 表面すぐには置かない (上 10% は避ける)
 			const int64_t MinDepth = Initial[Cell] / 10;
 			const int64_t Depth = MinDepth + static_cast<int64_t>(R.Below(static_cast<uint64_t>(Initial[Cell] - MinDepth)));
-			const uint64_t Key = JokerKey(Cell, Depth);
-			if (JokerLookup.count(Key)) { continue; }
-
-			JokerSlot S;
-			S.JokerId = Ids[Placed];
-			S.Cell = Cell;
-			S.Depth = Depth;
-			CellCenter(Cell, S.X, S.Y);
-			S.Z = Cfg.FloorZ + static_cast<float>(Initial[Cell] - Depth) / Cfg.CardsPerCellPerCm;
-			JokerLookup[Key] = static_cast<int>(JokerSlots.size());
-			JokerSlots.push_back(S);
-			++Placed;
+			Place(Cell, Depth);
+		}
+		// ごく小さな山では、浅いセルも使って残りを置く
+		for (int Cell = 0; Placed < Target && Cell < N; ++Cell)
+		{
+			for (int64_t Depth = Initial[Cell]; Placed < Target && Depth > 0; ) { Place(Cell, --Depth); }
 		}
 	}
 
@@ -247,7 +274,7 @@ namespace jip
 	{
 		const float FX = (X - Cfg.OriginX) / Cfg.CellSize;
 		const float FY = (Y - Cfg.OriginY) / Cfg.CellSize;
-		if (FX < 0.f || FY < 0.f) { return false; }
+		if (!(FX >= 0.f && FY >= 0.f && FX < static_cast<float>(Cfg.CellsX) && FY < static_cast<float>(Cfg.CellsY))) { return false; }
 		OutCX = static_cast<int>(FX);
 		OutCY = static_cast<int>(FY);
 		return OutCX < Cfg.CellsX && OutCY < Cfg.CellsY;
@@ -261,7 +288,7 @@ namespace jip
 		OutY = Cfg.OriginY + (static_cast<float>(CY) + 0.5f) * Cfg.CellSize;
 	}
 
-	void PileModel::ExportState(PileSnapshot& Out) const
+	void PileModel::ExportState(PileSnapshot& Out, bool IncludePacks) const
 	{
 		Out.Taken = Taken;
 		Out.ReturnedCells.clear();
@@ -272,6 +299,8 @@ namespace jip
 			Out.ReturnedCards.push_back(KV.second);
 		}
 		Out.Jokers = JokerSlots;
+		if (IncludePacks) { Out.ReturnedPacks = ReturnedPacks; }
+		else { Out.ReturnedPacks.clear(); }
 	}
 
 	bool PileModel::ImportState(const PileSnapshot& In)
@@ -282,19 +311,31 @@ namespace jip
 		{
 			if (In.Taken[C] < 0 || In.Taken[C] > Initial[C]) { return false; }
 		}
-		Taken = In.Taken;
-		Returned.clear();
+		// 検証中に失敗しても元の山は変えない
+		decltype(Returned) NewReturned;
 		for (size_t I = 0; I < In.ReturnedCells.size(); ++I)
 		{
 			if (In.ReturnedCells[I] < 0 || In.ReturnedCells[I] >= N) { return false; }
-			Returned[In.ReturnedCells[I]] = In.ReturnedCards[I];
+			if (!NewReturned.emplace(In.ReturnedCells[I], In.ReturnedCards[I]).second) { return false; }
 		}
-		JokerSlots = In.Jokers;
-		JokerLookup.clear();
-		for (size_t I = 0; I < JokerSlots.size(); ++I)
+		decltype(JokerLookup) NewLookup;
+		bool Seen[11] = {};
+		for (size_t I = 0; I < In.Jokers.size(); ++I)
 		{
-			JokerLookup[JokerKey(JokerSlots[I].Cell, JokerSlots[I].Depth)] = static_cast<int>(I);
+			const JokerSlot& J = In.Jokers[I];
+			if (J.Cell < 0 || J.Cell >= N || J.Depth < 0 || J.Depth >= Initial[J.Cell]
+				|| J.Spawned != (J.Depth < In.Taken[J.Cell]) || J.JokerId < 1 || J.JokerId > 10 || Seen[J.JokerId]
+				|| !std::isfinite(J.X) || !std::isfinite(J.Y) || !std::isfinite(J.Z)) { return false; }
+			Seen[J.JokerId] = true;
+			if (!NewLookup.emplace(JokerKey(J.Cell, J.Depth), static_cast<int>(I)).second) { return false; }
 		}
+		Taken = In.Taken;
+		Returned.swap(NewReturned);
+		ReturnedPacks = In.ReturnedPacks;
+		ReturnCounts.assign(N, 0);
+		for (const auto& KV : Returned) { ReturnCounts[KV.first] = static_cast<int64_t>(KV.second.size()); }
+		JokerSlots = In.Jokers;
+		JokerLookup.swap(NewLookup);
 		Remaining = 0;
 		for (int C = 0; C < N; ++C)
 		{
@@ -307,10 +348,7 @@ namespace jip
 	int64_t PileModel::CellCount(int Cell) const
 	{
 		if (Cell < 0 || Cell >= NumCells()) { return 0; }
-		int64_t Count = Initial[Cell] - Taken[Cell];
-		auto It = Returned.find(Cell);
-		if (It != Returned.end()) { Count += static_cast<int64_t>(It->second.size()); }
-		return Count;
+		return Initial[Cell] - Taken[Cell] + ReturnCounts[Cell];
 	}
 
 	float PileModel::CellTopZ(int Cell) const
@@ -321,7 +359,8 @@ namespace jip
 	float PileModel::SurfaceVertexZ(int Cell) const
 	{
 		// 空のセルは床より少し下 (メッシュと同じ値)
-		return CellCount(Cell) > 0 ? CellTopZ(Cell) : Cfg.FloorZ - EmptyCellDrop;
+		const int64_t Count = CellCount(Cell);
+		return Count > 0 ? Cfg.FloorZ + static_cast<float>(Count) / Cfg.CardsPerCellPerCm : Cfg.FloorZ - EmptyCellDrop;
 	}
 
 	bool PileModel::SurfaceAt(float X, float Y, float& OutZ, float& OutSlopeX, float& OutSlopeY) const
@@ -330,7 +369,7 @@ namespace jip
 		// 双線形だとメッシュとずれて、カードが山の表面にめり込み半透明に見える。
 		const float FX = (X - Cfg.OriginX) / Cfg.CellSize - 0.5f;
 		const float FY = (Y - Cfg.OriginY) / Cfg.CellSize - 0.5f;
-		if (FX < 0.f || FY < 0.f || FX > static_cast<float>(Cfg.CellsX - 1) || FY > static_cast<float>(Cfg.CellsY - 1))
+		if (!std::isfinite(FX) || !std::isfinite(FY) || FX < 0.f || FY < 0.f || FX > static_cast<float>(Cfg.CellsX - 1) || FY > static_cast<float>(Cfg.CellsY - 1))
 		{
 			OutZ = Cfg.FloorZ - EmptyCellDrop;
 			OutSlopeX = 0.f;
@@ -398,15 +437,28 @@ namespace jip
 		return C;
 	}
 
-	int PileModel::TakeFromCell(int Cell, int MaxCount, std::vector<Card>& Out)
+	int PileModel::TakeFromCell(int Cell, int MaxCount, std::vector<Card>& Out, Packages* OutPacks)
 	{
 		if (Cell < 0 || Cell >= NumCells() || MaxCount <= 0) { return 0; }
 		int Got = 0;
 		auto It = Returned.find(Cell);
 		while (Got < MaxCount && It != Returned.end() && !It->second.empty())
 		{
-			Out.push_back(It->second.back());
+			const Card& Top = It->second.back();
+			if (Top.IsBandedSet() || Top.IsBox())
+			{
+				auto Packs = ReturnedPacks.find(Cell);
+				if (Packs != ReturnedPacks.end())
+				{
+					const int Index = static_cast<int>(It->second.size() - 1);
+					if (OutPacks) { OutPacks->Insert(static_cast<int>(Out.size()), Packs->second.At(Index)); }
+					Packs->second.Trim(Index);
+					if (Packs->second.IsEmpty()) { ReturnedPacks.erase(Packs); }
+				}
+			}
+			Out.push_back(Top);
 			It->second.pop_back();
+			--ReturnCounts[Cell];
 			++Got;
 		}
 		if (It != Returned.end() && It->second.empty()) { Returned.erase(It); }
@@ -428,10 +480,15 @@ namespace jip
 		return Got;
 	}
 
-	void PileModel::ReturnToCell(int Cell, const Card& InCard)
+	void PileModel::ReturnToCell(int Cell, const Card& InCard, const Pack& Contents)
 	{
 		if (Cell < 0 || Cell >= NumCells()) { return; }
+		if (!Contents.empty() && (InCard.IsBandedSet() || InCard.IsBox()))
+		{
+			ReturnedPacks[Cell].Insert(static_cast<int>(ReturnCounts[Cell]), Contents);
+		}
 		Returned[Cell].push_back(InCard);
+		++ReturnCounts[Cell];
 		++Remaining;
 		MarkDirty(Cell);
 	}
@@ -500,17 +557,19 @@ namespace jip
 				if (Best < 0) { break; }
 				const int64_t Want = std::min<int64_t>((BestDiff - Limit) / 2 + 1, static_cast<int64_t>(MaxMoves - Moves));
 				Tmp.clear();
-				const int Got = TakeFromCell(C, static_cast<int>(Want), Tmp);
-				for (const Card& X : Tmp)
+				Packages Moving;
+				const int Got = TakeFromCell(C, static_cast<int>(Want), Tmp, &Moving);
+				for (int I = 0; I < Got; ++I)
 				{
+					const Card& X = Tmp[I];
 					if (X.IsJoker() || Spills < MaxSpill)
 					{
-						Spilled.push_back({ C, Best, X });
+						Spilled.push_back({ C, Best, X, Moving.At(I) });
 						++Spills;
 					}
 					else
 					{
-						ReturnToCell(Best, X);
+						ReturnToCell(Best, X, Moving.At(I));
 					}
 				}
 				Moves += Got;

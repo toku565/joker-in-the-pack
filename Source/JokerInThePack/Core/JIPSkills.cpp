@@ -87,7 +87,7 @@ namespace jip
 			{ ESkill::SorterSpeed, EBranch::Factory, 2, 2, "Sorting Speed", "The sorter works faster. Max Lv 10.", 10000, ESkill::Sorter, 10, 1.6f },
 			{ ESkill::Bander, EBranch::Factory, 0, 0, "(retired)", "", 0, NoReq, 1, 1.0f },   // 廃止 (Tier 0 = 木に出さない・買えない。セーブの並びを保つため枠だけ残す)
 			{ ESkill::BoxPacker, EBranch::Factory, 3, 1, "Boxing Sorter", "Build a sorter that also packs each banded set into a box and pays it out (x1.8).", 2500000, ESkill::SortBander, 1, 1.0f },
-			{ ESkill::SortBander, EBranch::Factory, 2, 1, "Banding Sorter", "Bands any 52 loose cards into one set. The worn cards from the pile sell for $7.80 banded instead of $5.20 loose.", 1000000, ESkill::Sorter, 1, 1.0f },
+			{ ESkill::SortBander, EBranch::Factory, 2, 1, "Banding Sorter", "Bands any 52 loose cards into one set. The worn cards from the pile sell for $7.80 banded instead of $5.20 loose.", 250000, ESkill::Sorter, 1, 1.0f },
 			// ---- 商売・持ち物 ----
 			{ ESkill::Haggler, EBranch::Trade, 1, 0, "Haggler", "The Discard Tray pays 5% more per level. Max Lv 5.", 4000, NoReq, 5, 1.8f },
 			{ ESkill::Pocket, EBranch::Trade, 1, 1, "Pockets", "Carry 15% more cards per level. Max Lv 5.", 5000, NoReq, 5, 2.2f },
@@ -110,7 +110,8 @@ namespace jip
 
 	const SkillDef& GetSkill(ESkill Id)
 	{
-		return Skills[static_cast<int>(Id)];
+		static const SkillDef Invalid{ ESkill::None, EBranch::Count, 0, 0, "", "", 0, ESkill::None, 0, 1.f };
+		return Id < ESkill::Count ? Skills[static_cast<int>(Id)] : Invalid;
 	}
 
 	void SetJapanese(bool bJapanese) { GJapanese = bJapanese; }
@@ -118,12 +119,12 @@ namespace jip
 
 	const char* SkillName(ESkill Id)
 	{
-		return GJapanese ? SkillsJa[static_cast<int>(Id)].Name : GetSkill(Id).Name;
+		return GJapanese && Id < ESkill::Count ? SkillsJa[static_cast<int>(Id)].Name : GetSkill(Id).Name;
 	}
 
 	const char* SkillDesc(ESkill Id)
 	{
-		return GJapanese ? SkillsJa[static_cast<int>(Id)].Desc : GetSkill(Id).Desc;
+		return GJapanese && Id < ESkill::Count ? SkillsJa[static_cast<int>(Id)].Desc : GetSkill(Id).Desc;
 	}
 
 	const char* BranchName(EBranch B)
@@ -174,6 +175,11 @@ namespace jip
 		case EBuyCheck::NotEnoughChips: return "Not enough chips";
 		default: return "";
 		}
+	}
+
+	void SkillTree::SetLevel(int Index, int Lv)
+	{
+		if (Index >= 0 && Index < NumSkills) { Levels[Index] = std::clamp(Lv, 0, Skills[Index].MaxLevel); }
 	}
 
 	int64_t SkillTree::NextPrice(ESkill Id) const
@@ -253,5 +259,5 @@ namespace jip
 	float SkillTree::MoveSpeed() const { return 1.f + 0.08f * static_cast<float>(Level(ESkill::MoveSpeed)); }
 	float SkillTree::JumpPower() const { return 1.f + 0.12f * static_cast<float>(Level(ESkill::Jump)); }
 	float SkillTree::BatRange() const { return 100.f + 25.f * static_cast<float>(Level(ESkill::BatRange)); }
-	float SkillTree::SellPrice() const { return 1.f + 0.05f * static_cast<float>(Level(ESkill::Haggler)); }
+	double SkillTree::SellPrice() const { return (100 + 5 * Level(ESkill::Haggler)) * 0.01; }
 }

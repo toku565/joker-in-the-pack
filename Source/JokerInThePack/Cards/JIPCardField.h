@@ -2,10 +2,14 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "Templates/Function.h"
 #include "Core/JIPCoreTypes.h"
 #include "Core/JIPPileModel.h"
+#include "Cards/JIPShellMaintenance.h"
+#include "Cards/JIPCardToolClock.h"
 #include "JIPCardField.generated.h"
 
+class AJIPGameMode;
 class UTexture2D;
 class UMaterialInstanceDynamic;
 class UInstancedStaticMeshComponent;
@@ -14,9 +18,17 @@ class UStaticMesh;
 class UMaterialInterface;
 
 // オートセーブ用: カード1枚の読み書き
-inline void JIPSerCard(FArchive& Ar, jip::Card& C)
+inline void JIPSerCard(FArchive& Ar, jip::Card& C, bool bPackHandPaid = false)
 {
-	Ar << C.Kind << C.Suit << C.Rank << C.Back << C.Condition << C.JokerId << C.FaceUp;
+	// 版6の地上・山だけ、表裏の次のビットに役の支払いを入れる
+	uint8 Flags = C.FaceUp;
+	if (bPackHandPaid && Ar.IsSaving()) { Flags |= static_cast<uint8>(C.HandPaid << 1); }
+	Ar << C.Kind << C.Suit << C.Rank << C.Back << C.Condition << C.JokerId << Flags;
+	if (Ar.IsLoading())
+	{
+		C.FaceUp = bPackHandPaid ? static_cast<uint8>(Flags & 1) : Flags;
+		C.HandPaid = bPackHandPaid ? static_cast<uint8>(Flags >> 1) : 0;
+	}
 }
 
 // オートセーブ用: 地上のカード1枚 (位置・向き。動いている途中なら速さも)
@@ -36,7 +48,7 @@ struct FJIPFieldSnapshot
 	jip::PileSnapshot Pile;
 	TArray<FJIPLiveRec> Live;
 	void Write(FArchive& Ar) const;
-	bool Read(FArchive& Ar);
+	bool Read(FArchive& Ar, uint32 Version);
 };
 
 // 地上に出ている (実体化した) カード1枚
@@ -56,8 +68,12 @@ struct FJIPLiveCard
 	// 前回描画に渡した位置 (動きベクトル用)
 	FVector3f PrevPos = FVector3f::ZeroVector;
 	FQuat4f PrevRot = FQuat4f::Identity;
+	uint64 ShadowId = 0;
+	int32 ShadowSlot = INDEX_NONE;
+	bool bShadowMoved = true;
 	// 診断用: 1 = 表面を埋めるために置いたカード, 2 = 一度でも動いた (飛ばされた・投げた) カード
 	uint8 Origin = 0;
+	bool bCentered = false, bLastCorrection = false; // 交差診断用
 };
 
 // 表面の被覆計算用: カード1枚を真上から見た形 (平行四辺形) と、かかる小区画の範囲
@@ -137,6 +153,29 @@ struct FJIPFieldStats
 // 外部 (キャラクター・ゲームモード・HUD) の Tick 全体の時間 (ms 合計)。計測用
 extern JOKERINTHEPACK_API double GJIPProfExt[4]; // 0=Character 1=GameMode 2=HUD 3=Controller
 
+// ゲームスレッド専用。照合と計測は -JIPPerfCheck のときだけ。
+namespace JIPPerf
+{
+	enum ESection { Local, Place, Dig, Vacuum, Refill, Absorb, Avalanche, Grid, Sim, Mesh, Chunk, Submit, Sync, Shadow, Belt, Ghost, Count };
+	extern bool bEnabled;
+	extern double CheckSeconds;
+	struct FComparison
+	{
+		double Start = FPlatformTime::Seconds();
+		~FComparison() { CheckSeconds += FPlatformTime::Seconds() - Start; }
+	};
+	bool Sample(ESection Section, int32 Interval);
+	void Check(ESection Section, int32 Errors);
+	void Record(ESection Section, double Start);
+	struct FScope
+	{
+		ESection Section;
+		double Start;
+		explicit FScope(ESection InSection) : Section(InSection), Start(bEnabled ? FPlatformTime::Seconds() - CheckSeconds : 0.0) {}
+		~FScope() { if (bEnabled) { Record(Section, Start); } }
+	};
+}
+
 UCLASS()
 class JOKERINTHEPACK_API AJIPCardField : public AActor
 {
@@ -156,11 +195,14 @@ public:
 	// Point を中心に表層のカードをかき分け、塊が近ければ掘ってカードを出す
 	// Radius: 0 なら HandRadius。bBlow: カードブロワー (カードを視線の向こうへ吹き飛ばす)
 	void DigAt(const FVector& Point, const FVector& ViewDir, float DeltaSeconds, float DigSpeedMultiplier, float Radius = 0.f, bool bBlow = false);
+	void ClearHandInput() { HandInput = {}; }
+	void AdvanceCards(float DeltaSeconds, AJIPGameMode& Game, TFunctionRef<void()> StepMachines);
+	void AimVacuum(const FVector& Point, const FVector& Nozzle, float Rate, float Radius);
 	// 業務用掃除機: Point (照準が当たった所) の周りのカードを吸い上げてノズルへ飛ばし、ノズルまで届いたカードを回収する。
 	// 地上のカードが足りなければ山の中から吸い出す。ジョーカー (偽物も) はノズルに入らないので吸わずに残す。
 	// 回収したカード (最大 MaxAbsorb 枚) を OutSucked に入れる
-	// Options: 装置 (回収機など) の吸い込み方。省略すると手持ちの掃除機
-	void VacuumAt(const FVector& Point, const FVector& Nozzle, float DeltaSeconds, float Rate, float Radius, int32 MaxAbsorb, TArray<jip::Card>& OutSucked, const FJIPVacuumOptions* Options = nullptr);
+	// Options: 装置 (回収機など) の吸い込み方。手持ちは nullptr
+	void VacuumAt(const FVector& Point, const FVector& Nozzle, float DeltaSeconds, float Rate, float Radius, int32 MaxAbsorb, TArray<jip::Card>& OutSucked, jip::Packages& OutPacks, const FJIPVacuumOptions* Options);
 
 	// ---- 納品 ----
 	// 動いている (飛んでいる) カードのうち、Center から水平 Radius 以内で高さが ZMin..ZMax にあるものを取り除いて OutCards に入れる。
@@ -170,6 +212,8 @@ public:
 	int32 TakeAwakeCardsInZone(const FVector& Center, float Radius, float ZMin, float ZMax, int32 MaxCards, TArray<jip::Card>& OutCards);
 
 	// ---- 装置の設置・回収機 ----
+	// 天井と飾り棚は装置と別に、部屋を作り直したときに差し替える
+	void SetRoomCollision(float InCeilingZ, const TArray<FBox>& InCabinets);
 	// カードがぶつかる障害物 (装置) を差し替える
 	void SetObstacles(const TArray<FJIPObstacle>& InObstacles) { Obstacles = InObstacles; }
 	// 半径 Radius の中が床だけ (山のカードも地上のカードも無い) か
@@ -191,7 +235,7 @@ public:
 	float VacuumAccumulator = 0.f;
 
 	// 投げたカードを地上のカードとして出す (起きた状態で飛ぶ)
-	void ThrowCard(const jip::Card& Data, const FVector& Pos, const FVector& Vel, const FQuat& Rot, const FVector& AngVel);
+	void ThrowCard(const jip::Card& Data, const FVector& Pos, const FVector& Vel, const FQuat& Rot, const FVector& AngVel, const jip::Pack& Contents = {});
 	// 歩いているプレイヤーの足元のカードを押しのける
 	void PushAround(const FVector& Center, float Radius, const FVector& Velocity);
 	// 走っている足元のカードを蹴散らす (毎秒 KickRate 枚まで、上のカードから)。できたすき間はすぐ埋める
@@ -204,7 +248,7 @@ public:
 	int32 FindAimedCard(const FVector& Origin, const FVector& Dir, float MaxDist, float PickRadius) const;
 	// 視線と (塊 / 床 / 地上のカード) の交点
 	bool TraceSurface(const FVector& Origin, const FVector& Dir, float MaxDist, FVector& OutHit) const;
-	bool TakeLiveCard(int32 Index, jip::Card& OutCard);
+	bool TakeLiveCard(int32 Index, jip::Card& OutCard, jip::Pack& Contents);
 	void FlipLiveCard(int32 Index);
 	void SetHighlighted(int32 Index);
 	bool IsValidLiveIndex(int32 Index) const { return Live.IsValidIndex(Index); }
@@ -243,7 +287,11 @@ public:
 	// 重なったカードの組を数える (計測用): 向きがほぼ同じで面が重なっている組のうち、面どうしの間がほとんどない (ちらつく) 組
 	FString DebugOverlapStats(const FVector& Center, float Radius, int32* OutCoplanar = nullptr) const;
 	// 地上のカードの上限。超えたらカードを描く距離を自動で縮めて、山に戻す (少なくなったら少しずつ戻す)
-	void SetCardBudget(int32 MaxCards) { LiveBudget = FMath::Max(5000, MaxCards); }
+	void SetCardBudget(int32 MaxCards)
+	{
+		const int32 NewBudget = FMath::Max(5000, MaxCards);
+		if (LiveBudget != NewBudget) { LiveBudget = NewBudget; Maintenance.RequestSweep(); }
+	}
 	float GetRangeScale() const { return RangeScale; }
 	// 処理ごとの時間 (ms の合計) の計測。ConsumeProfReport で 1フレームあたりの平均を文字列で返してリセットする
 	enum EProf { ProfSim, ProfSync, ProfShadow, ProfPileMesh, ProfAbsorb, ProfAvalanche, ProfFocus, ProfRefill, ProfDig, ProfFillLocal, ProfShellCompute, ProfShellFill, ProfShellBlocks, ProfSimStep, ProfSimCompute, ProfSimWriteBack, ProfCount };
@@ -440,7 +488,13 @@ protected:
 private:
 	jip::PileModel Pile;
 	TArray<FJIPObstacle> Obstacles;
+	TArray<FBox> CabinetSolids;
+	float CabinetMinX = 1.0e9f;
+	float CeilingZ = 1.0e9f;
+	bool SweepCabinet(const FVector3f& Start, const FVector3f& End, const FVector3f& Extent, FVector3f& OutHit, FVector3f& OutNormal) const;
 	TArray<FJIPLiveCard> Live;
+	jip::Packages LivePacks;
+	TArray<int32> LiveJokers; // Live の順を保つ
 	TArray<int32> AwakeList;
 	TArray<int32> MovedThisFrame;
 	FRandomStream Random;
@@ -451,6 +505,9 @@ private:
 	int32 HighlightedIndex = INDEX_NONE;
 	float DigAccumulator = 0.f;
 	float AbsorbTimer = 0.f;
+	jip::ShellMaintenance Maintenance;
+	FVector LastAbsorbView = FVector(1.0e9);
+	float LastAbsorbYaw = 0.f;
 	float MeshTimer = 0.f;
 	float LastSimMs = 0.f;
 	float LastSyncMs = 0.f;
@@ -470,9 +527,27 @@ private:
 	int32 ChunksX = 0;
 	int32 ChunksY = 0;
 	TSet<int32> DirtyChunks;
+	std::vector<int> MeshChanges;
+	TArray<FVector> MeshPoints;
+	TArray<FVector> ChunkVertices, ChunkNormals;
+	TArray<FVector2D> ChunkUV;
+	TArray<int32> ChunkTriangles;
+	TArray<int32> PendingChunks, ChunkGroup;
+	TArray<int32> WaitingForCook; // 初回の当たり判定を生成中に更新した区画
+	int32 PendingFrames = 0;
+	double PendingSince = 0.0;
+	void FlushChunks(bool bDrain);
 
 	// シミュレーションの作業領域
 	TArray<FJIPStepOut> StepScratch;
+	TArray<int32> ExpiredScratch, GoneScratch, AbsorbedScratch, FarScratch, HitScratch;
+	mutable TArray<int32> GridCandidates;
+	struct FCollectBin { int32 Count = 0; float SX = 0.f, SY = 0.f, MaxZ = -1.0e9f; };
+	mutable TArray<FCollectBin> CollectBins;
+	std::vector<jip::SpilledCard> SpillScratch;
+	std::vector<int> LoweredScratch;
+	std::vector<jip::Card> TakeScratch;
+	TArray<FTransform> SingleTransform;
 
 	void EnsureAssets();
 	void BuildGrid();
@@ -483,11 +558,13 @@ private:
 	void SettleOnSleep(int32 I, int32 Depth = 0);
 	// 表面に置くカードが、近くの止まっているカードと面どうしで交わらないように、上下にずらす量 (Z, cm) を求める
 	// bUnder: 相手の下にもぐらせる (下へずらす) / false: 相手の上に乗せる (上へずらす)。重なる相手が無ければ 0
-	float ShellClearance(const FVector3f& Pos, const FQuat4f& Rot, bool bUnder, int32 Skip = INDEX_NONE) const;
+	float ShellClearance(const FVector3f& Pos, const FQuat4f& Rot, bool bUnder, float* Spacing = nullptr) const;
 	bool bShellClearFix = true;
 	int32 ShellUnderKept = 0;
 	// 小区画ごとに「交わらずに置けなかったので、この時刻まで試し直さない」
 	TArray<float> ShellNoRoomUntil;
+	TSet<int32> RetryOnSleep; // 動いている間に見える穴が残ったブロック
+	TSet<int32> StillBlocked; // 静止中に置けなかった小区画。表と下層は別に扱う
 	double ShellClockBase = FPlatformTime::Seconds();
 	int32 ShellRejected = 0; // 診断: 交わらずに置けなかった枚数
 	bool bOverlapFix = true;   // 重なったカードのちらつき止め (十字の重なりの判定・同じ高さなら上に乗る・止まるときに乗せ直す)。-JIPNoOverlapFix で切って比べられる
@@ -497,15 +574,28 @@ public:
 	int32 GridValidate() const;
 private:
 	int32 GridIndexOf(const FVector3f& P) const;
-	bool bGridPendingMoves = false;
 	bool bGridCheck = false;
 	mutable int64 GridCheckCount = 0;
 	mutable int64 GridMismatchCount = 0;
 	template <typename VisitType>
 	void VisitGridCards(const TCHAR* Operation, const FVector3f& A, const FVector3f& B, float Radius, VisitType Visit) const;
+	jip::CardToolClock ToolClock;
+	double ToolSimMs = 0.0;
+	bool bStepped = false;
+	struct FHandInput
+	{
+		FVector Point = FVector::ZeroVector, Direction = FVector::ZeroVector;
+		float Rate = 0.f, Radius = 0.f;
+		bool bBlow = false;
+		bool bCarried = false;
+	};
+	FHandInput HandInput{};
+	void AdvancePhysics(float Dt, AJIPGameMode* Game = nullptr);
+	void DigStep(const FVector& Point, const FVector& ViewDir, float DeltaSeconds, float DigSpeedMultiplier, float Radius, bool bBlow);
 	void SimStep(float H);
 	void SyncInstances();
 	void UpdatePileMesh(bool bForceAll);
+	TArray<int64> ShellSeenCount;   // 補充に通知した枚数。メッシュの更新閾値とは別に持つ
 	TArray<int64> MeshBuiltCount;   // 山のメッシュを最後に作ったときの、セルごとの枚数 (カード1枚ぶんの高さの違いでは作り直さない)
 	void BuildChunk(int32 ChunkX, int32 ChunkY, bool bCreate);
 	void AbsorbFarCards();
@@ -513,12 +603,14 @@ private:
 	// インスタンスは使い回す (追加・削除をすると描画データが作り直され、前フレームの位置が消えて残像が出るため)
 	int32 InstanceCapacity = 0;
 	// 表面のカードの補充
-	struct FAbsorbCandidate { int32 Index; int32 Cell; float PileZ; };
-	TArray<FAbsorbCandidate> AbsorbCandidates;
+	jip::SweepOrder AbsorbOrder;
+	int32 AbsorbScan = 0, AbsorbRead = 0, AbsorbReturned = 0;
+	bool bAbsorbing = false;
+	TArray<int32> AbsorbCells; // 集計済みの札のセル。移動・削除した札は除く
+	void ForgetAbsorbCard(int32 Index);
 	TArray<int32> CellCardCount;
 	TArray<float> CellDigTime;
 	float ShellTimer = 0.f;
-	void CountCellCards();
 	void MarkShellRegion(const FVector& Center, float Radius, bool bDigging);
 	void RefillShell();
 	int32 SpawnOnCells(const TArray<int32>& Picks, bool bAwake);
@@ -539,7 +631,6 @@ private:
 	bool InDepthZone(float X, float Y) const;
 	// 下に足したカード (表面より低い層で眠っている)。周りを起こすときも動かさない
 	bool IsReserveCard(const FJIPLiveCard& C, float PileZ) const;
-	TArray<uint8> CellBusy;   // そのセルの上でカードが動いている
 	static constexpr float NoCover = -1.0e9f;
 	float LastShellMs = 0.f;
 	int32 LastShellSpawned = 0;
@@ -557,7 +648,8 @@ private:
 	int32 BuriedDebrisTotal = 0;
 	double AwakeAccum = 0.0;
 	TArray<uint8> ShellBlockFill;  // 被覆は変わらないが、範囲が変わって埋め直しが要るブロック
-	TArray<uint8> ShellBlockReq;   // 前回調べたときに範囲に入っていたブロック
+	TArray<uint32> ShellSkipped;   // 表示範囲外で飛ばしたセル (ブロックごとのビット列)
+	bool CoverViewChanged() const;
 	FVector LastCoverView = FVector(1.0e9);
 	float LastCoverYaw = 1.0e9f;
 	float CoverRadiusAt(float Dx, float Dy) const;
@@ -578,7 +670,6 @@ private:
 	TArray<uint8> ShellBlockDirty;
 	bool bShellAllDirty = true;       // 最初の1回は全部調べる
 	bool bShellIncremental = true;    // false (-ShellFull) なら従来どおり毎回全部調べる (比較用)
-	int32 ShellPatrol = 0;            // 取りこぼしの保険: 毎回数ブロックを順に調べ直す
 	FVector LastShellBlockFocus = FVector(1.0e9);
 	void EnsureShellBlocks();
 	void MarkShellBlocksAt(float X, float Y, float Margin);
@@ -589,7 +680,7 @@ private:
 	void ComputeShellCoverage();
 	bool MakeShellStamp(const FVector3f& Pos, const FQuat4f& Rot, FJIPShellStamp& Out) const;
 	void ApplyShellStamp(const FJIPShellStamp& S, int32 RowMin, int32 RowMax, int32 ColMin = 0, int32 ColMax = MAX_int32);
-	void StampCoverage(const FVector3f& Pos, const FQuat4f& Rot);
+	bool StampPlacement(const FVector3f& Pos, const FQuat4f& Rot, int32 GX, int32 GY);
 	// 層 (表面からの高さ) を記録する。傾いたカードは角が上下にはみ出すので、その分も
 	void SetStampLayers(FJIPShellStamp& St, const FVector3f& Pos, const FQuat4f& Rot, float Above) const;
 	float MaxCoverTop(float X, float Y, float Radius) const;
@@ -609,6 +700,20 @@ public:
 	FString PickDiag;
 private:
 	TArray<int32> LastPopIdx;
+	TArray<int32> LocalGaps, RefillGaps, BlockList;
+	TArray<TArray<int32>> BlockBuried;
+	TArray<FTransform> PlacementTransforms;
+	// 1セルの6行分。範囲外の被覆は書き換えない。
+	struct FLocalCover
+	{
+		uint64 Bare = 0, Thin = 0;
+		float X = 0.f, Y = 0.f, RadiusKey = 0.f;
+		int32 Depth = 0;
+	};
+	TArray<FLocalCover> LocalCover;
+	TArray<int64> LocalHeights;
+	void InvalidateLocal(const FVector3f& Pos);
+	void ResetLocalCover();
 	// 影を落とすカードの写しを作り直す (近くのカードが動いた・増減した・プレイヤーが動いたとき)
 	bool bShadowDirty = true;
 	float ShadowTimer = 0.f;
@@ -617,7 +722,17 @@ private:
 	float ShadowProxyScale = 1.f;   // 影を落とすカードの写しの大きさ (縦横)
 	float ShadowProxyLift = 0.f;    // 影を落とすカードの写しを、面の向きにずらす量 (cm)
 	FVector LastShadowFocus = FVector(1.0e9);
-	int32 ShadowCount = 0;
+	struct FShadowCandidate { int32 Index; float Distance2; uint64 Id; int32 Slot = INDEX_NONE; bool bMoved = false; };
+	struct FShadowSlot
+	{
+		uint64 Id = 0;
+		int32 Index = INDEX_NONE;
+	};
+	uint64 NextShadowId = 0;
+	TArray<FShadowCandidate> ShadowNear;
+	TArray<FShadowSlot> ShadowSlots;
+	TArray<int32> ShadowRemove;
+	TArray<FTransform> ShadowBatch;
 	void UpdateShadowCasters(float DeltaSeconds);
 	// bDepth: プレイヤーの近くは ShellDepthNear 枚重ねまで埋める
 	int32 PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool bDepth);
@@ -637,7 +752,7 @@ private:
 	void EnsureInstanceCapacity(int32 Needed);
 	FTransform HiddenTransform() const;
 
-	int32 AddLiveCard(const jip::Card& Data, const FVector3f& Pos, const FVector3f& Vel, const FQuat4f& Rot, const FVector3f& AngVel, bool bAwake);
+	int32 AddLiveCard(const jip::Card& Data, const FVector3f& Pos, const FVector3f& Vel, const FQuat4f& Rot, const FVector3f& AngVel, bool bAwake, const jip::Pack& Contents = {});
 	void RemoveLiveCards(TArray<int32>& Indices); // 添字は書き換えられる
 	void WakeCard(int32 Index);
 	void WakeRegion(const FVector& Center, float Radius);

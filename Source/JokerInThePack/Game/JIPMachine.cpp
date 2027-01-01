@@ -24,16 +24,6 @@ static_assert(sizeof("あ") == 4, "Source files must be compiled as UTF-8");
 
 namespace
 {
-	// ベルトの上での1個の長さ (cm)。カード・帯付きセット・紙箱で違う
-	float ItemLen(const jip::Card& C)
-	{
-		return C.IsBox() ? 14.f : (C.IsBandedSet() ? 10.f : 9.f);
-	}
-	float ItemGap(const jip::Card& Front, const jip::Card& Back)
-	{
-		return (ItemLen(Front) + ItemLen(Back)) * 0.5f + 0.5f;
-	}
-
 	// 英語 / 日本語 (システムの言語で切り替え)
 	FString MachineTr(const TCHAR* En, const TCHAR* Ja)
 	{
@@ -237,10 +227,70 @@ UStaticMeshComponent* AJIPMachine::MakePart(const TCHAR* Name, USceneComponent* 
 	C->SetRelativeRotation(Rot);
 	C->SetRelativeScale3D(Scale);
 	C->SetCollisionEnabled(bCollide ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
+	// 置く前の判定には、衝突する部品だけをクラスの既定値に控える
+	if (bCollide && HasAnyFlags(RF_ClassDefaultObject))
+	{
+		BodyParts.Add(FBodyPart{ Loc, Scale * 50.0, Rot, Mesh == CylinderMesh.Get() });
+	}
 	// 影を落とすのは大きな本体だけ。細かい部品 (パイプ・ランプ・縞・骨組みなど) は落とさない。
 	// 非 Nanite のメッシュが仮想シャドウマップを広く覆うと [VSM] の警告が出て重くなるため
 	C->CastShadow = bCollide;
 	return C;
+}
+
+bool AJIPMachine::OverlapsCapsule(const FVector& LocalCenter, float Radius, float HalfHeight, float BeltLength) const
+{
+	for (FBodyPart Part : BodyParts)
+	{
+		if (Kind == jip::EMachine::Conveyor) { Part.Half.X = Part.Center.X = BeltLength * 0.5; }
+		// 円柱・箱はすべて直立。カプセルの中心線分から部品までの最短距離
+		const FVector P = Part.Rotation.UnrotateVector(LocalCenter - Part.Center);
+		const double DZ = FMath::Max(0.0, FMath::Abs(P.Z) - (HalfHeight - Radius) - Part.Half.Z);
+		if (DZ >= Radius) { continue; }
+		const double DX = FMath::Max(0.0, (Part.bRound ? P.Size2D() : FMath::Abs(P.X)) - Part.Half.X);
+		const double DY = Part.bRound ? 0.0 : FMath::Max(0.0, FMath::Abs(P.Y) - Part.Half.Y);
+		if (DX * DX + DY * DY + DZ * DZ < Radius * Radius) { return true; }
+	}
+	return false;
+}
+
+void AJIPMachine::SaveExtra(TArray<uint8>& Out) const
+{
+	jip::Packages All;
+	GatherPacks(All);
+	const auto Bytes = All.Save();
+	Out.Reset();
+	if (!Bytes.empty()) { Out.Append(Bytes.data(), static_cast<int32>(Bytes.size())); }
+}
+
+void AJIPMachine::LoadExtra(const TArray<uint8>& Bytes)
+{
+	LoadedPacks.Load({ Bytes.GetData(), static_cast<size_t>(Bytes.Num()) });
+}
+
+static void ExpandMachineCards(const jip::Packages& All, const TArray<jip::Card>& Cards, TArray<jip::Card>& Out)
+{
+	std::vector<jip::Card> Expanded;
+	All.Expand({ Cards.GetData(), static_cast<size_t>(Cards.Num()) }, Expanded);
+	for (jip::Card& C : Expanded) { jip::ClearCollectorMark(C); }
+	if (!Expanded.empty()) { Out.Append(Expanded.data(), static_cast<int32>(Expanded.size())); }
+}
+
+void AJIPMachine::ExpandSavedCards(TArray<jip::Card>& Cards)
+{
+	TArray<jip::Card> Expanded;
+	ExpandMachineCards(LoadedPacks, Cards, Expanded);
+	Cards = MoveTemp(Expanded);
+	LoadedPacks = {};
+}
+
+void AJIPMachine::DrainPackedCards(TArray<jip::Card>& Out) const
+{
+	TArray<jip::Card> Cards;
+	PeekCards(Cards);
+	jip::Packages All;
+	GatherPacks(All);
+	ExpandMachineCards(All, Cards, Out);
 }
 
 UMaterialInstanceDynamic* AJIPMachine::Paint(UStaticMeshComponent* Part, const FLinearColor& Color, float Roughness, float Metallic, const FLinearColor& Emissive)
@@ -319,7 +369,9 @@ void AJIPGenerator::Tick(float DeltaSeconds)
 	Shake = FMath::FInterpTo(Shake, bRunning ? 1.f : 0.f, DeltaSeconds, 4.f);
 	const float T = GetWorld()->GetTimeSeconds();
 	Engine->SetRelativeLocation(FVector(-18.f + 0.5f * Shake * FMath::Sin(T * 90.f), 0.3f * Shake * FMath::Sin(T * 73.f), 92.f));
-	Glow->SetIntensity(bRunning ? 3.f + 0.6f * FMath::Sin(T * 13.f) : 0.f);
+	const AJIPGameMode* GM = GetGM();
+	const bool bSteady = GM && GM->GetSave() && GM->GetSave()->Options.bReduceFlashing;
+	Glow->SetIntensity(bRunning ? (bSteady ? 3.f : 3.f + 0.6f * FMath::Sin(T * 13.f)) : 0.f);
 }
 
 FString AJIPGenerator::GetPrompt(const AJIPGameMode* GM, const FVector& PlayerLocation) const
@@ -433,22 +485,19 @@ FVector AJIPCollector::GetIntake() const
 	return GetActorLocation() + FVector(0.f, 0.f, 8.f);
 }
 
-bool AJIPCollector::TakeOutput(jip::Card& Out)
+bool AJIPCollector::TakeOutput(jip::Card& Out, jip::Pack& Contents)
 {
-	if (Bin.Cards.empty()) { return false; }
-	Out = Bin.Cards.back();
-	Bin.Cards.pop_back();
+	if (!Bin.TakeOldest(Out)) { Contents.clear(); return false; }
+	Contents = LoadedPacks.RemoveFront();
 	return true;
 }
 
-void AJIPCollector::Tick(float DeltaSeconds)
+void AJIPCollector::StepMachine(float DeltaSeconds)
 {
-	Super::Tick(DeltaSeconds);
 	AJIPGameMode* GM = GetGM();
 	AJIPCardField* Field = GetField();
 	const bool bPlaying = GM && Field && GM->GetPhase() == EJIPPhase::Playing;
 
-	bool bRunning = false;
 	if (!bEnabled) { bWantsWork = false; }
 	if (bPlaying && bEnabled)
 	{
@@ -479,16 +528,26 @@ void AJIPCollector::Tick(float DeltaSeconds)
 			Opt.TubeMin = 45.f;
 			Opt.bLift = false;
 			const float Rate = jip::CollectorCardsPerSec(GM->GetSkills().Level(jip::ESkill::CollectorSpeed)) * PowerFactor * GM->GetBuffs().MachineSpeed;
-			TArray<jip::Card> Out;
-			Field->VacuumAt(Target, GetIntake(), DeltaSeconds, Rate, 55.f, FMath::Min(Bin.Room(), 64), Out, &Opt);
+			TArray<jip::Card>& Out = VacuumOutput;
+			Out.Reset();
+			jip::Packages SuckedPacks;
+			Field->VacuumAt(Target, GetIntake(), DeltaSeconds, Rate, 55.f, FMath::Min(Bin.Room(), 64), Out, SuckedPacks, &Opt);
+			// ロード時の展開後は空。回収中は箱の添字に合わせて使う。
+			LoadedPacks.Trim(Bin.Cards.size());
+			LoadedPacks.Append(SuckedPacks, Bin.Count());
 			for (jip::Card C : Out)
 			{
 				C.FaceUp = 1;
 				Bin.Add(C);
 			}
-			bRunning = true;
 		}
 	}
+}
+
+void AJIPCollector::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	const bool bRunning = bEnabled && bPowered && bWantsWork && PowerFactor > 0.01f;
 
 	FanSpeed = FMath::FInterpTo(FanSpeed, bRunning ? 900.f * PowerFactor : 0.f, DeltaSeconds, 3.f);
 	FanAngle = FMath::Fmod(FanAngle + FanSpeed * DeltaSeconds, 360.f);
@@ -520,7 +579,7 @@ bool AJIPCollector::Interact(AJIPGameMode* GM, const FVector& PlayerLocation)
 		GM->AddToast(MachineTr("Your box is full. Drop cards at the Discard Tray [Q].", "箱がいっぱい。ディスカードトレイで降ろそう [Q]"), FLinearColor(1.f, 0.6f, 0.4f), 2.5f);
 		return true;
 	}
-	const int32 N = Bin.TakeNonJokers(GM->HeldMutable(), Room);
+	const int32 N = LoadedPacks.TakeNonJokers(Bin, GM->HeldMutable(), GM->HeldPackages(), Room);
 	JIPAudio::Play(GM, EJIPSound::Pickup, 0.8f);
 	GM->AddToast(jip::IsJapanese() ? FString::Printf(TEXT("回収機の箱から %d枚 取り出した"), N) : FString::Printf(TEXT("Took %d cards from the collector"), N),
 		FLinearColor(0.5f, 0.9f, 1.f), 2.f);
@@ -645,11 +704,6 @@ void AJIPConveyor::SetLengthCm(float InLengthCm)
 	bItemsChanged = true;
 }
 
-int32 AJIPConveyor::MaxItems() const
-{
-	return FMath::Min(jip::ConveyorQueueCards, FMath::FloorToInt(jip::ConveyorTravelCm(LengthCm) / 9.5f) + 1);
-}
-
 void AJIPConveyor::BeginPlay()
 {
 	Super::BeginPlay();
@@ -690,16 +744,19 @@ FVector AJIPConveyor::GetEndPort() const
 void AJIPConveyor::GetInputPorts(TArray<FVector>& Out) const { Out.Add(GetStartPort()); }
 void AJIPConveyor::GetOutputPorts(TArray<FVector>& Out) const { Out.Add(GetEndPort()); }
 
-bool AJIPConveyor::CanTakeAtStart(float NewLen) const
+void AJIPConveyor::DrainCards(TArray<jip::Card>& Out)
 {
-	jip::Card NewLenCard;   // 長さだけ比べる
-	NewLenCard.Kind = NewLen >= 14.f ? static_cast<uint8>(jip::ECardKind::Box) : static_cast<uint8>(jip::ECardKind::Regular);
-	return Items.Num() < MaxItems() && (Items.Num() == 0 || Items.Last().S >= ItemGap(Items.Last().Card, NewLenCard));
+	DrainPackedCards(Out);
+	Items.Reset();
+	BlockedSteps = 0;
+	Packs = {};
+	bItemsChanged = true;
 }
 
-bool AJIPConveyor::AcceptInput(const jip::Card& C)
+bool AJIPConveyor::AcceptInput(const jip::Card& C, const jip::Pack& Contents)
 {
-	if (!CanTakeAtStart(ItemLen(C))) { return false; }
+	if (!jip::CanEnterBelt({ Items.GetData(), static_cast<size_t>(Items.Num()) }, jip::ConveyorTravelCm(LengthCm), C)) { return false; }
+	Packs.Insert(Items.Num(), Contents);
 	FItem It;
 	It.Card = C;
 	Items.Add(It);
@@ -709,13 +766,14 @@ bool AJIPConveyor::AcceptInput(const jip::Card& C)
 
 void AJIPConveyor::RefreshSink()
 {
+	const AJIPMachine* PreviousSink = Sink.Get();
 	Sink.Reset();
 	bSinkIsTray = false;
 	const AJIPGameMode* GM = GetGM();
 	if (!GM) { return; }
 	const FVector EP = GetEndPort();
 	float BestE = jip::ConnectorLinkCm;
-	TArray<FVector> Ports;
+	TArray<FVector>& Ports = PortScratch;
 	for (AJIPMachine* M : GM->GetMachines())
 	{
 		if (!M || M == this) { continue; }
@@ -733,6 +791,7 @@ void AJIPConveyor::RefreshSink()
 	{
 		bSinkIsTray = FVector::Dist2D(GM->GetTray()->GetDeliveryPoint(), EP) < 160.f;
 	}
+	if (!Sink.IsValid() || Sink.Get() != PreviousSink) { BlockedSteps = 0; }
 }
 
 void AJIPConveyor::RefreshSource()
@@ -742,7 +801,7 @@ void AJIPConveyor::RefreshSource()
 	if (!GM) { return; }
 	const FVector SP = GetStartPort();
 	float BestS = jip::ConnectorLinkCm;
-	TArray<FVector> Ports;
+	TArray<FVector>& Ports = PortScratch;
 	for (AJIPMachine* M : GM->GetMachines())
 	{
 		if (!M || M == this) { continue; }
@@ -771,45 +830,53 @@ void AJIPConveyor::RefreshSource()
 	}
 }
 
+void AJIPConveyor::Advance(float Speed)
+{
+	bItemsMoved |= jip::AdvanceBelt({ Items.GetData(), static_cast<size_t>(Items.Num()) }, jip::ConveyorTravelCm(LengthCm), Speed);
+}
+
+void AJIPConveyor::PassEnd(AJIPGameMode& GM)
+{
+	if (Items.IsEmpty() || !jip::AtBeltEnd(Items[0], jip::ConveyorTravelCm(LengthCm))) { BlockedSteps = 0; return; }
+	if (AJIPMachine* Dest = Sink.Get())
+	{
+		if (!Dest->AcceptInput(Items[0].Card, Packs.Front()))
+		{
+			// 固定刻みで連続して断られた時間だけ数える。
+			if (!IsOutputBlocked()) { ++BlockedSteps; }
+			return;
+		}
+	}
+	else if (bSinkIsTray) { GM.DeliverCard(Items[0].Card); }
+	else { BlockedSteps = 0; return; }
+	BlockedSteps = 0;
+	Items.RemoveAt(0, 1, EAllowShrinking::No);
+	Packs.RemoveFront();
+	bItemsChanged = true;
+}
+
+void AJIPConveyor::FeedStart(float Speed, int32 SpeedLevel)
+{
+	if (!Feed.Step()) { return; }
+	AJIPMachine* In = Source.Get();
+	const jip::Card* Next = In ? In->NextOutput() : nullptr;
+	if (!Next || !jip::CanEnterBelt({ Items.GetData(), static_cast<size_t>(Items.Num()) }, jip::ConveyorTravelCm(LengthCm), *Next)) { return; }
+	FItem It;
+	jip::Pack Contents;
+	if (!In->TakeOutput(It.Card, Contents)) { return; }
+	if (In->GetKind() == jip::EMachine::Collector) { jip::MarkCollectorOutput(It.Card); }
+	Packs.Insert(Items.Num(), Contents);
+	Items.Add(It);
+	bItemsChanged = true;
+	Feed.Loaded(Speed, SpeedLevel);
+}
+
 void AJIPConveyor::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	AJIPGameMode* GM = GetGM();
-	const bool bPlaying = GM && GM->GetPhase() == EJIPPhase::Playing;
+	const AJIPGameMode* GM = GetGM();
 	const float L = LengthCm;
-	const float Travel = jip::ConveyorTravelCm(LengthCm);
 	const float Speed = jip::ConveyorSpeedCm(GM ? GM->GetSkills().Level(jip::ESkill::ConveyorSpeed) : 0) * (GM ? GM->GetBuffs().MachineSpeed : 1.f);
-
-	if (bPlaying)
-	{
-		// ベルトの上のカードを進める (前のカードに詰まる)
-		for (int32 I = 0; I < Items.Num(); ++I)
-		{
-			const float Limit = (I == 0) ? Travel : Items[I - 1].S - ItemGap(Items[I - 1].Card, Items[I].Card);
-			Items[I].S = FMath::Min(Items[I].S + Speed * DeltaSeconds, Limit);
-		}
-		// 奥の端に着いたカードを、次の機械・コンベア・納品ボックスへ渡す
-		if (Items.Num() > 0 && Items[0].S >= Travel - 0.01f)
-		{
-			bool bPassed = false;
-			if (AJIPMachine* Out = Sink.Get()) { bPassed = Out->AcceptInput(Items[0].Card); }
-			else if (bSinkIsTray) { GM->DeliverCard(Items[0].Card); bPassed = true; }
-			if (bPassed) { Items.RemoveAt(0); bItemsChanged = true; }
-		}
-		// 手前の端に置かれる (回収機・仕分け機の OUT から)。前のコンベアからは相手が渡してくる
-		AJIPMachine* In = Source.Get();
-		if (In && !Cast<AJIPConveyor>(In) && CanTakeAtStart(14.f))
-		{
-			jip::Card C;
-			if (In->TakeOutput(C))
-			{
-				FItem It;
-				It.Card = C;
-				Items.Add(It);
-				bItemsChanged = true;
-			}
-		}
-	}
 
 	// ベルトの縞: カードがのっている間だけ流れる
 	StripeSpeed = FMath::FInterpTo(StripeSpeed, Items.Num() > 0 ? Speed : 0.f, DeltaSeconds, 4.f);
@@ -825,6 +892,9 @@ void AJIPConveyor::Tick(float DeltaSeconds)
 // 帯付きセットは「白い束 + 赤い帯」、箱は「茶色い紙箱」で、一目で区別できる
 void AJIPConveyor::UpdateCardInstances()
 {
+	JIPPerf::FScope Perf(JIPPerf::Belt);
+	const bool bCheckBelt = JIPPerf::bEnabled && BeltCheckTick++ % 120 == 0;
+	if (bInstancesReady && !bItemsChanged && !bItemsMoved && !bCheckBelt) { return; }
 	const AJIPGameMode* GM = GetGM();
 	const AJIPCardField* Field = GM ? GM->GetField() : nullptr;
 	if (!Field || !Field->GetCardMesh()) { return; }
@@ -846,69 +916,106 @@ void AJIPConveyor::UpdateCardInstances()
 		bInstancesReady = true;
 		bItemsChanged = true;
 	}
-	if (Items.Num() == 0 && !bItemsChanged) { return; }
 
 	const FQuat Flip(FVector(1.f, 0.f, 0.f), PI);                      // 裏向き
 	const FQuat Yaw(FVector(0.f, 0.f, 1.f), FMath::DegreesToRadians(-90.f)); // カードの長い辺をベルトの向きに
-	TArray<FTransform> XfCard, XfBand, XfStrap, XfBox;
-	XfCard.Init(Hidden, Cap);
-	XfBand.Init(Hidden, Cap);
-	XfStrap.Init(Hidden, Cap);
-	XfBox.Init(Hidden, Cap);
-	for (int32 I = 0; I < Items.Num() && I < Cap; ++I)
+	// バラ・束・帯・箱。空いた枠にも一度だけ隠す変換を送る。
+	UInstancedStaticMeshComponent* Parts[] = { CardInstances.Get(), BandInstances.Get(), StrapInstances.Get(), BoxInstances.Get() };
+	auto Visible = [](const TArray<FItem>& List, int32 I, int32 Part)
 	{
-		const jip::Card& C = Items[I].Card;
+		if (!List.IsValidIndex(I)) { return false; }
+		const jip::Card& C = List[I].Card;
+		return C.IsBox() ? Part == 3 : (C.IsBandedSet() ? Part == 1 || Part == 2 : Part == 0);
+	};
+	auto MakeTransform = [&](int32 I, int32 Part)
+	{
 		const float X = 10.f + Items[I].S;
-		if (C.IsBox())
+		if (Part == 3) { return FTransform(FQuat::Identity, FVector(X, 0.f, 15.9f), FVector(0.15f, 0.1f, 0.075f)); }
+		if (Part == 1) { return FTransform(FQuat::Identity, FVector(X, 0.f, 13.6f), FVector(0.105f, 0.07f, 0.03f)); }
+		if (Part == 2) { return FTransform(FQuat::Identity, FVector(X, 0.f, 13.65f), FVector(0.02f, 0.075f, 0.034f)); }
+		const jip::Card& C = Items[I].Card;
+		const float Jitter = FMath::DegreesToRadians(static_cast<float>((C.Rank * 7 + C.Suit * 3) % 9) - 4.f);
+		return FTransform(FQuat(FVector(0.f, 0.f, 1.f), Jitter) * Yaw * Flip, FVector(X, 0.f, 12.8f));
+	};
+	const int32 End = FMath::Min(Cap, FMath::Max(Items.Num(), DisplayedItems.Num()));
+	int32 Errors = 0;
+	for (int32 Part = 0; Part < 4; ++Part)
+	{
+		UInstancedStaticMeshComponent* Inst = Parts[Part];
+		if (bItemsChanged || bItemsMoved)
 		{
-			XfBox[I] = FTransform(FQuat::Identity, FVector(X, 0.f, 15.9f), FVector(0.15f, 0.1f, 0.075f));
+			for (int32 I = 0; I <= End; ++I)
+			{
+				const bool bNow = I < End && Visible(Items, I, Part);
+				const bool bOld = I < End && Visible(DisplayedItems, I, Part);
+				const bool bChanged = bNow != bOld || (bNow && (Items[I].S != DisplayedItems[I].S ||
+					(Part == 0 && (Items[I].Card.Rank != DisplayedItems[I].Card.Rank || Items[I].Card.Suit != DisplayedItems[I].Card.Suit))));
+				if (bChanged) { BeltBatch.Add(bNow ? MakeTransform(I, Part) : Hidden); }
+				else if (!BeltBatch.IsEmpty())
+				{
+					Inst->BatchUpdateInstancesTransforms(I - BeltBatch.Num(), BeltBatch, false, false, false);
+					BeltBatch.Reset();
+				}
+			}
 		}
-		else if (C.IsBandedSet())
+		if (bCheckBelt)
 		{
-			XfBand[I] = FTransform(FQuat::Identity, FVector(X, 0.f, 13.6f), FVector(0.105f, 0.07f, 0.03f));
-			XfStrap[I] = FTransform(FQuat::Identity, FVector(X, 0.f, 13.65f), FVector(0.02f, 0.075f, 0.034f));
-		}
-		else
-		{
-			const float Jitter = FMath::DegreesToRadians(static_cast<float>((C.Rank * 7 + C.Suit * 3) % 9) - 4.f);
-			XfCard[I] = FTransform(FQuat(FVector(0.f, 0.f, 1.f), Jitter) * Yaw * Flip, FVector(X, 0.f, 12.8f));
+			JIPPerf::FComparison ComparePerf;
+			for (int32 I = 0; I < Cap; ++I)
+			{
+				const FTransform Expected = Visible(Items, I, Part) ? MakeTransform(I, Part) : Hidden;
+				if (!Inst->PerInstanceSMData.IsValidIndex(I) || !Inst->PerInstanceSMData[I].Transform.Equals(Expected.ToMatrixWithScale(), 1.e-6)) { ++Errors; }
+			}
 		}
 	}
-	CardInstances->BatchUpdateInstancesTransforms(0, XfCard, false, false, false);
-	BandInstances->BatchUpdateInstancesTransforms(0, XfBand, false, false, false);
-	StrapInstances->BatchUpdateInstancesTransforms(0, XfStrap, false, false, false);
-	BoxInstances->BatchUpdateInstancesTransforms(0, XfBox, false, false, false);
-	if (bItemsChanged)
+	if (bItemsChanged || bCheckBelt)
 	{
 		for (int32 I = 0; I < Items.Num() && I < Cap; ++I)
 		{
+			if (!Visible(Items, I, 0)) { continue; }
 			const jip::Card& C = Items[I].Card;
-			if (C.IsBox() || C.IsBandedSet()) { continue; }
 			const float Data[4] = {
 				static_cast<float>(jip::AtlasFrontIndex(C)),
 				static_cast<float>(jip::AtlasBackIndex(C)),
 				C.Condition == 0 ? 1.f : (C.Condition == 1 ? 0.35f : 0.f),
 				0.f,
 			};
-			CardInstances->SetCustomData(I, TArrayView<const float>(Data, 4), false);
+			const auto& Actual = CardInstances->PerInstanceSMCustomData;
+			if (!Actual.IsValidIndex(I * 4 + 3)) { ++Errors; continue; }
+			for (int32 J = 0; J < 4; ++J)
+			{
+				if (Actual[I * 4 + J] == Data[J]) { continue; }
+				if (bItemsChanged) { CardInstances->SetCustomData(I, TArrayView<const float>(Data, 4), false); }
+				if (bCheckBelt && Actual[I * 4 + J] != Data[J]) { ++Errors; }
+				break;
+			}
 		}
-		bItemsChanged = false;
 	}
-	CardInstances->MarkRenderStateDirty();
-	BandInstances->MarkRenderStateDirty();
-	StrapInstances->MarkRenderStateDirty();
-	BoxInstances->MarkRenderStateDirty();
+	if (bCheckBelt) { JIPPerf::Check(JIPPerf::Belt, Errors); }
+	if (bItemsChanged || bItemsMoved)
+	{
+		DisplayedItems.Reset(Items.Num());
+		DisplayedItems.Append(Items);
+		bItemsChanged = false;
+		bItemsMoved = false;
+	}
+}
+
+float AJIPConveyor::GetCardsPerSecond() const
+{
+	const AJIPGameMode* GM = GetGM();
+	return jip::BeltFeed::CardsPerSecond(GM ? GM->GetSkills().Level(jip::ESkill::ConveyorSpeed) : 0, GM ? GM->GetBuffs().MachineSpeed : 1.f);
 }
 
 FString AJIPConveyor::GetStatus() const
 {
 	const bool bIn = Source.IsValid();
 	const bool bOut = Sink.IsValid() || bSinkIsTray;
-	const AJIPGameMode* GM = GetGM();
-	const float Speed = jip::ConveyorSpeedCm(GM ? GM->GetSkills().Level(jip::ESkill::ConveyorSpeed) : 0) * (GM ? GM->GetBuffs().MachineSpeed : 1.f);
-	const FString OutName = bSinkIsTray ? MachineTr("delivery box", "納品ボックス") : MachineTr("linked", "つながっている");
-	return jip::IsJapanese() ? FString::Printf(TEXT("コンベア %.1fm  入口 %s   出口 %s   速さ %.0f枚/秒   運搬中 %d枚"), LengthCm / 100.f, bIn ? TEXT("つながっている") : TEXT("なし (赤い印)"), bOut ? *OutName : TEXT("なし (赤い印)"), Speed / jip::ConveyorSpacingCm, Items.Num())
-		: FString::Printf(TEXT("Conveyor %.1f m  input %s   output %s   %.0f/s   carrying %d"), LengthCm / 100.f, bIn ? TEXT("linked") : TEXT("none (red mark)"), bOut ? *OutName : TEXT("none (red mark)"), Speed / jip::ConveyorSpacingCm, Items.Num());
+	const float Rate = GetCardsPerSecond();
+	const FString OutName = IsOutputBlocked() ? MachineTr("downstream full", "下流が満杯")
+		: bSinkIsTray ? MachineTr("delivery box", "納品ボックス") : MachineTr("linked", "つながっている");
+	return jip::IsJapanese() ? FString::Printf(TEXT("コンベア %.1fm  入口 %s   出口 %s   速さ %.1f枚/秒   運搬中 %d枚"), LengthCm / 100.f, bIn ? TEXT("つながっている") : TEXT("なし (赤い印)"), bOut ? *OutName : TEXT("なし (赤い印)"), Rate, Items.Num())
+		: FString::Printf(TEXT("Conveyor %.1f m  input %s   output %s   %.1f/s   carrying %d"), LengthCm / 100.f, bIn ? TEXT("linked") : TEXT("none (red mark)"), bOut ? *OutName : TEXT("none (red mark)"), Rate, Items.Num());
 }
 
 // ============================================================================
@@ -1087,35 +1194,43 @@ void AJIPSorter::GetOutputPorts(TArray<FVector>& Out) const
 	Out.Add(GetActorTransform().TransformPosition(FVector(0.f, BinOffsetCm + BinRadiusCm, 14.f)));
 }
 
-bool AJIPSorter::TakeOutput(jip::Card& Out)
+void AJIPSorter::DrainCards(TArray<jip::Card>& Out)
+{
+	DrainPackedCards(Out);
+	Model = jip::SorterModel();
+}
+
+bool AJIPSorter::TakeOutput(jip::Card& Out, jip::Pack& Contents)
 {
 	// 仕分け後の箱の先頭 (並びの小さい順) から1枚
 	if (Model.Out.empty()) { return false; }
 	Out = Model.Out.front();
+	Contents = Model.OutPacks.RemoveFront();
 	Model.Out.erase(Model.Out.begin());
 	return true;
 }
 
 int AJIPSorter::ReceiveCard(const jip::Card& C)
 {
-	if (InputRoom() <= 0) { return 0; }
-	Model.In.push_back(C);
-	return 1;
+	return Model.Accept(C, {}) ? 1 : 0;
+}
+
+void AJIPSorter::StepMachine(float DeltaSeconds)
+{
+	AJIPGameMode* GM = GetGM();
+	const bool bPlaying = GM && GM->GetPhase() == EJIPPhase::Playing;
+
+	if (bPlaying && bEnabled && bPowered && PowerFactor > 0.01f && Model.HasWork())
+	{
+		const float Rate = jip::SorterCardsPerSec(GM->GetSkills().Level(jip::ESkill::SorterSpeed)) * PowerFactor;
+		Model.Step(DeltaSeconds, Rate * GM->GetBuffs().MachineSpeed);
+	}
 }
 
 void AJIPSorter::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	AJIPGameMode* GM = GetGM();
-	const bool bPlaying = GM && GM->GetPhase() == EJIPPhase::Playing;
-
-	bool bWorking = false;
-	if (bPlaying && bEnabled && bPowered && PowerFactor > 0.01f && Model.HasWork())
-	{
-		const float Rate = jip::SorterCardsPerSec(GM->GetSkills().Level(jip::ESkill::SorterSpeed)) * PowerFactor;
-		Model.Step(DeltaSeconds, Rate * GM->GetBuffs().MachineSpeed);
-		bWorking = true;
-	}
+	const bool bWorking = bEnabled && bPowered && PowerFactor > 0.01f && Model.HasWork();
 
 	// 箱の中のカードの量 (円柱の高さ)
 	const float FIn = FMath::Clamp(static_cast<float>(Model.InputCount()) / static_cast<float>(jip::SorterBoxCapacity), 0.f, 1.f);
@@ -1194,7 +1309,7 @@ bool AJIPSorter::Interact(AJIPGameMode* GM, const FVector& PlayerLocation)
 			GM->AddToast(MachineTr("You're not carrying any cards.", "運ぶカードを持っていない"), FLinearColor(0.8f, 0.8f, 0.8f), 2.f);
 			return true;
 		}
-		const int32 N = Model.DepositFrom(Held);
+		const int32 N = Model.DepositFrom(Held, &GM->HeldPackages());
 		if (N <= 0)
 		{
 			JIPAudio::Play(GM, EJIPSound::Error, 0.4f);
@@ -1220,7 +1335,7 @@ bool AJIPSorter::Interact(AJIPGameMode* GM, const FVector& PlayerLocation)
 			GM->AddToast(MachineTr("Your box is full. Drop cards at the Discard Tray [Q].", "箱がいっぱい。ディスカードトレイで降ろそう [Q]"), FLinearColor(1.f, 0.6f, 0.4f), 2.5f);
 			return true;
 		}
-		const int32 N = Model.TakeTo(GM->HeldMutable(), Room);
+		const int32 N = Model.TakeTo(GM->HeldMutable(), Room, &GM->HeldPackages());
 		JIPAudio::Play(GM, EJIPSound::Pickup, 0.8f);
 		GM->AddToast(jip::IsJapanese() ? FString::Printf(TEXT("仕分け後の箱から %d枚 取り出した"), N) : FString::Printf(TEXT("Took %d sorted cards"), N), FLinearColor(0.8f, 0.7f, 1.f), 2.f);
 		return true;
@@ -1380,25 +1495,33 @@ void AJIPDroneBase::GetOutputPorts(TArray<FVector>& Out) const
 	Out.Add(GetActorTransform().TransformPosition(FVector(-95.f, 0.f, 20.f)));
 }
 
-bool AJIPDroneBase::TakeOutput(jip::Card& Out)
+bool AJIPDroneBase::TakeOutput(jip::Card& Out, jip::Pack& Contents)
 {
-	if (Bin.Cards.empty()) { return false; }
-	Out = Bin.Cards.back();
-	Bin.Cards.pop_back();
+	if (!Bin.TakeOldest(Out)) { Contents.clear(); return false; }
+	Contents = LoadedPacks.RemoveFront();
 	return true;
 }
 
 void AJIPDroneBase::PeekCards(TArray<jip::Card>& Out) const
 {
 	for (const jip::Card& C : Bin.Cards) { Out.Add(C); }
-	Out.Append(Cargo);
+	if (LoadedPacks.IsEmpty()) { Out.Append(Cargo); return; }
+	// LoadedPacks は箱の後ろに荷下ろし順 (末尾から) で並ぶ
+	for (int32 I = Cargo.Num() - 1; I >= 0; --I) { Out.Add(Cargo[I]); }
 }
 
 void AJIPDroneBase::DrainCards(TArray<jip::Card>& Out)
 {
-	for (const jip::Card& C : Bin.Cards) { Out.Add(C); }
+	if (LoadedPacks.IsEmpty()) { PeekCards(Out); }
+	else
+	{
+		TArray<jip::Card> Items;
+		for (const jip::Card& C : Bin.Cards) { Items.Add(C); }
+		for (int32 I = Cargo.Num() - 1; I >= 0; --I) { Items.Add(Cargo[I]); }
+		ExpandMachineCards(LoadedPacks, Items, Out);
+		LoadedPacks = {};
+	}
 	Bin.Cards.clear();
-	Out.Append(Cargo);
 	Cargo.Reset();
 }
 
@@ -1415,9 +1538,15 @@ FString AJIPDroneBase::StateText() const
 	}
 }
 
-void AJIPDroneBase::Tick(float DeltaSeconds)
+void AJIPDroneBase::Recall()
 {
-	Super::Tick(DeltaSeconds);
+	Target = FVector::ZeroVector;
+	if (State == EState::Docked) { DronePos = PadPos(); CheckTimer = 0.f; }
+	else { State = EState::Returning; }
+}
+
+void AJIPDroneBase::StepMachine(float DeltaSeconds)
+{
 	AJIPGameMode* GM = GetGM();
 	AJIPCardField* Field = GetField();
 	const bool bPlaying = GM && Field && GM->GetPhase() == EJIPPhase::Playing;
@@ -1435,6 +1564,7 @@ void AJIPDroneBase::Tick(float DeltaSeconds)
 
 	if (bPlaying)
 	{
+		if (!bCanFly && (State == EState::TakingOff || State == EState::ToTarget || State == EState::Collecting)) { Recall(); }
 		switch (State)
 		{
 		case EState::Docked:
@@ -1449,7 +1579,7 @@ void AJIPDroneBase::Tick(float DeltaSeconds)
 					UnloadAccum -= static_cast<float>(N);
 					while (N > 0 && Cargo.Num() > 0 && Bin.Room() > 0)
 					{
-						Bin.Add(Cargo.Pop());
+						Bin.Add(Cargo.Pop(EAllowShrinking::No));
 						--N;
 					}
 				}
@@ -1502,9 +1632,17 @@ void AJIPDroneBase::Tick(float DeltaSeconds)
 			Opt.AbsorbRadius = 34.f;
 			Opt.TubeMin = 45.f;
 			Opt.bLift = true;
-			TArray<jip::Card> Out;
-			Field->VacuumAt(Target, DronePos - FVector(0.f, 0.f, 12.f), DeltaSeconds, jip::DroneCardsPerSec(CapLv) * (bCanFly ? FMath::Max(PowerFactor, 0.35f) : 0.f), 75.f, FMath::Min(Cap - Cargo.Num(), 32), Out, &Opt);
-			for (jip::Card C : Out) { C.FaceUp = 1; Cargo.Add(C); }
+			TArray<jip::Card>& Out = VacuumOutput;
+			Out.Reset();
+			jip::Packages SuckedPacks;
+			Field->VacuumAt(Target, DronePos - FVector(0.f, 0.f, 12.f), DeltaSeconds, jip::DroneCardsPerSec(CapLv) * (bCanFly ? FMath::Max(PowerFactor, 0.35f) : 0.f), 75.f, FMath::Min(Cap - Cargo.Num(), 32), Out, SuckedPacks, &Opt);
+			for (jip::Card C : Out)
+			{
+				// 箱の後ろに荷降ろし順 (積んだ順の逆) で並べる。
+				LoadedPacks.Insert(Bin.Count(), SuckedPacks.RemoveFront());
+				C.FaceUp = 1;
+				Cargo.Add(C);
+			}
 			if (Out.Num() > 0) { IdleCollect = 0.f; } else { IdleCollect += DeltaSeconds; }
 
 			RetargetTimer -= DeltaSeconds;
@@ -1548,6 +1686,13 @@ void AJIPDroneBase::Tick(float DeltaSeconds)
 			break;
 		}
 	}
+}
+
+void AJIPDroneBase::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	const AJIPGameMode* GM = GetGM();
+	const bool bPlaying = GM && GM->GetPhase() == EJIPPhase::Playing;
 
 	// ドローンの見た目: ローターを回し、飛んでいるあいだは音を小さく鳴らす
 	const bool bAirborne = State != EState::Docked;
@@ -1592,7 +1737,7 @@ bool AJIPDroneBase::Interact(AJIPGameMode* GM, const FVector& PlayerLocation)
 		GM->AddToast(MachineTr("Your box is full. Drop cards at the Discard Tray [Q].", "箱がいっぱい。ディスカードトレイで降ろそう [Q]"), FLinearColor(1.f, 0.6f, 0.4f), 2.5f);
 		return true;
 	}
-	const int32 N = Bin.TakeNonJokers(GM->HeldMutable(), Room);
+	const int32 N = LoadedPacks.TakeNonJokers(Bin, GM->HeldMutable(), GM->HeldPackages(), Room);
 	JIPAudio::Play(GM, EJIPSound::Pickup, 0.8f);
 	GM->AddToast(jip::IsJapanese() ? FString::Printf(TEXT("基地の箱から %d枚 取り出した"), N) : FString::Printf(TEXT("Took %d cards from the drone base"), N), FLinearColor(0.5f, 0.9f, 1.f), 2.f);
 	if (N < Room && Bin.Count() > 0)
@@ -1864,29 +2009,18 @@ void AJIPProcessor::PeekCards(TArray<jip::Card>& Out) const
 
 void AJIPProcessor::DrainCards(TArray<jip::Card>& Out)
 {
-	for (const jip::Card& C : Model.In) { Out.Add(C); }
-	for (const jip::Card& C : Model.Out) { Out.Add(C); }
-	for (const jip::Card& C : Model.Stuck) { Out.Add(C); }
-	std::vector<jip::Card> Stacked;
-	Model.ExpandStacks(Stacked);
-	for (const jip::Card& C : Stacked) { Out.Add(C); }
-	Model.In.clear();
-	Model.Out.clear();
-	Model.Stuck.clear();
+	DrainPackedCards(Out);
 	Model = jip::ProcessorModel(Model.GetKind());   // スタックも空にする
 }
 
-void AJIPProcessor::Tick(float DeltaSeconds)
+void AJIPProcessor::StepMachine(float DeltaSeconds)
 {
-	Super::Tick(DeltaSeconds);
 	AJIPGameMode* GM = GetGM();
 	const bool bPlaying = GM && GM->GetPhase() == EJIPPhase::Playing;
 
 	if (IsSortBander()) { Model.SetBoxing(IsBoxing()); }
-	bool bWorking = false;
 	if (bPlaying && bEnabled && bPowered && PowerFactor > 0.01f)
 	{
-		const bool bBefore = Model.HasWork();
 		if (IsSortBander())
 		{
 			// 仕分けの速さは、仕分け速度スキルで上がる (仕分け機と同じ)
@@ -1896,8 +2030,13 @@ void AJIPProcessor::Tick(float DeltaSeconds)
 		{
 			Model.Step(DeltaSeconds * PowerFactor * (GM ? GM->GetBuffs().MachineSpeed : 1.f));
 		}
-		bWorking = bBefore;
 	}
+}
+
+void AJIPProcessor::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	const bool bWorking = bEnabled && bPowered && PowerFactor > 0.01f && Model.HasWork();
 
 	// 樽の中の量 (円柱の高さ)。IN は IN に溜まっている数、OUT は OUT に溜まっている数
 	const int32 InCap = IsBander() ? jip::ProcessorStockCards : (IsSortBander() ? jip::SorterBoxCapacity : jip::ProcessorInputItems);
@@ -1932,13 +2071,17 @@ void AJIPProcessor::Tick(float DeltaSeconds)
 
 	// 52枚への進み具合 (13本の棒。1本 = 4枚)。52枚たまると払い出されて、また0から
 	const int32 Lit = FMath::Clamp(Model.StackTotal() * 13 / jip::SetCards, 0, 13);
-	for (int32 B = 0; B < 16; ++B)
+	if (LastLit != Lit)
 	{
-		const bool bShow = B < Lit;
-		Bars[B]->SetVisibility(bShow);
-		if (!bShow) { continue; }
-		Bars[B]->SetRelativeScale3D(FVector(0.012f, 0.03f, 0.2f));
-		Bars[B]->SetRelativeLocation(FVector(39.5f, -27.f + B * 4.5f, 56.f));
+		LastLit = Lit;
+		for (int32 B = 0; B < 16; ++B)
+		{
+			const bool bShow = B < Lit;
+			Bars[B]->SetVisibility(bShow);
+			if (!bShow) { continue; }
+			Bars[B]->SetRelativeScale3D(FVector(0.012f, 0.03f, 0.2f));
+			Bars[B]->SetRelativeLocation(FVector(39.5f, -27.f + B * 4.5f, 56.f));
+		}
 	}
 
 	// ジョーカーが見つかったら、パトランプを回して音で知らせる (仕分け機と同じ)
@@ -1986,7 +2129,7 @@ bool AJIPProcessor::Interact(AJIPGameMode* GM, const FVector& PlayerLocation)
 			GM->AddToast(MachineTr("You're not carrying anything.", "運ぶものを持っていない"), FLinearColor(0.8f, 0.8f, 0.8f), 2.f);
 			return true;
 		}
-		const int32 N = Model.DepositFrom(Held);
+		const int32 N = Model.DepositFrom(Held, &GM->HeldPackages());
 		if (N <= 0)
 		{
 			JIPAudio::Play(GM, EJIPSound::Error, 0.4f);
@@ -2012,7 +2155,7 @@ bool AJIPProcessor::Interact(AJIPGameMode* GM, const FVector& PlayerLocation)
 			GM->AddToast(MachineTr("Your box is full. Drop cards at the Discard Tray [Q].", "箱がいっぱい。ディスカードトレイで降ろそう [Q]"), FLinearColor(1.f, 0.6f, 0.4f), 2.5f);
 			return true;
 		}
-		const int32 N = Model.TakeTo(GM->HeldMutable(), Room);
+		const int32 N = Model.TakeTo(GM->HeldMutable(), Room, &GM->HeldPackages());
 		JIPAudio::Play(GM, EJIPSound::Pickup, 0.8f);
 		GM->AddToast(jip::IsJapanese() ? FString::Printf(TEXT("OUT から %d個 取り出した"), N) : FString::Printf(TEXT("Took %d items from the output"), N), FLinearColor(0.8f, 0.7f, 1.f), 2.f);
 		return true;
@@ -2174,12 +2317,8 @@ void AJIPBuildGhost::HideRunPreviews(int32 From)
 	}
 }
 
-void AJIPBuildGhost::ShowConveyorRun(const FVector& Start, const TArray<FJIPConveyorSeg>& Segs, bool bValid, bool bSnapStart, bool bSnapEnd)
+void AJIPBuildGhost::MakeRunOutline(const FVector& Start, const TArray<FJIPConveyorSeg>& Segs, bool bSnapStart, bool bSnapEnd)
 {
-	if (Preview) { Preview->SetActorHiddenInGame(true); }
-	SetActorLocationAndRotation(FVector(0.f, 0.f, Start.Z), FRotator::ZeroRotator);
-	LastKind = -3;   // 次に普通の装置を出すときは、輪郭を作り直す
-	LastRingRadius = -1.f;
 	ClearSegments();
 	// 始点の印 (吸着していれば二重の輪)
 	const FVector2D S0(Start.X, Start.Y);
@@ -2205,13 +2344,49 @@ void AJIPBuildGhost::ShowConveyorRun(const FVector& Start, const TArray<FJIPConv
 		AddCircle(EndPt, 17.f, 12, 4.f);
 		if (bSnapEnd) { AddCircle(EndPt, 28.f, 16, 4.f); }
 	}
-	RebuildMesh();
-	SetAllMaterial(bValid ? Green.Get() : Red.Get());
-	bLastValid = bValid;
-	Light->SetIntensity(Segs.Num() > 0 ? 2.f : 0.f);
-	Light->SetLightColor(bValid ? FLinearColor(0.2f, 1.f, 0.3f) : FLinearColor(0.2f, 0.2f, 0.1f));
+}
+
+void AJIPBuildGhost::ShowConveyorRun(const FVector& Start, const TArray<FJIPConveyorSeg>& Segs, bool bValid, bool bSnapStart, bool bSnapEnd)
+{
+	JIPPerf::FScope Perf(JIPPerf::Ghost);
+	bool bSame = LastKind == -3 && LastRunStart == Start && bLastSnapStart == bSnapStart && bLastSnapEnd == bSnapEnd
+		&& LastRun.Num() == Segs.Num();
+	for (int32 I = 0; bSame && I < Segs.Num(); ++I)
+	{
+		const FRunPart& Old = LastRun[I];
+		bSame = Old.Start == Segs[I].Start && Old.Yaw == Segs[I].Yaw && Old.Length == Segs[I].Length;
+	}
+	if (!bSame)
+	{
+		if (Preview) { Preview->SetActorHiddenInGame(true); }
+		SetActorLocationAndRotation(FVector(0.f, 0.f, Start.Z), FRotator::ZeroRotator);
+		LastRunStart = Start;
+		bLastSnapStart = bSnapStart;
+		bLastSnapEnd = bSnapEnd;
+		LastRun.Reset(Segs.Num());
+		for (const FJIPConveyorSeg& S : Segs) { LastRun.Add({ S.Start, S.Yaw, S.Length }); }
+		LastRingRadius = -1.f;
+		MakeRunOutline(Start, Segs, bSnapStart, bSnapEnd);
+		RebuildMesh();
+		Light->SetIntensity(Segs.Num() > 0 ? 2.f : 0.f);
+	}
+	if (JIPPerf::Sample(JIPPerf::Ghost, 60))
+	{
+		JIPPerf::FComparison ComparePerf;
+		MakeRunOutline(Start, Segs, bSnapStart, bSnapEnd);
+		RebuildMesh(true);
+	}
+	if (bSame && bLastValid == bValid && RunPreviews.Num() >= Segs.Num()) { return; }
+	if (LastKind != -3 || bLastValid != bValid)
+	{
+		SetAllMaterial(bValid ? Green.Get() : Red.Get());
+		bLastValid = bValid;
+		Light->SetLightColor(bValid ? FLinearColor(0.2f, 1.f, 0.3f) : FLinearColor(0.2f, 0.2f, 0.1f));
+	}
+	LastKind = -3;
 
 	// 立体の見本: 1本ずつ、本物のコンベアを半透明で出す
+	const int32 Existing = RunPreviews.Num();
 	while (RunPreviews.Num() < Segs.Num())
 	{
 		AJIPMachine* M = SpawnPreviewActor(jip::EMachine::Conveyor, FTransform::Identity);
@@ -2223,9 +2398,15 @@ void AJIPBuildGhost::ShowConveyorRun(const FVector& Start, const TArray<FJIPConv
 	{
 		AJIPMachine* M = RunPreviews[I];
 		if (!M) { continue; }
-		M->SetActorLocationAndRotation(Segs[I].Start, FRotator(0.f, Segs[I].Yaw, 0.f));
-		if (AJIPConveyor* Cv = Cast<AJIPConveyor>(M)) { Cv->SetLengthCm(Segs[I].Length); }
-		M->SetActorHiddenInGame(false);
+		if (!bSame || I >= Existing)
+		{
+			M->SetActorLocationAndRotation(Segs[I].Start, FRotator(0.f, Segs[I].Yaw, 0.f));
+			if (AJIPConveyor* Cv = Cast<AJIPConveyor>(M))
+			{
+				if (I >= Existing || Cv->GetLengthCm() != Segs[I].Length) { Cv->SetLengthCm(Segs[I].Length); }
+			}
+			M->SetActorHiddenInGame(false);
+		}
 		if (RunPreviewValid[I] != bValid) { RunPreviewValid[I] = bValid; ApplyGhostTo(M, bValid); }
 	}
 	HideRunPreviews(Segs.Num());
@@ -2236,7 +2417,6 @@ void AJIPBuildGhost::ClearSegments()
 {
 	SegList.Reset();
 	UsedSegments = 0;
-	Mesh->ClearAllMeshSections();
 }
 
 void AJIPBuildGhost::SetAllMaterial(UMaterialInterface* M)
@@ -2251,16 +2431,12 @@ void AJIPBuildGhost::AddSegment(const FVector2D& A, const FVector2D& B, float Th
 }
 
 // 溜めた線分を、床の上の細長い板 (上向き) にして 1 つのメッシュにする
-void AJIPBuildGhost::RebuildMesh()
+void AJIPBuildGhost::RebuildMesh(bool bCheckOnly)
 {
-	Mesh->ClearAllMeshSections();
-	if (SegList.Num() == 0) { return; }
-	TArray<FVector> Verts;
-	TArray<int32> Tris;
-	TArray<FVector> Normals;
-	TArray<FVector2D> UV;
-	TArray<FColor> Colors;
-	TArray<FProcMeshTangent> Tangents;
+	auto& Verts = OutlineVertices;
+	auto& Tris = OutlineTriangles;
+	Verts.Reset(SegList.Num() * 4);
+	Tris.Reset(SegList.Num() * 12);
 	constexpr float Z = 2.f;
 	for (const FSeg& S : SegList)
 	{
@@ -2274,14 +2450,35 @@ void AJIPBuildGhost::RebuildMesh()
 		const FVector2D P0 = S.A - Ext - Half, P1 = S.B + Ext - Half, P2 = S.B + Ext + Half, P3 = S.A - Ext + Half;
 		const int32 Base = Verts.Num();
 		Verts.Add(FVector(P0.X, P0.Y, Z)); Verts.Add(FVector(P1.X, P1.Y, Z)); Verts.Add(FVector(P2.X, P2.Y, Z)); Verts.Add(FVector(P3.X, P3.Y, Z));
-		for (int32 K = 0; K < 4; ++K) { Normals.Add(FVector(0.f, 0.f, 1.f)); UV.Add(FVector2D(0.f, 0.f)); Colors.Add(FColor::White); Tangents.Add(FProcMeshTangent(1.f, 0.f, 0.f)); }
 		// 表と裏の両方 (どちらから見ても見える)
 		Tris.Add(Base + 0); Tris.Add(Base + 2); Tris.Add(Base + 1);
 		Tris.Add(Base + 0); Tris.Add(Base + 3); Tris.Add(Base + 2);
 		Tris.Add(Base + 0); Tris.Add(Base + 1); Tris.Add(Base + 2);
 		Tris.Add(Base + 0); Tris.Add(Base + 2); Tris.Add(Base + 3);
 	}
-	Mesh->CreateMeshSection(0, Verts, Tris, Normals, UV, Colors, Tangents, false);
+	const FProcMeshSection* Old = Mesh->GetProcMeshSection(0);
+	if (bCheckOnly)
+	{
+		int32 Errors = 0;
+		if (!Old || Old->ProcVertexBuffer.Num() != Verts.Num() || Old->ProcIndexBuffer.Num() != Tris.Num()) { ++Errors; }
+		else
+		{
+			for (int32 I = 0; I < Verts.Num(); ++I) { if (Old->ProcVertexBuffer[I].Position != Verts[I]) { ++Errors; } }
+			for (int32 I = 0; I < Tris.Num(); ++I) { if (Old->ProcIndexBuffer[I] != static_cast<uint32>(Tris[I])) { ++Errors; } }
+		}
+		JIPPerf::Check(JIPPerf::Ghost, Errors);
+		return;
+	}
+	if (Verts.IsEmpty()) { Mesh->ClearAllMeshSections(); return; }
+	// 全線分とも同じ両面の板。頂点数が同じなら位置だけ更新する。
+	if (Old && Old->ProcVertexBuffer.Num() == Verts.Num())
+	{
+		Mesh->UpdateMeshSection(0, Verts, {}, {}, {}, {});
+	}
+	else
+	{
+		Mesh->CreateMeshSection(0, Verts, Tris, {}, {}, {}, {}, false);
+	}
 }
 
 void AJIPBuildGhost::AddRect(const FVector2D& Center, const FVector2D& Size)

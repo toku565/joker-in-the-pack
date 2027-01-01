@@ -9,8 +9,10 @@
 #include "Game/JIPGameMode.h"
 #include "Game/JIPHUD.h"
 #include "Game/JIPInput.h"
+#include "Game/JIPMachine.h"
 #include "Game/JIPSaveGame.h"
 #include "InputCoreTypes.h"
+#include "InputKeyEventArgs.h"
 #include "Misc/CommandLine.h"
 
 AJIPPlayerController::AJIPPlayerController()
@@ -44,6 +46,7 @@ void AJIPPlayerController::SetTreeOpen(bool bOpen)
 	if (bTreeCursor == bOpen && !(bOpen && Lock != TreeCursorLock)) { return; }   // 開いたまま画面モードが変わったら、閉じ込め方だけ付け直す
 	const bool bWasOpen = bTreeCursor;
 	bTreeCursor = bOpen;
+	LastCursor = FVector2D(-1., -1.);
 	bShowMouseCursor = bOpen;
 	if (bOpen)
 	{
@@ -61,18 +64,76 @@ void AJIPPlayerController::SetTreeOpen(bool bOpen)
 	}
 }
 
+bool AJIPPlayerController::InputKey(const FInputKeyEventArgs& Params)
+{
+	// スティックは操作に使った値で判定する。方向ボタンも XInput が生値から合成する。
+	if (Params.Event == IE_Pressed || Params.Event == IE_DoubleClick)
+	{
+		const FKey& K = Params.Key;
+		const bool bLeftDirection = K == EKeys::Gamepad_LeftStick_Left || K == EKeys::Gamepad_LeftStick_Right
+			|| K == EKeys::Gamepad_LeftStick_Up || K == EKeys::Gamepad_LeftStick_Down;
+		const bool bRightDirection = K == EKeys::Gamepad_RightStick_Left || K == EKeys::Gamepad_RightStick_Right
+			|| K == EKeys::Gamepad_RightStick_Up || K == EKeys::Gamepad_RightStick_Down;
+		if (!bRightDirection && (!bLeftDirection || bTreeCursor)) { bUsingGamepad = Params.IsGamepad(); }
+	}
+	else if (Params.Event == IE_Axis && !Params.IsGamepad() && FMath::Abs(Params.AmountDepressed) > 0.01f) { bUsingGamepad = false; }
+	return Super::InputKey(Params);
+}
+
+void AJIPPlayerController::FlushPressedKeys()
+{
+	// フォーカス喪失で UE が生成する解放を短押しにしない。
+	InspectMouseTime = InspectTriggerTime = -1.0;
+	bKeysFlushed = true;
+	OptDirection = 0;
+	Super::FlushPressedKeys();
+}
+
+int32 AJIPPlayerController::OptionStep(float DeltaTime, bool bCapture, bool bSlider)
+{
+	// 設定内で新しく押したキーだけを、そのキーが離されるまで繰り返す。
+	for (const FKey& K : { EKeys::Left, EKeys::A, EKeys::Gamepad_DPad_Left, EKeys::Gamepad_LeftStick_Left,
+		EKeys::Right, EKeys::D, EKeys::Gamepad_DPad_Right, EKeys::Gamepad_LeftStick_Right })
+	{
+		if ((bCapture && !K.IsGamepadKey()) || !WasInputKeyJustPressed(K)) { continue; }
+		const int32 Step = (K == EKeys::Left || K == EKeys::A || K == EKeys::Gamepad_DPad_Left || K == EKeys::Gamepad_LeftStick_Left) ? -1 : 1;
+		OptRepeatKey = K;
+		OptDirection = bCapture || bSlider ? Step : 0;
+		bRepeatCapture = bCapture;
+		OptRepeat = 0.4f;
+		return Step;
+	}
+	if (!OptDirection || bCapture != bRepeatCapture || (!bCapture && !bSlider) || !IsInputKeyDown(OptRepeatKey))
+	{
+		OptDirection = 0;
+		return 0;
+	}
+	OptRepeat -= DeltaTime;
+	if (OptRepeat > 0.f) { return 0; }
+	OptRepeat = bCapture ? 0.09f : 0.05f;
+	return OptDirection;
+}
+
 void AJIPPlayerController::PlayerTick(float DeltaTime)
 {
 	struct FExtProf { double T0 = FPlatformTime::Seconds(); ~FExtProf() { GJIPProfExt[3] += (FPlatformTime::Seconds() - T0) * 1000.0; } } ExtProf;
 	Super::PlayerTick(DeltaTime);
+	const bool bIgnoreTap = bKeysFlushed;
+	bKeysFlushed = false;
+	FVector2D Cursor;
+	if (bTreeCursor && GetMousePosition(Cursor.X, Cursor.Y))
+	{
+		if (LastCursor.X >= 0. && !Cursor.Equals(LastCursor, 0.5)) { bUsingGamepad = false; }
+		LastCursor = Cursor;
+	}
 
 	AJIPGameMode* GM = GetWorld()->GetAuthGameMode<AJIPGameMode>();
 	AJIPCharacter* Ch = Cast<AJIPCharacter>(GetPawn());
 	if (!GM || !Ch) { return; }
 
-	if (WasInputKeyJustPressed(EKeys::F3)) { bShowDebug = !bShowDebug; }
 	AJIPHUD* CapHud = Cast<AJIPHUD>(GetHUD());
 	const bool bCapturing = CapHud && CapHud->IsCapturingKey();
+	if (!bCapturing && WasInputKeyJustPressed(EKeys::F3)) { bShowDebug = !bShowDebug; }
 #if JIP_DEBUG_TOOLS
 	if (!bCapturing && !GM->IsOptionsOpen())
 	{
@@ -87,17 +148,28 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 #endif
 
 	const EJIPPhase Phase = GM->GetPhase();
+	// 画面を閉じたとき、押しっぱなしのボタンで拾ったり投げたりしない
+	if (Phase != EJIPPhase::Playing || GM->IsOptionsOpen() || GM->IsTreeOpen() || GM->IsCodexOpen() || GM->IsInspectOpen())
+	{
+		bPicking = false;
+		UseSlot = INDEX_NONE;
+		InspectMouseTime = InspectTriggerTime = -1.0;
+	}
+	if (!GM->IsOptionsOpen()) { OptDirection = 0; }
 	const FJIPOptions& Opt = GM->GetOptions();
 	auto Key = [&Opt](EJIPAction A) { return JIPInput::GetKey(Opt, A); };
 	// ゲームパッド (ボタンは固定): 左スティック=移動 / 右スティック=視点 / A=ジャンプ / X=操作 / Y=めくる / B=壊す / LT=拾う / RT=道具 / LB・RB=ホットバー
 	//   L3=走る / R3=しゃがむ / Start=一時停止 / Back=スキルツリー / 十字キー 上=図鑑 下=ヘルプ 左=建設の切り替え 右=電源
-	auto Pad = [](EJIPAction A) -> FKey
+	const bool bBuilding = Ch->IsBuildSelected();
+	const bool bSnap = bBuilding && (Ch->IsConveyorSelected() || (Ch->GetMovingMachine() && Ch->GetMovingMachine()->GetKind() == jip::EMachine::Conveyor));
+	auto Pad = [bBuilding, bSnap](EJIPAction A) -> FKey
 	{
 		switch (A)
 		{
 		case EJIPAction::Jump: return EKeys::Gamepad_FaceButton_Bottom;
 		case EJIPAction::Interact: return EKeys::Gamepad_FaceButton_Left;
-		case EJIPAction::Flip: return EKeys::Gamepad_FaceButton_Top;
+		case EJIPAction::Flip: return bSnap ? EKeys::Invalid : EKeys::Gamepad_FaceButton_Top;
+		case EJIPAction::ConveyorLen: return bSnap ? EKeys::Gamepad_FaceButton_Top : EKeys::Invalid;
 		case EJIPAction::Demolish: return EKeys::Gamepad_FaceButton_Right;
 		case EJIPAction::Sprint: return EKeys::Gamepad_LeftThumbstick;
 		case EJIPAction::Crouch: return EKeys::Gamepad_RightThumbstick;
@@ -107,7 +179,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 		case EJIPAction::Help: return EKeys::Gamepad_DPad_Down;
 		case EJIPAction::BuildCycle: return EKeys::Gamepad_DPad_Left;
 		case EJIPAction::TogglePower: return EKeys::Gamepad_DPad_Right;
-		case EJIPAction::Pick: return EKeys::Gamepad_LeftTrigger;
+		case EJIPAction::Pick: return bBuilding ? EKeys::Invalid : EKeys::Gamepad_LeftTrigger;
 		default: return FKey();
 		}
 	};
@@ -116,6 +188,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	auto Released = [this, &Key, &Pad](EJIPAction A) { const FKey P = Pad(A); return WasInputKeyJustReleased(Key(A)) || (P.IsValid() && WasInputKeyJustReleased(P)); };
 	// メニュー用: 十字キーと左スティック、A (決定)、B (戻る)
 	auto JustAny = [this](std::initializer_list<FKey> Keys) { for (const FKey& K : Keys) { if (WasInputKeyJustPressed(K)) { return true; } } return false; };
+	if (Released(EJIPAction::Jump)) { Ch->StopJumping(); }
 	auto NavUp = [&]() { return JustAny({ EKeys::Up, EKeys::W, EKeys::Gamepad_DPad_Up, EKeys::Gamepad_LeftStick_Up }); };
 	auto NavDown = [&]() { return JustAny({ EKeys::Down, EKeys::S, EKeys::Gamepad_DPad_Down, EKeys::Gamepad_LeftStick_Down }); };
 	auto NavLeft = [&]() { return JustAny({ EKeys::Left, EKeys::A, EKeys::Gamepad_DPad_Left, EKeys::Gamepad_LeftStick_Left }); };
@@ -123,28 +196,38 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	auto NavOk = [&]() { return JustAny({ EKeys::Enter, EKeys::SpaceBar, EKeys::Gamepad_FaceButton_Bottom }); };
 	auto NavBack = [&]() { return JustAny({ EKeys::Escape, EKeys::Gamepad_FaceButton_Right }); };
 	// ---- オプション画面 (T) ----
-	if (!bCapturing && (Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused) && WasInputKeyJustPressed(Key(EJIPAction::Options)))
+	const bool bMenuKey = NavUp() || NavDown() || NavLeft() || NavRight() || NavOk() || NavBack();
+	const bool bOptionsShortcut = !bCapturing && WasInputKeyJustPressed(Key(EJIPAction::Options));
+	if (bOptionsShortcut && (Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused)
+		&& !GM->IsInspectOpen() && !GM->IsTreeOpen() && !GM->IsCodexOpen()
+		&& (Phase != EJIPPhase::Paused || !bMenuKey)
+		&& (!GM->IsOptionsOpen() || (!bMenuKey && !JustAny({ EKeys::Q, EKeys::E, EKeys::PageUp, EKeys::PageDown, EKeys::R }))))
 	{
+		OptDirection = 0;
 		GM->ToggleOptions();
 		JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f, GM->IsOptionsOpen() ? 1.f : 0.85f);
-		if (!GM->IsOptionsOpen()) { SetTreeOpen(Phase == EJIPPhase::Paused); return; }
+		Ch->SetSprintHeld(false);
+		SetTreeOpen(GM->IsOptionsOpen() || Phase == EJIPPhase::Paused);
+		return;
 	}
 	if ((Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused || Phase == EJIPPhase::Title) && GM->IsOptionsOpen())
 	{
 		AJIPHUD* Hud = Cast<AJIPHUD>(GetHUD());
 		Ch->SetSprintHeld(false);
-		if (bCapturing)
+		if (bCapturing && Hud)
 		{
 			// キー割り当て: 次に押したキーを割り当てる (Esc でやめる。マウスのボタン・ゲームパッドは割り当てない)
+			const int32 Step = OptionStep(DeltaTime, true, false);
 			if (NavBack()) { Hud->OptionsCancelCapture(); }
+			else if (WasInputKeyJustPressed(EKeys::Gamepad_FaceButton_Bottom)) { Hud->OptionsConfirmCandidate(); }
+			else if (Step) { Hud->OptionsCycleCandidate(Step); }
 			else
 			{
 				TArray<FKey> All;
 				EKeys::GetAllKeys(All);
 				for (const FKey& K : All)
 				{
-					if (!K.IsValid() || K.IsGamepadKey() || K.IsMouseButton() || K.IsAxis1D() || K.IsAxis2D() || K.IsAxis3D() || K == EKeys::AnyKey) { continue; }
-					if (WasInputKeyJustPressed(K)) { Hud->OptionsCaptureKey(K); break; }
+					if (JIPInput::IsBindingKey(K) && WasInputKeyJustPressed(K)) { Hud->OptionsCaptureKey(K); break; }
 				}
 			}
 			SetTreeOpen(true);
@@ -161,27 +244,15 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 			if (NavDown()) { Hud->OptionsMove(1); }
 			if (JustAny({ EKeys::Q, EKeys::PageUp, EKeys::Gamepad_LeftShoulder })) { Hud->OptionsTab(-1); }
 			if (JustAny({ EKeys::E, EKeys::PageDown, EKeys::Gamepad_RightShoulder })) { Hud->OptionsTab(1); }
-			if (WasInputKeyJustPressed(EKeys::R)) { Hud->OptionsResetTab(); }
+			if (JustAny({ EKeys::R, EKeys::Gamepad_FaceButton_Top })) { Hud->OptionsResetTab(); }
 			if (NavOk()) { Hud->OptionsActivate(); }
 			if (WasInputKeyJustPressed(EKeys::MouseScrollUp)) { Hud->OptionsWheel(-1); }
 			if (WasInputKeyJustPressed(EKeys::MouseScrollDown)) { Hud->OptionsWheel(1); }
-			const bool bLeftNow = NavLeft();
-			const bool bRightNow = NavRight();
-			if (bLeftNow) { Hud->OptionsChange(-1); OptRepeat = 0.4f; }
-			else if (bRightNow) { Hud->OptionsChange(1); OptRepeat = 0.4f; }
-			else if (Hud->OptionsSelectedIsSlider() && (IsInputKeyDown(EKeys::Left) || IsInputKeyDown(EKeys::A) || IsInputKeyDown(EKeys::Right) || IsInputKeyDown(EKeys::D)))
-			{
-				// スライダーは押し続けると連続して動く
-				OptRepeat -= DeltaTime;
-				if (OptRepeat <= 0.f)
-				{
-					OptRepeat = 0.05f;
-					Hud->OptionsChange((IsInputKeyDown(EKeys::Left) || IsInputKeyDown(EKeys::A)) ? -1 : 1);
-				}
-			}
+			const int32 Step = OptionStep(DeltaTime, false, Hud->OptionsSelectedIsSlider());
+			if (Step) { Hud->OptionsChange(Step); }
 			Hud->OptionsMouse(WasInputKeyJustPressed(EKeys::LeftMouseButton), IsInputKeyDown(EKeys::LeftMouseButton));
 		}
-		SetTreeOpen(GM->IsOptionsOpen()); // マウスカーソルを出す (ツリーと同じ入力モード)
+		SetTreeOpen(GM->IsOptionsOpen() || Phase != EJIPPhase::Playing); // マウスカーソルを出す (ツリーと同じ入力モード)
 		return; // 開いている間は動かない
 	}
 	// ---- 読み込み画面 ----
@@ -196,18 +267,21 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 		Ch->SetSprintHeld(false);
 		const double T = GetWorld()->GetTimeSeconds();
 		FRotator R = GM->GetStartRotation();
-		R.Yaw += 14.f * static_cast<float>(FMath::Sin(T * 0.15));
-		R.Pitch += 2.f * static_cast<float>(FMath::Sin(T * 0.11));
+		if (Opt.bScreenShake)
+		{
+			R.Yaw += 14.f * static_cast<float>(FMath::Sin(T * 0.15));
+			R.Pitch += 2.f * static_cast<float>(FMath::Sin(T * 0.11));
+		}
 		SetControlRotation(R);
 		SetTreeOpen(true);   // マウスカーソルを出す
 		if (AJIPHUD* Hud = Cast<AJIPHUD>(GetHUD()))
 		{
 			if (NavUp()) { Hud->UiNav(-1); }
-			if (NavDown()) { Hud->UiNav(1); }
-			if (NavLeft()) { Hud->UiAdjust(-1); }
-			if (NavRight()) { Hud->UiAdjust(1); }
+			else if (NavDown()) { Hud->UiNav(1); }
+			else if (NavLeft()) { Hud->UiAdjust(-1); }
+			else if (NavRight()) { Hud->UiAdjust(1); }
 			if (NavOk()) { Hud->UiConfirm(); }
-			if (NavBack()) { Hud->UiBack(); }
+			else if (NavBack()) { Hud->UiBack(); }
 			Hud->UiMouse(WasInputKeyJustPressed(EKeys::LeftMouseButton));
 		}
 		return;
@@ -216,7 +290,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	if (Phase == EJIPPhase::Playing && GM->IsInspectOpen())
 	{
 		Ch->SetSprintHeld(false);
-		if (NavBack() || WasInputKeyJustPressed(EKeys::LeftMouseButton) || WasInputKeyJustPressed(EKeys::Enter) || WasInputKeyJustPressed(EKeys::SpaceBar) || Just(EJIPAction::Interact))
+		if (NavBack() || NavOk() || WasInputKeyJustPressed(EKeys::LeftMouseButton) || (!bMenuKey && Just(EJIPAction::Interact)))
 		{
 			GM->CloseInspect();
 			JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f, 0.85f);
@@ -226,17 +300,27 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 		SetTreeOpen(GM->IsInspectOpen());
 		return;
 	}
+	// 図鑑を閉じる操作は、背後の建設や移動には渡さない
+	if (Phase == EJIPPhase::Playing && GM->IsCodexOpen())
+	{
+		Ch->SetSprintHeld(false);
+		if (NavBack() || Just(EJIPAction::Codex)) { GM->ToggleCodex(); }
+		else if (Just(EJIPAction::SkillTree)) { GM->ToggleTree(); }
+		else if (Just(EJIPAction::Pause)) { GM->ToggleCodex(); GM->TogglePause(); }
+		SetTreeOpen(GM->IsTreeOpen());
+		return;
+	}
 	// ---- スキルツリー (Tab) ----
 	if (Phase == EJIPPhase::Playing && GM->IsTreeOpen())
 	{
 		AJIPHUD* Hud = Cast<AJIPHUD>(GetHUD());
 		Ch->SetSprintHeld(false);
-		if (Just(EJIPAction::SkillTree) || NavBack())
+		if ((!bMenuKey && Just(EJIPAction::SkillTree)) || NavBack())
 		{
 			GM->ToggleTree();
 			JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f, 0.85f);
 		}
-		else if (WasInputKeyJustPressed(Key(EJIPAction::Codex)))
+		else if ((!bMenuKey && WasInputKeyJustPressed(Key(EJIPAction::Codex))) || WasInputKeyJustPressed(EKeys::Gamepad_FaceButton_Top))
 		{
 			GM->ToggleCodex();
 			JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f);
@@ -244,17 +328,17 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 		else if (Hud)
 		{
 			if (NavUp()) { Hud->TreeMove(0, -1); }
-			if (NavDown()) { Hud->TreeMove(0, 1); }
-			if (NavLeft()) { Hud->TreeMove(-1, 0); }
-			if (NavRight()) { Hud->TreeMove(1, 0); }
+			else if (NavDown()) { Hud->TreeMove(0, 1); }
+			else if (NavLeft()) { Hud->TreeMove(-1, 0); }
+			else if (NavRight()) { Hud->TreeMove(1, 0); }
 #if JIP_DEBUG_TOOLS
 			if (WasInputKeyJustPressed(EKeys::F9)) { GM->GrantTestChips(); }
 #endif
-			if (NavOk())
+			if (NavOk() && !Hud->IsTreeAnimating())
 			{
 				GM->TryBuySkill(static_cast<jip::ESkill>(Hud->GetTreeSelection()));
 			}
-			if (WasInputKeyJustPressed(EKeys::LeftMouseButton))
+			else if (WasInputKeyJustPressed(EKeys::LeftMouseButton) && !Hud->IsTreeAnimating())
 			{
 				const int32 Under = Hud->GetTreeSkillUnderMouse();
 				if (Under >= 0) { GM->TryBuySkill(static_cast<jip::ESkill>(Under)); }
@@ -289,22 +373,35 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	{
 		SetTreeOpen(true);   // マウスカーソルを出す
 		AJIPHUD* Hud = Cast<AJIPHUD>(GetHUD());
-		if (Just(EJIPAction::Pause))
+		if (!bMenuKey && Just(EJIPAction::Pause))
 		{
 			if (GM->GetSave()) { GM->GetSave()->Save(); }
 			GM->TogglePause();
+			SetTreeOpen(false);
 			return;
 		}
 		if (Hud)
 		{
 			if (NavUp()) { Hud->UiNav(-1); }
-			if (NavDown()) { Hud->UiNav(1); }
-			if (NavLeft()) { Hud->UiAdjust(-1); }
-			if (NavRight()) { Hud->UiAdjust(1); }
+			else if (NavDown()) { Hud->UiNav(1); }
+			else if (NavLeft()) { Hud->UiAdjust(-1); }
+			else if (NavRight()) { Hud->UiAdjust(1); }
 			if (NavOk()) { Hud->UiConfirm(); }
-			if (NavBack()) { Hud->UiBack(); }
+			else if (NavBack()) { Hud->UiBack(); }
 			Hud->UiMouse(WasInputKeyJustPressed(EKeys::LeftMouseButton));
 		}
+		SetTreeOpen(GM->GetPhase() != EJIPPhase::Playing || GM->IsOptionsOpen());
+		return;
+	}
+
+	// 開いたフレームの入力も、移動や道具に渡さない
+	if (Just(EJIPAction::SkillTree) || Just(EJIPAction::Codex))
+	{
+		Ch->SetSprintHeld(false);
+		if (Just(EJIPAction::SkillTree)) { GM->ToggleTree(); }
+		else { GM->ToggleCodex(); }
+		JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f);
+		SetTreeOpen(GM->IsTreeOpen());
 		return;
 	}
 
@@ -313,7 +410,10 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	GetInputMouseDelta(MX, MY);
 	FRotator R = GetControlRotation();
 	// コンベアは始点と終点で向きが決まるので、回さない (左クリックは「続けて置くのを終わる」)
-	const bool bRotatingBuild = Ch->IsBuildSelected() && !Ch->IsConveyorSelected() && (IsInputKeyDown(EKeys::LeftMouseButton) || IsInputKeyDown(EKeys::Gamepad_LeftTrigger));
+	const bool bLeftPress = JustAny({ EKeys::LeftMouseButton, EKeys::Gamepad_LeftTrigger });
+	const bool bLeftHold = IsInputKeyDown(EKeys::LeftMouseButton) || IsInputKeyDown(EKeys::Gamepad_LeftTrigger);
+	const bool bRotatingBuild = bBuilding && !Ch->IsConveyorSelected() && bLeftHold
+		&& (Ch->GetBuildTool() == AJIPCharacter::EBuildTool::Place || Ch->GetMovingMachine());
 	const float Sens = MouseSensitivity * Opt.MouseSens;
 	const float SignX = Opt.bInvertX ? -1.f : 1.f;
 	const float SignY = Opt.bInvertY ? -1.f : 1.f;
@@ -322,8 +422,8 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	// 右スティック (1秒に 150 度 x 感度)
 	const float PadX = GetInputAnalogKeyState(EKeys::Gamepad_RightX), PadY = GetInputAnalogKeyState(EKeys::Gamepad_RightY);
 	const float PadRate = 150.f * DeltaTime * Opt.MouseSens;
-	if (FMath::Abs(PadX) > 0.15f) { if (bRotatingBuild) { Ch->RotateBuildBy(PadX * PadRate * 0.3f * SignX); } else { R.Yaw += PadX * PadRate * SignX; } }
-	if (FMath::Abs(PadY) > 0.15f) { R.Pitch += PadY * PadRate * SignY * -1.f; }
+	if (FMath::Abs(PadX) > 0.15f) { bUsingGamepad = true; if (bRotatingBuild) { Ch->RotateBuildBy(PadX * PadRate * 0.3f * SignX); } else { R.Yaw += PadX * PadRate * SignX; } }
+	if (FMath::Abs(PadY) > 0.15f) { bUsingGamepad = true; R.Pitch += PadY * PadRate * SignY * -1.f; }
 	R.Pitch = FMath::ClampAngle(R.Pitch + MY * Sens * SignY, -89.5f, 89.5f);
 	R.Roll = 0.f;
 	SetControlRotation(R);
@@ -339,8 +439,8 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	if (IsInputKeyDown(Key(EJIPAction::MoveLeft))) { S -= 1.f; }
 	{
 		const float LX = GetInputAnalogKeyState(EKeys::Gamepad_LeftX), LY = GetInputAnalogKeyState(EKeys::Gamepad_LeftY);
-		if (FMath::Abs(LY) > 0.2f) { F += LY; }
-		if (FMath::Abs(LX) > 0.2f) { S += LX; }
+		if (FMath::Abs(LY) > 0.2f) { bUsingGamepad = true; F += LY; }
+		if (FMath::Abs(LX) > 0.2f) { bUsingGamepad = true; S += LX; }
 		F = FMath::Clamp(F, -1.f, 1.f);
 		S = FMath::Clamp(S, -1.f, 1.f);
 	}
@@ -361,68 +461,94 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	}
 	else { bCrouchToggled = false; Ch->SetCrouchHeld(Held(EJIPAction::Crouch)); }
 	if (Just(EJIPAction::Jump)) { Ch->Jump(); }
-	if (Released(EJIPAction::Jump)) { Ch->StopJumping(); }
 
 	// ---- カード ----
 	// 右クリック長押し: 掘る / 左クリック・E: 拾う (長押しで連続) / F: めくる
 	// 右クリック: ホットバーで選んでいる道具を使う
-	if (WasInputKeyJustPressed(EKeys::RightMouseButton) || WasInputKeyJustPressed(EKeys::Gamepad_RightTrigger)) { Ch->UseHeld(DeltaTime, true); }
-	else if (IsInputKeyDown(EKeys::RightMouseButton) || IsInputKeyDown(EKeys::Gamepad_RightTrigger)) { Ch->UseHeld(DeltaTime, false); }
+	const bool bUsePressed = JustAny({ EKeys::RightMouseButton, EKeys::Gamepad_RightTrigger });
+	const bool bSelectMachine = bUsePressed && bBuilding && Ch->GetBuildTool() != AJIPCharacter::EBuildTool::Place && !Ch->GetMovingMachine();
+	if (bSelectMachine) { Ch->UpdateAimedMachine(true); }
+	if (bUsePressed) { UseSlot = Ch->GetHotbarSlot(); }
+	else if (!IsInputKeyDown(EKeys::RightMouseButton) && !IsInputKeyDown(EKeys::Gamepad_RightTrigger)) { UseSlot = INDEX_NONE; }
+	if (UseSlot == Ch->GetHotbarSlot()) { Ch->UseHeld(DeltaTime, bUsePressed); }
+	else { UseSlot = INDEX_NONE; }
 	if (Just(EJIPAction::Flip)) { Ch->FlipAimed(); }
 	// 建設中は、左クリックを押したままマウスを左右に動かすと置く向きがまわる (カードは E で拾う)
-	const bool bBuilding = Ch->IsBuildSelected();
-	if (bBuilding && Ch->IsConveyorChaining() && (WasInputKeyJustPressed(EKeys::LeftMouseButton) || WasInputKeyJustPressed(EKeys::Gamepad_LeftTrigger))) { Ch->EndConveyorChain(); }
-	// スロットマシンの画面 (飾ったジョーカー) をクリックしたら、拡大表示を開く
-	if (!bBuilding && WasInputKeyJustPressed(EKeys::LeftMouseButton))
+	const bool bFinishChain = bBuilding && Ch->IsConveyorChaining() && bLeftPress;
+	if (bFinishChain) { Ch->EndConveyorChain(); }
+	// 建設中は左クリックの長押しが回転なので、スロットマシンを短くクリックして離したときだけ開く
+	if (bBuilding && !bIgnoreTap && !bFinishChain && !Ch->IsConveyorChaining() && !Ch->GetMovingMachine()
+		&& !(bRotatingBuild && (FMath::Abs(MX) > 0.01f || FMath::Abs(PadX) > 0.15f)))
 	{
-		if (GM->TryInspectJokerInView(Ch->GetViewLocation(), Ch->GetViewDirection()))
+		const double Now = GetWorld()->GetRealTimeSeconds();
+		const bool bOverScreen = bLeftPress && GM->GetJokerScreenInView(Ch->GetViewLocation(), Ch->GetViewRotation().Vector()) != INDEX_NONE;
+		auto Tapped = [&](const FKey& Button, double& PressTime)
 		{
+			if (WasInputKeyJustPressed(Button)) { PressTime = bOverScreen ? Now : -1.0; }
+			const bool bReleased = WasInputKeyJustReleased(Button);
+			const bool bTap = bReleased && PressTime >= 0.0 && Now - PressTime < 0.3;
+			if (bReleased || !IsInputKeyDown(Button)) { PressTime = -1.0; }
+			return bTap;
+		};
+		const bool bMouseTap = Tapped(EKeys::LeftMouseButton, InspectMouseTime);
+		const bool bTriggerTap = Tapped(EKeys::Gamepad_LeftTrigger, InspectTriggerTime);
+		if ((bMouseTap || bTriggerTap) && GM->TryInspectJokerInView(Ch->GetViewLocation(), Ch->GetViewRotation().Vector()))
+		{
+			InspectMouseTime = InspectTriggerTime = -1.0;
 			SetTreeOpen(true);
 			return;
 		}
 	}
-	// 建設中は左クリックの長押しが回転なので、スロットマシンを短くクリックして離したときだけ開く
-	if (bBuilding && !Ch->IsConveyorChaining() && !Ch->GetMovingMachine())
-	{
-		const double Now = GetWorld()->GetRealTimeSeconds();
-		if (WasInputKeyJustPressed(EKeys::LeftMouseButton) && GM->GetJokerScreenInView(Ch->GetViewLocation(), Ch->GetViewDirection()) >= 0) { InspectClickTime = Now; }
-		if (WasInputKeyJustReleased(EKeys::LeftMouseButton) && InspectClickTime >= 0.0 && Now - InspectClickTime < 0.3)
-		{
-			InspectClickTime = -1.0;
-			if (GM->TryInspectJokerInView(Ch->GetViewLocation(), Ch->GetViewDirection()))
-			{
-				SetTreeOpen(true);
-				return;
-			}
-		}
-		if (!IsInputKeyDown(EKeys::LeftMouseButton)) { InspectClickTime = -1.0; }
-	}
-	else { InspectClickTime = -1.0; }
+	else { InspectMouseTime = InspectTriggerTime = -1.0; }
 	const bool bPickPressed = (!bBuilding && WasInputKeyJustPressed(EKeys::LeftMouseButton)) || Just(EJIPAction::Pick);
 	const bool bPickHeld = (!bBuilding && IsInputKeyDown(EKeys::LeftMouseButton)) || Held(EJIPAction::Pick);
+	bPicking = bPickPressed || (bPicking && bPickHeld);
 	if (bPickPressed)
 	{
+		// 拾える札と飾り棚は PickAimed で更新した同じ照準を使う。
 		Ch->PickAimed();
+		if (!bBuilding && bLeftPress && Ch->GetAimedScreen() != INDEX_NONE
+			&& GM->TryInspectJokerInView(Ch->GetViewLocation(), Ch->GetViewRotation().Vector()))
+		{
+			bPicking = false;
+			SetTreeOpen(true);
+			return;
+		}
 		PickRepeat = 0.25f;
 	}
-	else if (bPickHeld)
+	else if (bPicking)
 	{
-		PickRepeat -= DeltaTime;
-		if (PickRepeat <= 0.f)
+		const float Interval = 1.f / GM->GetSkills().PickRate();
+		constexpr int32 MaxPicksPerFrame = 5;
+		// 長い停止のぶんは次のフレームまで貯め込まない。
+		PickRepeat = FMath::Max(PickRepeat - DeltaTime, -(MaxPicksPerFrame - 1) * Interval);
+		for (int32 I = 0; I < MaxPicksPerFrame && PickRepeat <= 0.f; ++I)
 		{
-			Ch->PickAimed();
-			PickRepeat += 1.f / GM->GetSkills().PickRate();   // 余りを持ち越して、フレームが粗くても平均の速さを保つ
-			if (PickRepeat < -0.05f) { PickRepeat = 0.f; }
+			const auto Before = GM->GetStack().Cards().size();
+			const int32 JokersBefore = GM->GetFoundJokers().Num();
+			if (!Ch->PickAimed())
+			{
+				PickRepeat = Interval;
+				break;
+			}
+			PickRepeat += Interval;
+			// 満杯なら打ち切り。役判定・ジョーカー発見の続きは次のフレームへ。
+			if (GM->GetHeldRoom() == 0) { PickRepeat = Interval; break; }
+			if (GM->GetStack().Cards().size() < Before || GM->GetFoundJokers().Num() != JokersBefore) { break; }
 		}
 	}
-	// Q: 近くの装置 (発電機・回収機・仕分け機) を操作する。何も無ければディスカードトレイ
-	if (Just(EJIPAction::Interact))
+	const bool bInteract = Just(EJIPAction::Interact);
+	const bool bDemolish = Just(EJIPAction::Demolish);
+	const bool bPower = Just(EJIPAction::TogglePower);
+	// 右クリックと V が同時でも、撤去した装置の奥を取り直さない。
+	if (!bSelectMachine && (bInteract || bDemolish || bPower)) { Ch->UpdateAimedMachine(true); }
+	if (bInteract)
 	{
 		if (!GM->InteractMachines(Ch->GetActorLocation())) { GM->SellHeldAtTray(Ch->GetActorLocation()); }
 	}
-	if (Just(EJIPAction::Demolish)) { Ch->DemolishAimed(); }
+	if (bDemolish) { Ch->DemolishAimed(); }
 	if (Just(EJIPAction::ConveyorLen)) { Ch->ToggleConveyorSnap(); }
-	if (Just(EJIPAction::TogglePower)) { Ch->ToggleAimedMachine(); }
+	if (bPower) { Ch->ToggleAimedMachine(); }
 	if (Just(EJIPAction::Help))
 	{
 		if (AJIPHUD* Hud = Cast<AJIPHUD>(GetHUD())) { Hud->ToggleHelp(); }
@@ -430,7 +556,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	if (Just(EJIPAction::BuildCycle))
 	{
 		if (Ch->IsBuildSelected()) { Ch->CycleBuildChoice(); }
-		else if (Ch->IsHotbarSlotAvailable(AJIPCharacter::SlotBuild)) { GM->AddToast(jip::IsJapanese() ? TEXT("装置を置くには [5] 建設 を選ぼう") : TEXT("Select [5] Build to place machines."), FLinearColor(0.8f, 0.8f, 0.8f), 2.5f); }
+		else if (Ch->IsHotbarSlotAvailable(AJIPCharacter::SlotBuild)) { GM->AddToast(jip::IsJapanese() ? TEXT("[5] 建設で装置を置こう") : TEXT("Select [5] Build to place machines."), FLinearColor(0.8f, 0.8f, 0.8f), 2.5f); }
 		else { GM->AddToast(jip::IsJapanese() ? TEXT("発電機・回収機・仕分け機はスキルツリー [Tab] で開放") : TEXT("Unlock generators, collectors and sorters in the skill tree [Tab]."), FLinearColor(0.8f, 0.8f, 0.8f), 2.5f); }
 	}
 
@@ -444,15 +570,4 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	if (WasInputKeyJustPressed(EKeys::MouseScrollDown)) { Ch->WheelBuild(1); }
 	if (WasInputKeyJustPressed(EKeys::Gamepad_LeftShoulder)) { Ch->CycleHotbar(-1); }
 	if (WasInputKeyJustPressed(EKeys::Gamepad_RightShoulder)) { Ch->CycleHotbar(1); }
-	if (Just(EJIPAction::SkillTree))
-	{
-		GM->ToggleTree();
-		JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f);
-		SetTreeOpen(GM->IsTreeOpen());
-	}
-	if (Just(EJIPAction::Codex))
-	{
-		GM->ToggleCodex();
-		JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f, GM->IsCodexOpen() ? 1.f : 0.85f);
-	}
 }

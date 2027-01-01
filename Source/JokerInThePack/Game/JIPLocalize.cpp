@@ -23,6 +23,8 @@ namespace
 			while (J < F.Len() && (F[J] == TEXT('.') || FChar::IsDigit(F[J]))) { ++J; }
 			if (J >= F.Len()) { Lit.AppendChar(F[I]); continue; }
 			const TCHAR Conv = F[J];
+			// 効果の「+15%」など、書式でない % は本文に残す
+			if (Conv != TEXT('d') && Conv != TEXT('f') && Conv != TEXT('s')) { Lit.AppendChar(F[I]); continue; }
 			if (!Lit.IsEmpty()) { FToken T; T.Text = Lit; Out.Add(T); Lit.Reset(); }
 			FToken P;
 			P.bPlaceholder = true;
@@ -48,8 +50,19 @@ namespace
 			for (const FZhRow& R : ZhRows)
 			{
 				const FString Ja = R.Ja, Zh = R.Zh;
-				if (Ja.Contains(TEXT("%"))) { FTemplate T; Tokenize(Ja, T.JaTokens); Tokenize(Zh, T.ZhTokens); Templates.Add(MoveTemp(T)); }
-				else { Exact.Add(Ja, Zh); if (Ja.Len() >= 2) { ByLength.Add(TPair<FString, FString>(Ja, Zh)); } }
+				if (Ja.Contains(TEXT("%")))
+				{
+					FTemplate T;
+					Tokenize(Ja, T.JaTokens);
+					if (T.JaTokens.Num() != 1 || T.JaTokens[0].bPlaceholder)
+					{
+						Tokenize(Zh, T.ZhTokens);
+						Templates.Add(MoveTemp(T));
+						continue;
+					}
+				}
+				Exact.Add(Ja, Zh);
+				if (Ja.Len() >= 2) { ByLength.Add(TPair<FString, FString>(Ja, Zh)); }
 			}
 			ByLength.Sort([](const TPair<FString, FString>& A, const TPair<FString, FString>& B) { return A.Key.Len() > B.Key.Len(); });
 		}

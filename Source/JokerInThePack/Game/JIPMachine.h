@@ -20,7 +20,7 @@ struct FJIPConveyorSeg;
 
 /**
  * 建設して置く装置の共通の土台。電力の状態・操作 (Q)・HUD に出す文字を持つ。
- * 動きは各装置の Tick で自分で行う (電力は GameMode が毎フレーム配る)。
+ * GameMode が全装置を固定刻みで進め、各装置の Tick で描画する。
  */
 UCLASS(Abstract)
 class JOKERINTHEPACK_API AJIPMachine : public AActor
@@ -31,6 +31,8 @@ public:
 	AJIPMachine();
 
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void StepMachine(float DeltaSeconds) {}
+	bool OverlapsCapsule(const FVector& LocalCenter, float Radius, float HalfHeight, float BeltLength) const;
 	jip::EMachine GetKind() const { return Kind; }
 	// 種類から、その装置のクラス (建てるとき・置く場所の立体の見本に使う)
 	static UClass* ClassForKind(jip::EMachine InKind);
@@ -62,12 +64,17 @@ public:
 	// 中にカードや燃料が残っているか (撤去できない)
 	virtual bool HasContents() const { return false; }
 	// コンベアでつなぐ: 出口からカードを1枚取り出す / 入口へカードを1枚受け取る (できたら true)
-	virtual bool TakeOutput(jip::Card& Out) { return false; }
-	virtual bool AcceptInput(const jip::Card& C) { return false; }
+	virtual const jip::Card* NextOutput() const { return nullptr; }
+	virtual bool TakeOutput(jip::Card& Out, jip::Pack& Contents) { return false; }
+	virtual bool AcceptInput(const jip::Card& C, const jip::Pack& Contents) { return false; }
 	// 撤去するとき、中のカードをすべて取り出す (その場に散らばらせる)
 	virtual void DrainCards(TArray<jip::Card>& Out) {}
 	// 中のカードを取り出さずに数える (オートセーブ用)
 	virtual void PeekCards(TArray<jip::Card>& Out) const {}
+	// 保存時は PeekCards と対にする。再開時は LoadExtra → ExpandSavedCards → SpillCards
+	void SaveExtra(TArray<uint8>& Out) const;
+	void LoadExtra(const TArray<uint8>& Bytes);
+	void ExpandSavedCards(TArray<jip::Card>& Cards);
 	// カードがぶつかる形 (地上のカードの物理に渡す)
 	virtual void AppendObstacles(TArray<FJIPObstacle>& Out) const {}
 	// 接続部 (ボール) の世界座標。コンベアの端の接続部が重なると、そこへ送る / そこから受け取る
@@ -87,6 +94,12 @@ public:
 	float ReachCm = 230.f;
 
 protected:
+	struct FBodyPart { FVector Center; FVector Half; FRotator Rotation; bool bRound; };
+	TArray<FBodyPart> BodyParts;
+	jip::Packages LoadedPacks;
+	virtual void GatherPacks(jip::Packages& Out) const {}
+	void DrainPackedCards(TArray<jip::Card>& Out) const;
+
 	AJIPGameMode* GetGM() const;
 	AJIPCardField* GetField() const;
 	// 電力の状態の言葉 (電力なし / 電力不足 60% / 稼働中)。Demand: いま電力を使いたいか
@@ -170,23 +183,28 @@ public:
 	AJIPCollector();
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void StepMachine(float DeltaSeconds) override;
 
 	virtual float GetLoadKw() const override { return (bEnabled && bWantsWork) ? jip::GetMachineDef(Kind).LoadKw : 0.f; }
 	virtual bool Interact(AJIPGameMode* GM, const FVector& PlayerLocation) override;
 	virtual FString GetPrompt(const AJIPGameMode* GM, const FVector& PlayerLocation) const override;
 	virtual FString GetStatus() const override;
 	virtual bool HasContents() const override { return Bin.Count() > 0; }
-	virtual void DrainCards(TArray<jip::Card>& Out) override { for (const jip::Card& C : Bin.Cards) { Out.Add(C); } Bin.Cards.clear(); }
+	// 帯付き・箱は、詰めた時の 52 枚に戻して出す
+	virtual void DrainCards(TArray<jip::Card>& Out) override { TArray<jip::Card> Items; PeekCards(Items); ExpandSavedCards(Items); Out.Append(Items); Bin.Cards.clear(); }
 	virtual void PeekCards(TArray<jip::Card>& Out) const override { for (const jip::Card& C : Bin.Cards) { Out.Add(C); } }
 	virtual void AppendObstacles(TArray<FJIPObstacle>& Out) const override;
 	virtual void GetOutputPorts(TArray<FVector>& Out) const override;
-	virtual bool TakeOutput(jip::Card& Out) override;
+	virtual const jip::Card* NextOutput() const override { return Bin.Cards.empty() ? nullptr : &Bin.Cards.front(); }
+	virtual bool TakeOutput(jip::Card& Out, jip::Pack& Contents) override;
 
 	// 吸い込む範囲の半径 (cm)。スキル (回収機範囲) で広がる
 	float GetRangeCm() const;
 
 private:
+	virtual void GatherPacks(jip::Packages& Out) const override { Out.Append(LoadedPacks, 0); }
 	jip::CardBin Bin;
+	TArray<jip::Card> VacuumOutput;
 	float Accum = 0.f;
 	float TargetTimer = 0.f;
 	FVector Target = FVector::ZeroVector;
@@ -228,13 +246,16 @@ public:
 	virtual FString GetStatus() const override;
 	virtual int64 GetCostCents() const override { return PaidCents >= 0 ? PaidCents : jip::ConveyorCostCents(LengthCm); }
 	virtual bool HasContents() const override { return Items.Num() > 0; }
-	virtual void DrainCards(TArray<jip::Card>& Out) override { for (const FItem& It : Items) { Out.Add(It.Card); } Items.Reset(); bItemsChanged = true; }
+	virtual void DrainCards(TArray<jip::Card>& Out) override;
 	virtual void PeekCards(TArray<jip::Card>& Out) const override { for (const FItem& It : Items) { Out.Add(It.Card); } }
 	virtual void AppendObstacles(TArray<FJIPObstacle>& Out) const override;
 	virtual void GetInputPorts(TArray<FVector>& Out) const override;
 	virtual void GetOutputPorts(TArray<FVector>& Out) const override;
 	// 前のコンベアが奥の端まで運んだカードを受け取る (手前の端に空きがあれば)
-	virtual bool AcceptInput(const jip::Card& C) override;
+	virtual bool AcceptInput(const jip::Card& C, const jip::Pack& Contents) override;
+	void Advance(float Speed);
+	void PassEnd(AJIPGameMode& GM);
+	void FeedStart(float Speed, int32 SpeedLevel);
 
 	FVector GetStartPort() const;
 	FVector GetEndPort() const;
@@ -242,6 +263,8 @@ public:
 	void SetLengthCm(float InLengthCm);
 	float GetLengthCm() const { return LengthCm; }
 	int32 NumItems() const { return Items.Num(); }
+	float GetCardsPerSecond() const;
+	bool IsOutputBlocked() const { return BlockedSteps >= 2 * jip::MachineStepsPerSecond; }
 	// 配置が変わったら、全ベルトの送り先を決めてから入口を調べる
 	void RefreshSink();
 	void RefreshSource();
@@ -249,15 +272,17 @@ public:
 	const AJIPMachine* GetSink() const { return Sink.Get(); }
 
 private:
-	// ベルトの上のカード1枚。S は運ばれた距離 (cm、0 = 手前の端)。先頭 (奥にいるもの) が配列の先頭
-	struct FItem
-	{
-		jip::Card Card;
-		float S = 0.f;
-	};
+	using FItem = jip::BeltItem;
+	jip::BeltFeed Feed;
+	int32 BlockedSteps = 0;
+	jip::Packages Packs;
+	virtual void GatherPacks(jip::Packages& Out) const override { Out.Append(Packs, 0); }
 	TArray<FItem> Items;
+	TArray<FItem> DisplayedItems;
+	uint32 BeltCheckTick = 0;
+	TArray<FTransform> BeltBatch;
+	TArray<FVector> PortScratch;
 	float LengthCm = jip::ConveyorLengthCm;
-	int32 MaxItems() const;
 	TWeakObjectPtr<AJIPMachine> Source;
 	TWeakObjectPtr<AJIPMachine> Sink;
 	bool bSinkIsTray = false;
@@ -266,8 +291,8 @@ private:
 	float StripeSpeed = 0.f;
 	bool bInstancesReady = false;
 	bool bItemsChanged = true;
+	bool bItemsMoved = false;
 	void UpdateCardInstances();
-	bool CanTakeAtStart(float NewLen) const;
 
 	static constexpr int32 NumStripes = 8;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Belt;
@@ -297,6 +322,7 @@ public:
 	AJIPSorter();
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void StepMachine(float DeltaSeconds) override;
 
 	virtual float GetLoadKw() const override { return (bEnabled && Model.HasWork()) ? jip::GetMachineDef(Kind).LoadKw : 0.f; }
 	virtual bool Interact(AJIPGameMode* GM, const FVector& PlayerLocation) override;
@@ -304,13 +330,7 @@ public:
 	virtual FString GetStatus() const override;
 	virtual int32 GetHeldJokers() const override { return Model.StuckJokers(); }
 	virtual bool HasContents() const override { return Model.InputCount() + Model.OutputCount() + Model.StuckJokers() > 0; }
-	virtual void DrainCards(TArray<jip::Card>& Out) override
-	{
-		for (const jip::Card& C : Model.In) { Out.Add(C); }
-		for (const jip::Card& C : Model.Out) { Out.Add(C); }
-		for (const jip::Card& C : Model.Stuck) { Out.Add(C); }
-		Model.In.clear(); Model.Out.clear(); Model.Stuck.clear();
-	}
+	virtual void DrainCards(TArray<jip::Card>& Out) override;
 	virtual void PeekCards(TArray<jip::Card>& Out) const override
 	{
 		for (const jip::Card& C : Model.In) { Out.Add(C); }
@@ -321,8 +341,9 @@ public:
 	virtual void AppendObstacles(TArray<FJIPObstacle>& Out) const override;
 	virtual void GetInputPorts(TArray<FVector>& Out) const override;
 	virtual void GetOutputPorts(TArray<FVector>& Out) const override;
-	virtual bool AcceptInput(const jip::Card& C) override { return ReceiveCard(C) > 0; }
-	virtual bool TakeOutput(jip::Card& Out) override;
+	virtual bool AcceptInput(const jip::Card& C, const jip::Pack& Contents) override { return Model.Accept(C, Contents); }
+	virtual const jip::Card* NextOutput() const override { return Model.Out.empty() ? nullptr : &Model.Out.front(); }
+	virtual bool TakeOutput(jip::Card& Out, jip::Pack& Contents) override;
 
 	// コンベアで送られてくるカード (ジョーカーも含む)。入った枚数を返す
 	int ReceiveCard(const jip::Card& C);
@@ -333,6 +354,7 @@ public:
 	static constexpr float BinHeightCm = 26.f;     // 樽の高さ
 
 private:
+	virtual void GatherPacks(jip::Packages& Out) const override { Out.Append(Model.InPacks, 0); Out.Append(Model.OutPacks, Model.InputCount()); }
 	jip::SorterModel Model;
 	float BeaconAngle = 0.f;
 	float AlarmTimer = 0.f;
@@ -372,6 +394,7 @@ public:
 	AJIPDroneBase();
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void StepMachine(float DeltaSeconds) override;
 
 	virtual float GetLoadKw() const override { return (bEnabled && State != EState::Docked) ? jip::GetMachineDef(Kind).LoadKw : 0.f; }
 	virtual bool Interact(AJIPGameMode* GM, const FVector& PlayerLocation) override;
@@ -382,15 +405,19 @@ public:
 	virtual void PeekCards(TArray<jip::Card>& Out) const override;
 	virtual void AppendObstacles(TArray<FJIPObstacle>& Out) const override;
 	virtual void GetOutputPorts(TArray<FVector>& Out) const override;
-	virtual bool TakeOutput(jip::Card& Out) override;
+	virtual const jip::Card* NextOutput() const override { return Bin.Cards.empty() ? nullptr : &Bin.Cards.front(); }
+	virtual bool TakeOutput(jip::Card& Out, jip::Pack& Contents) override;
+	void Recall();
 
 	// 行動範囲の半径 (cm)。スキル (ドローン範囲) で広がる
 	float GetRangeCm() const;
 
 private:
+	virtual void GatherPacks(jip::Packages& Out) const override { Out.Append(LoadedPacks, 0); }
 	enum class EState : uint8 { Docked, TakingOff, ToTarget, Collecting, Returning, Landing };
 	EState State = EState::Docked;
 	jip::CardBin Bin;
+	TArray<jip::Card> VacuumOutput;
 	TArray<jip::Card> Cargo;      // ドローンが持っているカード
 	FVector DronePos = FVector::ZeroVector;
 	FVector Target = FVector::ZeroVector;
@@ -437,6 +464,7 @@ public:
 	AJIPProcessor();
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void StepMachine(float DeltaSeconds) override;
 
 	virtual float GetLoadKw() const override { return (bEnabled && Model.HasWork()) ? jip::GetMachineDef(Kind).LoadKw : 0.f; }
 	virtual bool Interact(AJIPGameMode* GM, const FVector& PlayerLocation) override;
@@ -449,8 +477,9 @@ public:
 	virtual void AppendObstacles(TArray<FJIPObstacle>& Out) const override;
 	virtual void GetInputPorts(TArray<FVector>& Out) const override;
 	virtual void GetOutputPorts(TArray<FVector>& Out) const override;
-	virtual bool AcceptInput(const jip::Card& C) override { return Model.Accept(C); }
-	virtual bool TakeOutput(jip::Card& Out) override { return Model.TakeOutput(Out); }
+	virtual bool AcceptInput(const jip::Card& C, const jip::Pack& Contents) override { return Model.Accept(C, Contents); }
+	virtual const jip::Card* NextOutput() const override { return Model.Out.empty() ? nullptr : &Model.Out.front(); }
+	virtual bool TakeOutput(jip::Card& Out, jip::Pack& Contents) override { return Model.TakeOutput(Out, &Contents); }
 	virtual bool IsInReach(const FVector& PlayerLocation) const override;
 
 protected:
@@ -458,11 +487,12 @@ protected:
 	void Setup(jip::EMachine InKind);
 
 private:
+	virtual void GatherPacks(jip::Packages& Out) const override { Out.Append(Model.InPacks, 0); Out.Append(Model.OutPacks, Model.InputCount()); }
 	jip::ProcessorModel Model;
 	float Working = 0.f;
 	float BeaconAngle = 0.f;
 	float AlarmTimer = 0.f;
-	bool bBarFull[16] = {};
+	int32 LastLit = -1;
 	int32 Level() const;
 
 	enum class EPart : uint8 { None, Input, Machine, Output };
@@ -544,6 +574,13 @@ public:
 private:
 	UPROPERTY(Transient) TArray<TObjectPtr<AJIPMachine>> RunPreviews;
 	TArray<bool> RunPreviewValid;
+	struct FRunPart { FVector Start; float Yaw, Length; };
+	TArray<FRunPart> LastRun;
+	FVector LastRunStart = FVector::ZeroVector;
+	bool bLastSnapStart = false, bLastSnapEnd = false;
+	void MakeRunOutline(const FVector& Start, const TArray<FJIPConveyorSeg>& Segs, bool bSnapStart, bool bSnapEnd);
+	TArray<FVector> OutlineVertices;
+	TArray<int32> OutlineTriangles;
 	void HideRunPreviews(int32 From = 0);
 	AJIPMachine* SpawnPreviewActor(jip::EMachine Kind, const FTransform& T);
 	void ApplyGhostTo(AJIPMachine* Target, bool bValid);
@@ -575,7 +612,7 @@ private:
 	bool bLastRingPower = false;
 
 	void ClearSegments();
-	void RebuildMesh();
+	void RebuildMesh(bool bCheckOnly = false);
 	void SetAllMaterial(UMaterialInterface* M);
 	// 床の上の線分 (装置の座標) を1本足す
 	void AddSegment(const FVector2D& A, const FVector2D& B, float Thickness);

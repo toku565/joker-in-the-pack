@@ -163,6 +163,17 @@ bool AJIPDiscardTray::IsInReach(const FVector& Location) const
 	return FVector::Dist2D(Location, GetActorLocation()) < ReachRadius;
 }
 
+// 照準だけに使う天板と投入口（縁を含む）。歩行や投げ札の当たりは変えない。
+bool AJIPDiscardTray::HitsTop(const FVector& Start, const FVector& End) const
+{
+	const FTransform& TrayTransform = GetActorTransform();
+	const FVector A = TrayTransform.InverseTransformPosition(Start);
+	const FVector B = TrayTransform.InverseTransformPosition(End);
+	const FBox Top(FVector(-90., -50., 90.), FVector(90., 50., 96.));
+	const FBox Inlet(FVector(-20., -19., 90.), FVector(20., 19., 105.));
+	return FMath::LineBoxIntersection(Top, A, B, B - A) || FMath::LineBoxIntersection(Inlet, A, B, B - A);
+}
+
 FVector AJIPDiscardTray::GetDeliveryPoint() const
 {
 	return Slot->GetComponentLocation();

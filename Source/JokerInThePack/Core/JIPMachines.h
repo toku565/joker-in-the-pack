@@ -4,13 +4,17 @@
 // 見た目・設置・操作は Game/JIPMachine.* (アクター) が受け持つ。
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "JIPCoreTypes.h"
 
 namespace jip
 {
+	class PileModel;
+
 	enum class EMachine : uint8_t { Generator = 0, Collector, Sorter, Conveyor, DroneBase, Bander, Packer, SortBander, Count };
 	constexpr int NumMachines = static_cast<int>(EMachine::Count);
 	// 建設メニューの並び順 (列挙の値はセーブに入っているので変えず、表示順だけ変える。発電機 > コンベア > 回収機 > ドローン基地 > 仕分け機 > 帯掛け仕分け機 > 箱詰め仕分け機)
@@ -68,6 +72,8 @@ namespace jip
 		float CapKw = 0.f;    // 発電機: 出力
 		float LoadKw = 0.f;   // 装置: いま使いたい電力
 		bool bHasFuel = false;
+		bool bConveyor = false;
+		bool bEnabled = true;   // OFF でも範囲内かは調べる
 	};
 
 	struct PowerResult
@@ -77,7 +83,7 @@ namespace jip
 		std::vector<float> DrawKw;       // 発電機: いま出している電力
 	};
 
-	// 範囲内の発電機の出力を全部まとめて、つながっている装置に分ける (足りなければ全部が同じ割合で遅くなる)
+	// 発電機と、その範囲に入る装置を結び、つながったグループごとに出力を分ける
 	PowerResult SolvePower(const std::vector<PowerNode>& Nodes, float RadiusCm = PowerRadiusCm);
 
 	// ---- コンベア (電力は要らない) ----
@@ -92,11 +98,63 @@ namespace jip
 	// カードが運ばれる距離 (両端の接続部のぶんを引く)
 	inline float ConveyorTravelCm(float LengthCm) { return LengthCm - 20.f; }
 	// 建設費: 長さ 1m あたり $10 (300cm で $30)
-	inline int64_t ConveyorCostCents(float LengthCm) { return static_cast<int64_t>(3000.0 * static_cast<double>(LengthCm) / static_cast<double>(ConveyorLengthCm) + 0.5); }
+	inline int64_t ConveyorCostCents(float LengthCm)
+	{
+		const double Price = 3000.0 * static_cast<double>(LengthCm) / static_cast<double>(ConveyorLengthCm);
+		if (!(Price > 0.0)) { return 0; }
+		return Price >= static_cast<double>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(Price + 0.5);
+	}
 	constexpr float ConnectorLinkCm = 45.f;        // 接続部の中心どうしがこの距離以内 (= 接続部が重なっている) ならつながる
-	constexpr float ConveyorSpacingCm = 9.f;        // 載せるカードの間隔 (1秒に約15枚)
+	constexpr float ConveyorSpacingCm = 9.f;        // 通常札の長さ (搬出周期は BeltFeed)
 	constexpr int ConveyorQueueCards = 34;          // ベルト1本に載るカード (300 / 9 + 1)
 	constexpr float DeliveryRadiusCm = 100.f;       // 納品ボックスにこの距離 (水平) まで近づいたカードは納品される
+
+	constexpr int MachineStepsPerSecond = 60;
+	constexpr float MachineStepSeconds = 1.f / MachineStepsPerSecond;
+	constexpr int MaxMachineSteps = 12;
+	class MachineClock
+	{
+	public:
+		int Advance(float Seconds);
+	private:
+		double Steps = 0.0;
+	};
+
+	// 搬送中と機械の精算待ちだけ、売れる品の未使用欄に回収機の印を残す。
+	constexpr uint8_t CollectorMark = 0xff;
+	inline bool FromCollector(const Card& C) { return C.JokerId == CollectorMark && (C.IsRegular() || C.IsBandedSet() || C.IsBox()); }
+	inline void MarkCollectorOutput(Card& C)
+	{
+		if (C.IsRegular() || C.IsBandedSet() || C.IsBox()) { C.JokerId = CollectorMark; }
+	}
+	inline void ClearCollectorMark(Card& C) { if (FromCollector(C)) { C.JokerId = 0; } }
+
+	struct BeltItem
+	{
+		jip::Card Card;
+		float S = 0.f;   // 手前からの距離 (cm)。配列の先頭が一番奥
+	};
+
+	// 全ベルトを進めてから、継ぎ目の受け渡し、最後に装置からの搬出を行う
+	bool AdvanceBelt(std::span<BeltItem> Items, float Travel, float Speed);
+	bool CanEnterBelt(std::span<const BeltItem> Items, float Travel, const Card& Next);
+	inline bool AtBeltEnd(const BeltItem& First, float Travel) { return First.S >= Travel - 0.01f; }
+
+	class BeltFeed
+	{
+	public:
+		bool Step() { Remaining = Remaining > 0 ? Remaining - 100 : 0; return Remaining <= 0; }
+		void Loaded(float Speed, int Level);
+		// 通常札を切れ目なく搬出したときの毎秒枚数
+		static float CardsPerSecond(int Level, float SpeedMultiplier);
+	private:
+		int Remaining = 0;   // 1刻み = 100。空転中の貯め込みはしない
+	};
+
+	// 発電機の中心を原点にしたベルトの中点と向き
+	bool BeltHitsGenerator(double X, double Y, double DirX, double DirY, double Length);
+	bool BeltHitsPile(const PileModel& Pile, double X, double Y, double DirX, double DirY, double Length);
+	bool ReburyRemaining(PileModel& Pile, int JokerId, uint64_t Seed);
 
 	// ---- ドローン基地 (拠点) ----
 	// 基地から飛び立ったドローンが、持てるだけ (または範囲内のカードが無くなるまで) 集めて基地へ戻り、基地の箱に入れる。箱が満タンなら飛び立たない
@@ -142,7 +200,7 @@ namespace jip
 		const int L = Level < 0 ? 0 : (Level > MaxMachineSkillLevel ? MaxMachineSkillLevel : Level);
 		return 25.f * (1.f + 0.6f * static_cast<float>(L));
 	}
-	// コンベアのベルトの速さ (cm/秒): 100 → 1レベルごとに +40 (Lv5 で 300 = 1秒に約33枚)
+	// コンベアのベルトの速さ (cm/秒): 100 → 1レベルごとに +40 (Lv5 で 300)
 	inline float ConveyorSpeedCm(int Level)
 	{
 		const int L = Level < 0 ? 0 : (Level > MaxMachineSkillLevel ? MaxMachineSkillLevel : Level);
@@ -155,7 +213,7 @@ namespace jip
 	{
 	public:
 		explicit CardBin(int CapacityCards = CollectorBinCapacity) : Capacity(CapacityCards) {}
-		int Room() const { return Capacity - static_cast<int>(Cards.size()); }
+		int Room() const { return Capacity > Count() ? Capacity - Count() : 0; }
 		// 容量を変える (スキルのレベルで変わる箱に使う)。中身が多くても捨てない
 		void SetCapacity(int CapacityCards) { Capacity = CapacityCards; }
 		int Count() const { return static_cast<int>(Cards.size()); }
@@ -165,10 +223,38 @@ namespace jip
 		int Add(const Card& C);
 		// ジョーカー以外を Dst に移す。ジョーカーは箱に残る
 		int TakeNonJokers(std::vector<Card>& Dst, int MaxCount);
+		bool TakeOldest(Card& Result);
 		std::vector<Card> Cards;
 
 	private:
 		int Capacity;
+	};
+
+	constexpr int SetCards = 52;
+	// 通常札だけを2バイトずつ保存。完成品のある位置だけ中身を持つ
+	using Pack = std::vector<uint16_t>;
+	class Packages
+	{
+	public:
+		void Insert(int Index, const Pack& Cards);
+		Pack RemoveFront(int Count = 1);
+		const Pack& Front() const;
+		const Pack& At(int Index) const;
+		bool IsEmpty() const { return Entries.empty(); }
+		void RemoveSwap(int Index, int Last);
+		int TakeNonJokers(CardBin& Bin, std::vector<Card>& Held, Packages& Carried, int Room);
+		void Append(const Packages& Other, int Offset, int Limit = INT32_MAX);
+		void Trim(std::size_t Count);
+		void ReplaceTail(std::vector<Card>& Items, std::size_t Keep, std::span<const Card> Added = {}, const Packages* Contents = nullptr);
+		const Pack& AtBack(const std::vector<Card>& Items);
+		void Expand(std::span<const Card> Items, std::vector<Card>& Result) const;
+		std::vector<uint8_t> Save() const;
+		bool Load(std::span<const uint8_t> Bytes);
+		bool LoadHeld(std::span<const uint8_t> Bytes, std::span<const Card> Items);
+	private:
+		bool Decode(std::span<const uint8_t> Bytes, std::size_t MaxItems);
+		struct Entry { int Index; Pack Cards; };
+		std::vector<Entry> Entries;
 	};
 
 	// ---- カード仕分け機 ----
@@ -185,9 +271,9 @@ namespace jip
 	{
 	public:
 		// Src の後ろ (一番新しいもの) から、入るだけ移す。移した枚数を返す
-		int DepositFrom(std::vector<Card>& Src);
+		int DepositFrom(std::vector<Card>& Src, Packages* Carried = nullptr);
 		// 仕分け後の箱から Dst へ、先頭 (並びの小さい順) から MaxCount 枚まで移す
-		int TakeTo(std::vector<Card>& Dst, int MaxCount);
+		int TakeTo(std::vector<Card>& Dst, int MaxCount, Packages* Carried = nullptr);
 		// 本体にたまったジョーカーを1枚取り出す。無ければ false
 		bool TakeJoker(Card& Out);
 		// Rate: 1秒に仕分ける枚数 (電力が足りないときは減らして渡す)。仕分けた枚数を返す
@@ -196,7 +282,9 @@ namespace jip
 		int InputCount() const { return static_cast<int>(In.size()); }
 		int OutputCount() const { return static_cast<int>(Out.size()); }
 		int StuckJokers() const { return static_cast<int>(Stuck.size()); }
-		bool HasWork() const { return !In.empty() && static_cast<int>(Out.size()) < SorterBoxCapacity; }
+		bool HasWork() const { return !In.empty() && (In.front().IsJoker() || OutputCount() < SorterBoxCapacity); }
+		bool Accept(const Card& C, const Pack& Contents);
+		Packages InPacks, OutPacks;
 
 		std::vector<Card> In;     // 仕分け前の箱
 		std::vector<Card> Out;    // 仕分け後の箱 (並んだ状態)
@@ -212,7 +300,6 @@ namespace jip
 	constexpr int ProcessorOutputItems = 40;          // OUT に溜めておけるもの
 	constexpr float BanderSecondsPerSet = 3.f;        // 52枚そろったセットに帯を掛ける時間
 	constexpr float PackerSecondsPerBox = 2.f;        // 帯付きセット1つを箱に詰める時間
-	constexpr int SetCards = 52;                       // 帯付きセット1個 = 52枚。絵柄・数字・裏柄は問わない (どの52枚でもよい)
 
 	// 帯付きセット・箱は 52枚のカードにほどく (撤去したときに散らばらせる)。それ以外はそのまま入れる
 	void ExpandItem(const Card& Item, std::vector<Card>& Out);
@@ -234,14 +321,14 @@ namespace jip
 		explicit ProcessorModel(EProcessor InKind = EProcessor::Bander) : Kind(InKind) {}
 		EProcessor GetKind() const { return Kind; }
 		// 受け取る。入りきらなければ false (コンベアは待つ)
-		bool Accept(const Card& C);
+		bool Accept(const Card& C, const Pack& Contents = {});
 		// 時間を進める。CardsPerSec: 帯付け仕分け機が1秒に仕分ける枚数 (それ以外では使わない)
 		void Step(float DeltaSeconds, float CardsPerSec = 0.f);
 		// OUT の先頭から1つ取り出す
-		bool TakeOutput(Card& Out);
+		bool TakeOutput(Card& Out, Pack* Contents = nullptr);
 		// 手で入れる (Src の後ろから、入るだけ。入れた数を返す) / 手で取り出す
-		int DepositFrom(std::vector<Card>& Src);
-		int TakeTo(std::vector<Card>& Dst, int MaxCount);
+		int DepositFrom(std::vector<Card>& Src, Packages* Carried = nullptr);
+		int TakeTo(std::vector<Card>& Dst, int MaxCount, Packages* Carried = nullptr);
 
 		int InputCount() const { return static_cast<int>(In.size()); }
 		int OutputCount() const { return static_cast<int>(Out.size()); }
@@ -252,7 +339,7 @@ namespace jip
 		// ---- 帯付け仕分け機 ----
 		void SetBoxing(bool bOn) { bBoxing = bOn; }
 		bool IsBoxing() const { return bBoxing; }
-		int StackTotal() const { return StackedTotal; }
+		int StackTotal() const { return static_cast<int>(Pool.size()); }
 		int StuckJokers() const { return static_cast<int>(Stuck.size()); }
 		bool TakeJoker(Card& Result);
 		// 溜まっているカードをバラのカードにほどく (撤去したとき)
@@ -261,6 +348,7 @@ namespace jip
 
 		std::vector<Card> In;
 		std::vector<Card> Out;
+		Packages InPacks, OutPacks;
 
 	private:
 		EProcessor Kind;
@@ -270,9 +358,9 @@ namespace jip
 		int Produced = 0;
 		bool bBoxing = false;
 		float Accum = 0.f;
-		int StackedTotal = 0;
-		int Pool[3] = {};                        // 帯付け仕分け機に溜まっているバラのカード (状態ごとの枚数)
-		bool BuildFromPool();
+		Pack Pool;
+		bool bPoolFromCollector = false;
+		void BuildFromPool();
 		bool OutFull() const { return static_cast<int>(Out.size()) >= ProcessorOutputItems; }
 		bool TryBuildSet();
 	};

@@ -205,10 +205,24 @@ void JIPAudio::SkipGameMusicTrack()
 	if (GPlaylist.Comp.IsValid()) { GPlaylist.Comp->Stop(); }
 }
 
+void JIPAudio::StopGameMusic()
+{
+	if (UAudioComponent* Playing = GPlaylist.Comp.Get())
+	{
+		Playing->Stop();
+		Playing->DestroyComponent();
+	}
+	GPlaylist.Comp.Reset();
+	GPlaylist.Index = -1;
+	GPlaylist.Level = 0.f;
+	GPlaylist.Gap = 0.f;
+}
+
 void JIPAudio::TickBackground(const UObject* WorldContext, float DeltaSeconds, float TitleMusicLevel, float GameMusicLevel, float AmbientLevel)
 {
 	if (!WorldContext) { return; }
 	TickLoop(GTitleMusic, WorldContext, TEXT("S_MusicTitle"), TitleMusicLevel, MusicGain(), DeltaSeconds);
-	TickPlaylist(GPlaylist, WorldContext, GameMusicLevel, MusicGain(), DeltaSeconds);
+	if (GameMusicLevel > 0.f) { TickPlaylist(GPlaylist, WorldContext, GameMusicLevel, MusicGain(), DeltaSeconds); }
+	else { StopGameMusic(); }
 	TickLoop(GAmbient, WorldContext, TEXT("S_Ambient"), AmbientLevel * 0.55f, AmbientGain(), DeltaSeconds);   // 環境音は控えめに (初期の音量を下げた)
 }

@@ -1,12 +1,5 @@
 #pragma once
 
-// 開発用の道具 (テスト用チップ・ジョーカーを出すボタン・ジョーカーの目印) は、Shipping ビルドには入れない
-#if UE_BUILD_SHIPPING
-#define JIP_DEBUG_TOOLS 0
-#else
-#define JIP_DEBUG_TOOLS 1
-#endif
-
 #include "CoreMinimal.h"
 #include "Core/JIPMachines.h"
 #include "Core/JIPRules.h"
@@ -114,9 +107,9 @@ public:
 	// ---- プレイヤーの操作 ----
 	bool TryPickCard(int32 LiveIndex);
 	// 投げる: 右手の手札から一番新しいカードを取り出す。手札が空なら所持 (箱) から取り出す
-	bool TakeCardToThrow(jip::Card& OutCard);
+	bool TakeCardToThrow(jip::Card& OutCard, jip::Pack& Contents);
 	// 掃除機で吸ったカードを所持 (箱) に直接入れる (右手の手札・役判定は通さない)
-	void AddVacuumedCards(const TArray<jip::Card>& Cards);
+	void AddVacuumedCards(const TArray<jip::Card>& Cards, const jip::Packages& Contents);
 	// 所持 (箱) にあと何枚入るか
 	int32 GetHeldRoom() const { return FMath::Max(0, GetHeldCapacity() - static_cast<int32>(Held.size())); }
 	// 掃除機で吸い込める残り (The Dealer で、所持の容量より多く入る)
@@ -137,6 +130,11 @@ public:
 	void UnlockAchievement(int32 Index);   // JIPAch::EId。解除済みなら何もしない
 	bool HasAchievement(int32 Index) const;
 	const FJIPRunStats& GetRunStats() const { return Stats; }
+#if !UE_BUILD_SHIPPING
+	void GetBotSnapshot(FJIPRunSave& Out) const { BuildRunSave(Out); }
+	float GetBotCeiling() const { return BuiltCeiling; }
+	int32 GetBotBlowerMs() const { return BlowerMs; }
+#endif
 	void NoteCardsSold(int32 Count);
 	void UploadRankings(bool bFinal);      // Steam のリーダーボードに、いまの記録を送る (間隔を空ける。bFinal = 必ず送る)
 	// ---- ミッションとヒント ----
@@ -150,14 +148,15 @@ public:
 	void ShowHint(int32 Bit, const TCHAR* En, const TCHAR* Ja);
 	// ---- オートセーブ ----
 	void RequestAutoSave();        // 少しあとに保存する (続けて呼ばれても1回にまとめる)
-	void DoAutoSave(bool bSync);   // いま保存する。終了するときは bSync = true (書き終わるまで待つ)
+	bool DoAutoSave(bool bSync);   // 同期保存で書き込みに失敗したら false
 	const JIPAutoSave::FSummary& GetContinueSummary() const { return ContinueSummary; }
 	float GetAutoSaveFlash() const { return AutoSaveFlash; }
 	void ReturnToTitle();          // 今のランを記録して、タイトルへ戻る
 	void QuitToDesktop();          // 記録して、ゲームを終了する
 	void SetLanguage(int32 Index);
 	static void ApplyLanguageIndex(int32 Index); // 0 = 日本語 / 1 = English。保存する
-	bool HasContinue() const { return ContinueSummary.bValid; }
+	bool HasContinue() const { return ContinueSummary.bValid || (!bAutoTest && ContinueSummary.Issue == JIPAutoSave::EReadIssue::Unavailable); }
+	bool IsNoSaveRun() const { return bNoRunSave; }
 	float GetLoadingProgress() const { return FMath::Clamp(LoadingTime / MinLoadingSeconds, 0.f, 1.f); }
 	int32 GetRunCounter() const { return RunCounter; }
 	FRotator GetStartRotation() const { return StartRotation; }
@@ -180,6 +179,7 @@ public:
 	// ---- 装置 (発電機・回収機・仕分け機) ----
 	// 装置が所持 (箱) のカードを出し入れする
 	std::vector<jip::Card>& HeldMutable() { return Held; }
+	jip::Packages& HeldPackages();
 	// 仕分け機などが手で取り出したジョーカーを見つけたことにする
 	void ReportJokerFound(int32 JokerId) { OnJokerFound(JokerId); }
 	const TArray<TObjectPtr<AJIPMachine>>& GetMachines() const { return Machines; }
@@ -218,6 +218,7 @@ public:
 	void ShowRangeRing(const FVector& Center, float Radius, bool bPower);
 	void HideRangeRing();
 	// 納品ボックスへの自動納品 (コンベアの終点・近づいたカード)。まとめて売って、チップにする
+	void CollectTrayCards();
 	// bByMachine: コンベアなど機械からの納品 = true / 投げた・手持ちの納品 = false (ポップの文字色が変わる)
 	void DeliverCard(const jip::Card& C, bool bByMachine = true);
 	// テスト用: スキルツリーのボタンで、押すたびに $100,000 もらえる
@@ -274,6 +275,7 @@ public:
 	const TArray<int32>& GetFoundJokers() const { return FoundJokers; }
 	int32 GetJokersTotal() const;
 	const TArray<FJIPToast>& GetToasts() const { return Toasts; }
+	TArrayView<FJIPToast> GetSaveNotices() { return SaveNotices; }
 	bool IsCodexOpen() const { return bShowCodex; }
 	bool IsTreeOpen() const { return bShowTree; }
 	const jip::SkillTree& GetSkills() const { return Skills; }
@@ -308,19 +310,22 @@ private:
 
 	jip::CardStack Stack{ 7 };
 	std::vector<jip::Card> Held;
+	jip::Packages HeldPacks;
 	jip::BuffState Buffs;
 	TArray<int32> FoundJokers;
 	int64 ChipsCents = 0;
 	double Elapsed = 0.0;
 	double SpeedRecord = -1.0;
-	struct FEarning { double Time; int64 Cents; bool bMachine; };
-	TArray<FEarning> Earnings;
+	TArray<FJIPEarning> Earnings;
 	int64 AutoCentsLastMinute = 0;
 	float DemandKW = 0.f;
 	float SupplyKW = 0.f;
 	int32 HeldJokerCount = 0;
 	float NearestJokerMeters = 0.f;
 	TArray<FJIPToast> Toasts;
+	// 通常の通知で押し出されないようにし、同じ種類の失敗はまとめる
+	enum ESaveNotice { RunWriteNotice, ProfileNotice, RunStatusNotice, LoadHintNotice, NumSaveNotices };
+	FJIPToast SaveNotices[NumSaveNotices];
 	bool bShowCodex = false;
 	bool bShowTree = false;
 	bool bShowOptions = false;
@@ -338,6 +343,7 @@ private:
 	void NoteNewTool(jip::ESkill Skill, bool bHadBuild);
 	// 最後のミッション (ジョーカーを見つけよう) では、決まったジョーカーを1枚、山の表面に出す
 	bool bGuideJokerChecked = false;
+	int32 DroppedGuideId = 0;   // 既に地上にある札を案内するときは0
 	float GuideJokerTimer = 0.f;
 	bool bGuideRetry = false;
 	FVector GuideAttemptFrom = FVector::ZeroVector;
@@ -409,6 +415,8 @@ private:
 	void ShowRunStartToasts();
 	int32 MissionIndex = 0;
 	int32 MissionProgress = 0;
+	int32 VacuumCards = 0;
+	bool bConveyorDelivered = false;
 	FJIPRunStats Stats;
 	TArray<TPair<double, int32>> CardEvents;   // (時刻, 納品枚数)。毎分の枚数用
 	float StatsTimer = 0.f;
@@ -423,6 +431,7 @@ private:
 	void PlacePlayerFromSave(const FJIPRunSave& Save);
 	int32 SpillCards(const TArray<jip::Card>& In, const FVector& Base, float Spread);   // 箱詰め・帯付きはほどいて、その場に散らばらせる。散らばした枚数を返す
 	JIPAutoSave::FSummary ContinueSummary;
+	bool bNoRunSave = false;   // 退避できず、保存なしでの開始を確認したラン
 	float AutoSaveTimer = 0.f;
 	// ウィンドウモード・解像度の変更は、少し待ってから (連続して切り替えたときに暗転して戻らなくなるのを避ける)、変わったときだけ 1 回で反映する
 	bool bWinPending = false;
@@ -437,7 +446,8 @@ private:
 	bool bLoadPending = false;
 	bool bLoadedRun = false;
 	void ShowLoadFailure();
-	void SaveBeforeExit();
+	bool SaveBeforeExit(bool bCanPrompt);
+	void ShowDeleteFailure();
 	bool bExitSaveStarted = false;
 	TWeakObjectPtr<UGameViewportClient> ExitViewport;
 	FDelegateHandle CloseRequestHandle;
@@ -461,14 +471,23 @@ private:
 	void ClearMachines();
 	void RefreshObstacles();
 	void TickDeliveries(float DeltaSeconds);
+	void CollectWithoutPayout();
+	jip::MachineClock MachineTime;
+	void DistributePower(float DeltaSeconds);
 	void UpdateMachinePower(float DeltaSeconds);
-	void AddIncome(int64 Cents, bool bMachine = false);
+	void AddIncome(int64 Cents);
+	void CreditIncome(int64 Final, bool bMachine);
+	jip::SaleResult SellAndCredit(const std::vector<jip::Card>& Cards, bool bMachine);
 	void OnJokerFound(int32 JokerId);
 	void TickBenchmark(float DeltaSeconds);
 
 	// ---- 自動テスト (-JIPAutoTest -JIPOutDir=...) ----
 	// 決まった操作を自動で行い、スクリーンショット・ログ・ベンチ結果を OutDir にコピーして終了する
 	bool bAutoTest = false;
+	bool bBotRequested = false;
+#if !UE_BUILD_SHIPPING
+	TSharedPtr<class FJIPPlayBot> PlayBot;
+#endif
 	float AutoTestTime = 0.f;
 	int32 AutoTestStep = 0;
 	int32 AutoTestPicks = 0;

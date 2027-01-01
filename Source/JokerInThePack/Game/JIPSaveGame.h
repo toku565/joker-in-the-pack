@@ -105,6 +105,10 @@ struct FJIPOptions
 	UPROPERTY() int32 Anisotropy = 0;        // 0=4x 1=8x 2=16x
 	// 描画の既定値を最軽量にした版 (これより古いセーブは、描画の項目を最軽量に直す)
 	UPROPERTY() int32 GraphicsRev = 0;
+
+	// ゲームプレイ（旧プロフィールは初期値のまま）
+	UPROPERTY() bool bScreenShake = true;
+	UPROPERTY() bool bReduceFlashing = false;
 };
 
 UCLASS()
@@ -139,5 +143,13 @@ public:
 
 	static const TCHAR* SlotName() { return TEXT("JIPProfile"); }
 	static UJIPSaveGame* LoadOrCreate();
-	void Save();
+	bool Save();
+	bool IsWriteBlocked() const { return bWriteBlocked; }
+	bool TakeSaveFailure();
+
+private:
+	// この起動中だけの状態。プロフィールには保存しない
+	bool bWriteBlocked = false;
+	bool bCanReplace = false;
+	bool bSaveFailure = false;
 };

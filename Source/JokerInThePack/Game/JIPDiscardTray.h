@@ -28,6 +28,7 @@ public:
 	virtual void Tick(float DeltaSeconds) override;
 
 	bool IsInReach(const FVector& Location) const;
+	bool HitsTop(const FVector& Start, const FVector& End) const;
 	// 納品口 (コンベアの終点・飛んでくるカードの目標)
 	FVector GetDeliveryPoint() const;
 

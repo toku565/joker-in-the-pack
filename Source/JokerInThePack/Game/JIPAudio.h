@@ -48,6 +48,8 @@ namespace JIPAudio
 	int32 GetGameMusicTrack();
 	// 自動テスト用: いまの曲を終わったことにする (間をあけて次の曲へ)
 	void SkipGameMusicTrack();
+	// ランを離れるときに演奏と曲順をリセットする
+	void StopGameMusic();
 	// 読み込めた効果音の数 (自動テストの確認用)
 	int32 CountAvailable();
 }

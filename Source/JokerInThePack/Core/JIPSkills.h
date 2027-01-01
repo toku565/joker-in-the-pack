@@ -68,8 +68,8 @@ namespace jip
 	{
 	public:
 		void Reset() { Levels.fill(0); }
-		void SetLevel(int Index, int Lv) { if (Index >= 0 && Index < NumSkills) { Levels[Index] = Lv; } }   // オートセーブから戻すとき
-		int Level(ESkill Id) const { return Levels[static_cast<int>(Id)]; }
+		void SetLevel(int Index, int Lv);   // オートセーブから戻すとき
+		int Level(ESkill Id) const { return Id < ESkill::Count ? Levels[static_cast<int>(Id)] : 0; }
 		bool Has(ESkill Id) const { return Level(Id) > 0; }
 		int64_t NextPrice(ESkill Id) const;
 		EBuyCheck Check(ESkill Id, int64_t ChipsCents) const;
@@ -93,7 +93,7 @@ namespace jip
 		float MoveSpeed() const;           // 歩く・走る速さの倍率
 		float JumpPower() const;           // ジャンプの初速の倍率
 		float BatRange() const;            // コウモリの探知半径 (cm)
-		float SellPrice() const;           // 売値の倍率
+		double SellPrice() const;           // 売値の倍率
 		float RoomExpandCm() const { return 600.f * static_cast<float>(Level(ESkill::RoomExpand)); }   // 部屋が四方に広がる距離 (cm)
 
 	private:

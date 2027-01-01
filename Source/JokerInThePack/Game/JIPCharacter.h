@@ -37,7 +37,8 @@ public:
 	void SetCrouchHeld(bool bHeld);
 	// 右クリック: ホットバーで選んでいる道具を使う (投げる / カードブロワー)
 	void UseHeld(float DeltaSeconds, bool bJustPressed);
-	void PickAimed();
+	bool PickAimed();
+	int32 GetAimedScreen() const { return AimedScreen; }
 	void FlipAimed();
 	void SelectHotbar(int32 Slot);
 	void CycleHotbar(int32 Delta);
@@ -65,6 +66,11 @@ public:
 	int64 GetConveyorRunCost() const { return ConvRunCost; }
 	// G: 照準を向けた装置 (回収機・仕分け機・ドローン基地) の電源を ON/OFF
 	void ToggleAimedMachine();
+	void ResetToolMotion();
+	// 押した瞬間は操作先だけ、Tick では説明用の照準も更新する。
+	void UpdateAimedMachine(bool bForInput);
+	// Q の操作先。装置が選ばれなければ納品ボックス。
+	AJIPMachine* GetInteractionMachine(const FVector& PlayerLocation) const;
 	float GetConveyorLengthCm() const { return jip::ConveyorLengthCm; }
 	bool IsBuildSelected() const { return HotbarSlot == SlotBuild; }
 	// いま選んでいる装置 (無ければ false)
@@ -73,6 +79,8 @@ public:
 	// 照準が納品ボックス (ディスカードトレイ) を向いているか (装置を向いていないとき)
 	bool IsAimingTray() const { return bAimedTray; }
 	bool IsBuildLocValid() const { return bBuildLocValid; }
+	bool HasCollectorSample() const { return bCollectorSample; }
+	bool HasCollectorTarget() const { return bCollectorTarget; }
 	bool HasBuildLoc() const { return bHasBuildLoc; }
 	const FString& GetBuildReason() const { return BuildReason; }
 	// 電力の届かない所に置こうとしているか (置けるが、電力なしで動かない)
@@ -183,6 +191,7 @@ private:
 	float Stamina = 1.f;
 	int32 HotbarSlot = 0;
 	int32 AimedCard = INDEX_NONE;
+	int32 AimedScreen = INDEX_NONE;
 	double LastDigTime = -10.0;
 	double AimStartTime = 0.0;
 	bool bDisableToolMotion = false;
@@ -207,7 +216,7 @@ private:
 	double LastThrowTime = -10.0;
 	void Blow(float DeltaSeconds);
 	void Vacuum(float DeltaSeconds);
-	void UpdateAimedMachine();
+	TWeakObjectPtr<AJIPMachine> InspectTarget;
 	bool bAimedTray = false;
 	void UpdateBuildPreview();
 	void UpdateRangeRing();
@@ -237,6 +246,10 @@ private:
 	float LockedYaw = 0.f;
 	FString BuildReason;
 	bool bBuildNoPower = false;
+	FVector CollectorSampleLocation = FVector::ZeroVector;
+	double LastCollectorCheck = -1.0;
+	bool bCollectorSample = false;
+	bool bCollectorTarget = false;
 	double LastBuildCheck = -10.0;
 	FVector BuildLoc = FVector::ZeroVector;
 	float BuildYaw = 0.f;

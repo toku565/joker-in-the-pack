@@ -12,6 +12,20 @@ namespace jip
 	// ======================================================================
 	namespace
 	{
+		// 整数%の倍率は float の誤差を取り除き、セント未満は合計後に丸める
+		double Scale(double Amount, float Multiplier)
+		{
+			const double Percent = std::round(static_cast<double>(Multiplier) * 100.0);
+			if (static_cast<float>(Percent / 100.0) == Multiplier) { return Amount * Percent / 100.0; }
+			return Amount * Multiplier;
+		}
+
+		int64_t RoundedCents(double Amount)
+		{
+			if (!(Amount > 0.0)) { return 0; }
+			return Amount >= static_cast<double>(INT64_MAX) ? INT64_MAX : std::llround(Amount);
+		}
+
 		int RankValue(int Rank) { return Rank == 1 ? 14 : Rank; }
 
 		// RankIdx[r] = ランク r (1..13) のカード添字一覧
@@ -246,7 +260,7 @@ namespace jip
 			// 使用済みだけの役も、カードは同じように所持へ移す
 			if (std::any_of(HR.Used.begin(), HR.Used.end(), [this](int I) { return !Items[I].HandPaid; }))
 			{
-				Out.BonusCents = static_cast<int64_t>(std::llround(static_cast<double>(HandBonusCents(HR.Hand)) * BonusMultiplier));
+				Out.BonusCents = RoundedCents(Scale(static_cast<double>(HandBonusCents(HR.Hand)), BonusMultiplier));
 			}
 			std::vector<int> Used = HR.Used;
 			std::sort(Used.begin(), Used.end(), std::greater<int>());
@@ -288,8 +302,9 @@ namespace jip
 			// 帯付きセット・紙箱入りセットは、そのままの値段 (同じ裏柄 $120 / 混在 $60) x 状態 x 帯 1.3 / 箱 1.8
 			if (C.IsBandedSet() || C.IsBox())
 			{
-				const double Base = C.Suit != 0 ? static_cast<double>(PriceSameBackSetCents) * Mods.SameBackSet : static_cast<double>(PriceMixedSetCents);
-				ItemsTotal += Base * ConditionMultiplier(C.Condition) * Mods.SetPrice * Mods.PackedSet * (C.IsBox() ? BoxMultiplier : BandMultiplier);
+				const double Base = C.Suit != 0 ? Scale(PriceSameBackSetCents, Mods.SameBackSet) : static_cast<double>(PriceMixedSetCents);
+				const double Packed = Scale(Scale(Base, ConditionMultiplier(C.Condition)), C.IsBox() ? BoxMultiplier : BandMultiplier);
+				ItemsTotal += Scale(Scale(Packed, Mods.SetPrice), Mods.PackedSet);
 				if (C.IsBox()) { ++Out.Boxes; } else { ++Out.BandedSets; }
 				continue;
 			}
@@ -313,9 +328,9 @@ namespace jip
 		{
 			BestFirst(V);
 			size_t Pos = 0;
-			while (V.size() - Pos >= 52)
+			while (!Mods.bAutomatic && V.size() - Pos >= 52)
 			{
-				Total += PriceSameBackSetCents * ConditionMultiplier(V[Pos + 51].Cond) * Mods.SameBackSet * Mods.SetPrice;
+				Total += Scale(Scale(Scale(PriceSameBackSetCents, ConditionMultiplier(V[Pos + 51].Cond)), Mods.SameBackSet), Mods.SetPrice);
 				++Out.SameBackSets;
 				Pos += 52;
 			}
@@ -325,9 +340,9 @@ namespace jip
 		// 2) 裏柄が混ざった52枚セット
 		BestFirst(Pool);
 		size_t Pos = 0;
-		while (Pool.size() - Pos >= 52)
+		while (!Mods.bAutomatic && Pool.size() - Pos >= 52)
 		{
-			Total += PriceMixedSetCents * ConditionMultiplier(Pool[Pos + 51].Cond) * Mods.SetPrice;
+			Total += Scale(Scale(PriceMixedSetCents, ConditionMultiplier(Pool[Pos + 51].Cond)), Mods.SetPrice);
 			++Out.MixedSets;
 			Pos += 52;
 		}
@@ -336,11 +351,11 @@ namespace jip
 		for (; Pos < Pool.size(); ++Pos)
 		{
 			const float Face = (Pool[Pos].Rank >= 11) ? Mods.FaceCards : 1.0f;
-			Total += PriceLooseCents * ConditionMultiplier(Pool[Pos].Cond) * Face;
+			Total += Scale(Scale(PriceLooseCents, ConditionMultiplier(Pool[Pos].Cond)), Face);
 			++Out.LooseCards;
 		}
 
-		Out.TotalCents = static_cast<int64_t>(std::llround(Total * Mods.AllIncome));
+		Out.TotalCents = RoundedCents(Scale(Scale(Scale(Total, Mods.Haggler), Mods.AllIncome), Mods.Difficulty));
 		return Out;
 	}
 
@@ -395,7 +410,7 @@ namespace jip
 			case EBuff::DigSpeed: B.DigSpeed += V; break;
 			case EBuff::HeldCapacity: B.HeldCapacity += V; break;
 			case EBuff::PickRange: B.PickRange += V; break;
-			case EBuff::AllIncome: B.AllIncome += V; break;
+			case EBuff::AllIncome: B.AllIncome += Scale(1.0, V); break;
 			case EBuff::HandBonus: B.HandBonus += V; break;
 			case EBuff::PackedSetPrice: B.PackedSetPrice += V; break;
 			case EBuff::MachineSpeed: B.MachineSpeed += V; break;

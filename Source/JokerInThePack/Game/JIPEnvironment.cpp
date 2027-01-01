@@ -8,6 +8,8 @@
 #include "Components/ExponentialHeightFogComponent.h"
 #include "Components/PostProcessComponent.h"
 #include "Game/JIPSaveGame.h"
+#include "Game/JIPGameMode.h"
+#include "Engine/World.h"
 #include "Components/RectLightComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -37,6 +39,10 @@ void AJIPEnvironment::SetJokerDisplay(const TArray<int32>& FoundJokerIdsInOrder,
 {
 	JokerOrder = FoundJokerIdsInOrder;
 	DisplayField = Field;
+	if (Field && !CabinetSolids.IsEmpty())
+	{
+		Field->SetRoomCollision(static_cast<float>(RoomBoundsCache.Max.Z), CabinetSolids);
+	}
 	RefreshJokerDisplay();
 }
 
@@ -127,17 +133,23 @@ void AJIPEnvironment::UpdateJokerSpin()
 	// カードの面は部屋 (-X) を向く
 	const FQuat Facing(FMatrix(FVector(0.f, -1.f, 0.f), FVector(0.f, 0.f, 1.f), FVector(-1.f, 0.f, 0.f), FVector::ZeroVector));
 	const FQuat Lean(FVector(1.f, 0.f, 0.f), FMath::DegreesToRadians(-20.f));   // 面の中で斜めに傾ける
-	TArray<FTransform> Xf;
-	Xf.Init(FTransform(FQuat::Identity, FVector(0.f, 0.f, -500.f), FVector(0.001f)), N);
+	TArray<FTransform>& Xf = JokerTransforms;
+	Xf.SetNumUninitialized(N, EAllowShrinking::No);
+	for (int32 I = JokerOrder.Num(); I < N; ++I)
+	{
+		Xf[I] = FTransform(FQuat::Identity, FVector(0.f, 0.f, -500.f), FVector(0.001f));
+	}
 	for (int32 I = 0; I < N && I < JokerOrder.Num(); ++I)
 	{
 		const FQuat Rot = Lean * Facing;   // 回さない。斜めのまま、上下にふわふわ
 		const float Bob = 4.f * FMath::Sin(static_cast<float>(T) * 1.5f + I * 0.9f);
 		Xf[I] = FTransform(Rot, Cabinets[I] + FVector(-21.f, 0.f, Bob), FVector(3.0f));
 	}
-	JokerCards->BatchUpdateInstancesTransforms(0, Xf, true, true, true);
+	JokerCards->BatchUpdateInstancesTransforms(0, Xf, true, false, true);
 
 	// 光の柱: 台の上から天井まで。見つけた直後は、下から伸びる。ゆっくり脈打つ
+	const AJIPGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<AJIPGameMode>() : nullptr;
+	const bool bSteady = GM && GM->GetSave() && GM->GetSave()->Options.bReduceFlashing;
 	const float TopZ = static_cast<float>(RoomBoundsCache.Max.Z);
 	for (int32 I = 0; I < JokerPillars.Num(); ++I)
 	{
@@ -154,7 +166,7 @@ void AJIPEnvironment::UpdateJokerSpin()
 		Pillar->SetRelativeScale3D(FVector(0.26f, 0.26f, Hh / 100.f));
 		if (PillarMats.IsValidIndex(I) && PillarMats[I])
 		{
-			PillarMats[I]->SetScalarParameterValue(TEXT("Opacity"), 0.16f + 0.08f * FMath::Sin(static_cast<float>(T) * 2.2f + I));
+			PillarMats[I]->SetScalarParameterValue(TEXT("Opacity"), bSteady ? 0.16f : 0.16f + 0.08f * FMath::Sin(static_cast<float>(T) * 2.2f + I));
 		}
 	}
 }
@@ -269,6 +281,7 @@ void AJIPEnvironment::BuildCasino(const FBox& RoomBounds)
 	RoomBoundsCache = RoomBounds;
 	Fixtures.Reset();
 	Cabinets.Reset();
+	CabinetSolids.Reset();
 	const FVector Size = RoomBounds.GetSize();
 	const FVector Center = RoomBounds.GetCenter();
 	const float CeilingZ = static_cast<float>(RoomBounds.Max.Z);
@@ -343,6 +356,12 @@ void AJIPEnvironment::BuildCasino(const FBox& RoomBounds)
 	}
 
 	// ---- 壁ぎわのスロットマシン風の箱 (光る画面) ----
+	// 投げた札には本体、天板、くぼみの内張りを使う。
+	auto CabinetBox = [this](const FVector& At, const FVector& Dimensions, UMaterialInterface* Material, bool bSolid = true)
+	{
+		AddBox(At, Dimensions, Material, bSolid);
+		CabinetSolids.Add(FBox::BuildAABB(At, Dimensions * 0.5));
+	};
 	constexpr int32 Slots = 10;                // ジョーカーは10種類。1台に1枚
 	constexpr float CabinetSpacing = 100.f;    // 台と台のあいだは 20cm (台の幅は 80cm)
 	for (int32 I = 0; I < Slots; ++I)
@@ -350,15 +369,15 @@ void AJIPEnvironment::BuildCasino(const FBox& RoomBounds)
 		const float Y = static_cast<float>(Center.Y) + (static_cast<float>(I) - (Slots - 1) * 0.5f) * CabinetSpacing;   // 壁の中央に並べる
 		const float X = static_cast<float>(RoomBounds.Max.X) - 60.f;
 		// 本体: 画面の部分を、奥行き 28cm のくぼみにして、中でカードを浮かせる
-		AddBox(FVector(X, Y, 48.75f), FVector(70.f, 80.f, 97.5f), Lacquer);          // くぼみの下
-		AddBox(FVector(X, Y, 156.25f), FVector(70.f, 80.f, 27.5f), Lacquer);         // くぼみの上
-		AddBox(FVector(X, Y - 35.f, 120.f), FVector(70.f, 10.f, 45.f), Lacquer);     // くぼみの左右
-		AddBox(FVector(X, Y + 35.f, 120.f), FVector(70.f, 10.f, 45.f), Lacquer);
-		AddBox(FVector(X + 14.f, Y, 120.f), FVector(42.f, 60.f, 45.f), Lacquer);     // くぼみの奥
-		AddBox(FVector(X - 21.f, Y, 97.8f), FVector(28.f, 58.f, 0.6f), StageFloor, false);   // くぼみの床 (うっすら光る)
+		CabinetBox(FVector(X, Y, 48.75f), FVector(70.f, 80.f, 97.5f), Lacquer);          // くぼみの下
+		CabinetBox(FVector(X, Y, 156.25f), FVector(70.f, 80.f, 27.5f), Lacquer);         // くぼみの上
+		CabinetBox(FVector(X, Y - 35.f, 120.f), FVector(70.f, 10.f, 45.f), Lacquer);     // くぼみの左右
+		CabinetBox(FVector(X, Y + 35.f, 120.f), FVector(70.f, 10.f, 45.f), Lacquer);
+		CabinetBox(FVector(X + 14.f, Y, 120.f), FVector(42.f, 60.f, 45.f), Lacquer);     // くぼみの奥
+		CabinetBox(FVector(X - 21.f, Y, 97.8f), FVector(28.f, 58.f, 0.6f), StageFloor, false);   // くぼみの床 (うっすら光る)
 		Fixtures.Add(FBox2D(FVector2D(X - 35.f, Y - 40.f), FVector2D(X + 35.f, Y + 40.f)));
 		Cabinets.Add(FVector(X, Y, 120.f));   // 画面の中心 (画面は箱の手前側 X - 36 にある)
-		AddBox(FVector(X - 7.5f, Y, 120.f), FVector(1.f, 60.f, 45.f), ScreenGlow, false);   // くぼみの奥の壁 (光る)
+		CabinetBox(FVector(X - 7.5f, Y, 120.f), FVector(1.f, 60.f, 45.f), ScreenGlow, false);   // くぼみの奥の壁 (光る)
 
 		// ---- 筐体の細部: 金の枠・ガラス・看板灯・ボタン・レバー・コイン受け ----
 		const TCHAR* Cyl = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
@@ -371,7 +390,7 @@ void AJIPEnvironment::BuildCasino(const FBox& RoomBounds)
 		if (ScreenCover) { AddBox(FVector(FX - 4.5f, Y, 120.f), FVector(0.6f, 59.f, 59.f), ScreenCover, false); }   // ガラス
 		AddBox(FVector(FX - 3.f, Y, 166.f), FVector(8.f, 70.f, 16.f), Marquee, false);   // 上の看板灯
 		AddBox(FVector(FX - 3.5f, Y, 166.f), FVector(1.f, 64.f, 2.f), Trim, false);
-		AddBox(FVector(X, Y, 173.f), FVector(76.f, 86.f, 6.f), Trim, false);               // 天板
+		CabinetBox(FVector(X, Y, 173.f), FVector(76.f, 86.f, 6.f), Trim, false);               // 天板
 		AddBox(FVector(FX - 0.5f, Y - 38.f, 85.f), FVector(3.f, 4.f, 160.f), Trim, false); // 正面の縁の金のすじ
 		AddBox(FVector(FX - 0.5f, Y + 38.f, 85.f), FVector(3.f, 4.f, 160.f), Trim, false);
 		AddBox(FVector(FX - 1.f, Y, 7.f), FVector(3.f, 74.f, 14.f), Trim, false);          // 足もとの板

@@ -1,0 +1,151 @@
+base Hand of 4-1 10
+base Hand of 5-1 60
+base Industrial Vacuum-1 50
+base Collector-1 50
+base Generator-1 25
+base Haggler-1 40
+base Pockets-1 50
+base Pockets-2 110
+base Move Speed-1 100
+base Card Sorter-1 25
+base Sorting Speed-1 200
+base Sorting Speed-2 320
+base Sorting Speed-3 512
+base Conveyor Speed-1 200
+base Haggler-2 72
+base Haggler-3 130
+base Haggler-4 233
+base Haggler-5 420
+base Pockets-3 242
+base Pockets-4 532
+base Pockets-5 1171
+base Card Blower-1 25
+base Bat Plush-1 100
+base Card Blower-2 125
+base Bat Range-1 2000
+base Collector Drone-1 500
+base Conveyor Speed-2 360
+base Sorting Speed-4 819
+base Suction Power-1 500
+base Card Holder-1 5000
+base Card Blower-3 625
+base Banding Sorter-1 20000
+base Conveyor Speed-3 648
+base Conveyor Speed-4 1166
+base Conveyor Speed-5 2100
+base Move Speed-2 300
+base Move Speed-3 900
+base Bat Range-2 3600
+base Bat Ears-1 50000
+base Boxing Sorter-1 125000
+base Pick Speed-1 25
+base Stamina Up-1 30
+base Pick Speed-2 50
+base Stamina Recovery-1 75
+base Stamina Up-2 90
+base Collector Range-1 100
+base Collector Speed-1 100
+base Pick Speed-3 100
+base Collector Range-2 180
+base Collector Speed-2 180
+base Pick Speed-4 200
+base Hand of 6-1 200
+base Stamina Recovery-2 225
+base Stamina Up-3 270
+base Hand of 7-1 300
+base Jump Power-1 300
+base Collector Range-3 324
+base Collector Speed-3 324
+base Pick Speed-5 400
+base Collector Range-4 583
+base Collector Speed-4 583
+base Stamina Recovery-3 675
+base Suction Power-2 900
+base Jump Power-2 900
+base Collector Range-5 1050
+base Collector Speed-5 1050
+base Sorting Speed-5 1311
+base Suction Power-3 1620
+base Strong Arms-1 2000
+base Sorting Speed-6 2097
+base Drone Range-1 2500
+base Jump Power-3 2700
+base Suction Power-4 2916
+base Card Blower-4 3125
+base Sorting Speed-7 3355
+base Drone Range-2 4000
+base Suction Power-5 5249
+base Sorting Speed-8 5369
+base Drone Range-3 6400
+base Bat Range-3 6480
+base Drone Load-1 8250
+base Sorting Speed-9 8590
+base Drone Range-4 10240
+base Bat Range-4 11664
+base Drone Load-2 13200
+base Sorting Speed-10 13744
+base Card Blower-5 15625
+base Drone Range-5 16384
+base Bat Range-5 20995
+base Drone Load-3 21120
+base Drone Box-1 25000
+base Room Expansion-1 25000
+base Drone Load-4 33792
+base Drone Box-2 40000
+base Drone Load-5 54067
+base Drone Box-3 64000
+base Drone Box-4 102400
+base Large Card Holder-1 125000
+base Room Expansion-2 125000
+base Drone Box-5 163840
+base Room Expansion-3 625000
+base skills 1799567
+band skills 1784567
+box skills 1699567
+room skills 1179567
+bat Bat Range-1 500
+bat Bat Range-2 900
+bat Bat Range-3 1620
+bat Bat Range-4 2916
+bat Bat Range-5 5249
+bat skills 1766013
+early skills 1751013
+late skills 1079567
+joint skills 1064567
+all skills 1031013
+belt 0 7.5 collector 25
+belt 1 10 collector 40
+belt 2 15 collector 55
+belt 3 15.1583 collector 70
+belt 4 20 collector 85
+belt 5 20.2083 collector 100
+fps 30 7.5 10 15 15.1583 20 20.2083
+fps 60 7.5 10 15 15.1583 20 20.2083
+fps 120 7.5 10 15 15.1583 20 20.2083
+lv 0 box 0 rate 4 deltaC 260 ROImin 1734.58 484.583
+lv 0 box 1 rate 4 deltaC 300 ROImin 9137.19 1914.97
+lv 3 box 0 rate 10 deltaC 260 ROImin 693.833 193.833
+lv 3 box 1 rate 10 deltaC 300 ROImin 3654.88 765.989
+lv 4 box 0 rate 12 deltaC 260 ROImin 578.194 161.528
+lv 4 box 1 rate 12 deltaC 300 ROImin 3045.73 638.324
+lv 10 box 0 rate 20.2083 deltaC 260 ROImin 343.34 95.9175
+lv 10 box 1 rate 20.2083 deltaC 300 ROImin 1808.6 379.046
+seconds sale five vac collector auto joker sort drone band box all ten empty range room
+bot seconds 4 22 23 28 33 35 0 0 0 0 0 0 0 0 0
+bot total12Cents 374720
+bot minuteCents 117880 22860 22860 22860 22860 22860 22860 22850 22860 22850 22860 22850
+base seconds 4 22 23 28 33 35 898 4780 6545 11374 31671 7621 0 481 31671
+base total12Cents 290645
+base minuteCents 115820 20590 19610 20320 19280 19530 19570 17400 10959 8823 7930 8548
+2000000 lot 100 cents/card 10.799
+2000000 lot 175 cents/card 12.7643
+2000000 lot 700 cents/card 21.5906
+2000000 lot 1750 cents/card 22.4068
+20000000 lot 100 cents/card 10.799
+20000000 lot 175 cents/card 12.6893
+20000000 lot 700 cents/card 21.6521
+20000000 lot 1750 cents/card 22.4018
+200000000 lot 100 cents/card 10.7979
+200000000 lot 175 cents/card 12.9048
+200000000 lot 700 cents/card 21.6079
+200000000 lot 1750 cents/card 22.3979

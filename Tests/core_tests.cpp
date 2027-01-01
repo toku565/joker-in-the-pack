@@ -1,4 +1,5 @@
 // コアロジックの単体テスト (Unreal なしで動く)
+//   Windows: Tests\run_core_tests.bat [--long] [--asan | --checked]
 //   g++ -std=c++20 -O2 -Wall -Wextra -Wshadow -Werror -I../Source/JokerInThePack/Core
 //       core_tests.cpp ../Source/JokerInThePack/Core/*.cpp -o core_tests && ./core_tests
 #include "JIPPileModel.h"
@@ -10,13 +11,21 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <bit>
+#include <climits>
+#include <limits>
 #include <map>
+#include <random>
+#include <string_view>
+#include <tuple>
 #include <set>
 
 using namespace jip;
 
+static unsigned TestSeed = 12345;
+static int Iteration = 0;
 static int Failures = 0;
-#define EXPECT(Cond) do { if (!(Cond)) { std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #Cond); ++Failures; } } while (0)
+#define EXPECT(Cond) do { if (!(Cond)) { std::printf("FAIL seed=%u case=%d %s:%d  %s\n", TestSeed, Iteration, __FILE__, __LINE__, #Cond); ++Failures; } } while (0)
 
 static Card C(int Suit, int Rank, int Back = 0, int Cond = 0)
 {
@@ -130,6 +139,21 @@ static void TestSell()
 	Card F; F.Kind = static_cast<uint8_t>(ECardKind::FakeJoker); F.JokerId = 1;
 	Out = SellCards({ F }, 4, M);
 	EXPECT(Out.JunkCards == 1 && Out.TotalCents == 0);
+
+	// 交渉・ジョーカー・難易度の途中で丸めない
+	const Card Worn = C(0, 2, 0, 0);
+	for (bool Automatic : { false, true })
+	{
+		SaleModifiers Sale;
+		Sale.bAutomatic = Automatic;
+		Sale.Haggler = 1.05f;
+		EXPECT(SellCards({ Worn }, 4, Sale).TotalCents == 11);
+		Sale.AllIncome = 1.08f;
+		EXPECT(SellCards({ Worn }, 4, Sale).TotalCents == 11);
+		EXPECT(SellCards({ Worn, Worn }, 4, Sale).TotalCents == 23);
+		Sale.Difficulty = 1.2f;
+		EXPECT(SellCards({ Worn }, 4, Sale).TotalCents == 14);
+	}
 }
 
 static void TestPileSnapshot()
@@ -175,7 +199,7 @@ static void TestBuffs()
 	EXPECT(B.MoveSpeed > 1.149f && B.MoveSpeed < 1.151f);
 	EXPECT(B.DigSpeed > 1.199f && B.DigSpeed < 1.201f);
 	B = ComputeBuffs({ 8, 10, 9 });
-	EXPECT(B.MachineSpeed > 1.199f && B.MachineSpeed < 1.201f && B.DealerNormal && B.Seer);
+	EXPECT(B.MachineSpeed > 1.199f && B.MachineSpeed < 1.201f && B.VacuumCapacity == 1.5f && B.ToolRange == 1.2f && B.BatAlways);
 	EXPECT(JokerCatalog().size() == 10);
 	int Rar[4] = { 0, 0, 0, 0 };
 	for (const JokerDef& J : JokerCatalog()) { ++Rar[static_cast<int>(J.Rarity)]; }
@@ -338,7 +362,7 @@ static void TestSkills()
 	for (int L = 3; L <= 5; ++L) { EXPECT(T.Buy(ESkill::Pocket, 1000000000) > 0); }
 	EXPECT(T.Check(ESkill::Pocket, 1000000000) == EBuyCheck::MaxLevel);
 	EXPECT(T.Check(ESkill::CardHolder, 1000000000) == EBuyCheck::Ok);   // ポケット Lv5 で開放できる
-	{ SkillTree P1; P1.Buy(ESkill::Pocket, 1000000000); EXPECT(P1.Check(ESkill::CardHolder, 1000000000) == EBuyCheck::NeedRequirement); }
+	{ SkillTree Partial; Partial.Buy(ESkill::Pocket, 1000000000); EXPECT(Partial.Check(ESkill::CardHolder, 1000000000) == EBuyCheck::NeedRequirement); }
 	T.UnlockAll();
 	EXPECT(T.StackSize() == 7);
 	EXPECT(std::fabs(T.CarryMultiplier() - 1.75f * 10.f) < 1e-4f);
@@ -368,6 +392,7 @@ static void TestSkills()
 	for (int I = 0; I < NumSkills; ++I)
 	{
 		const SkillDef& D = GetSkill(static_cast<ESkill>(I));
+		if (D.Id == ESkill::Bander) { EXPECT(D.Tier == 0); continue; }
 		EXPECT(D.Tier >= 1 && D.Tier <= NumTiers && D.Slot >= 0 && D.Slot < NumSlots);
 		for (int J = I + 1; J < NumSkills; ++J)
 		{
@@ -377,6 +402,7 @@ static void TestSkills()
 		if (D.Requires != ESkill::None)
 		{
 			const SkillDef& R = GetSkill(D.Requires);
+			if (D.Id == ESkill::Conveyor) { EXPECT(R.Id == ESkill::Collector); continue; }
 			EXPECT(R.Branch == D.Branch && R.Tier < D.Tier);
 		}
 	}
@@ -387,7 +413,7 @@ static void TestSkills()
 		for (int I = 0; I < NumSkills; ++I)
 		{
 			const SkillDef& D = GetSkill(static_cast<ESkill>(I));
-			if (static_cast<int>(D.Branch) == B && D.Requires == ESkill::None) { ++Roots; }
+			if (static_cast<int>(D.Branch) == B && D.Tier > 0 && D.Requires == ESkill::None) { ++Roots; }
 		}
 		EXPECT(Roots >= 1);
 	}
@@ -543,8 +569,8 @@ static void TestMachines()
 	EXPECT(std::fabs(ConveyorSpeedCm(0) - 100.f) < 1e-3f && std::fabs(ConveyorSpeedCm(5) - 300.f) < 1e-3f);
 
 	// ドローン: 行動範囲・積載・基地の箱 (レベル 0-5)
-	EXPECT(DroneRangeCm(0) == 500.f && DroneRangeCm(5) == 1250.f && DroneRangeCm(9) == 1250.f);
-	EXPECT(DroneCapacity(0) == 60 && DroneCapacity(5) == 210);
+	EXPECT(DroneRangeCm(0) == 500.f && DroneRangeCm(5) == 1500.f && DroneRangeCm(9) == 1500.f);
+	EXPECT(DroneCapacity(0) == 60 && DroneCapacity(5) == 360);
 	EXPECT(DroneBoxCapacity(0) == 300 && DroneBoxCapacity(5) == 1300);
 	CardBin Big(10);
 	Big.SetCapacity(3);
@@ -555,8 +581,8 @@ static void TestMachines()
 	EXPECT(ConveyorLengthForThirds(0) == 100.f && ConveyorLengthForThirds(9) == 300.f);
 	EXPECT(ConveyorCostCents(300.f) == 3000 && ConveyorCostCents(100.f) == 1000);
 	EXPECT(MachineCostCents(EMachine::Collector, 0, 300.f) == 15000 && MachineCostCents(EMachine::Collector, 1, 300.f) == 17300 && MachineCostCents(EMachine::Collector, 10, 300.f) > 50000);   // 台数で上がる
-	EXPECT(MachineCostCents(EMachine::Conveyor, 0, 300.f) == 3000 && MachineCostCents(EMachine::Conveyor, 10, 300.f) < 4200);
-	{ SkillTree Pr; EXPECT(Pr.NextPrice(ESkill::Collector) == 5000 && Pr.NextPrice(ESkill::Stack5) == 10000 && Pr.NextPrice(ESkill::CollectorRange) == 10000 && Pr.NextPrice(ESkill::SortBander) == 1000000 * 5); }   // 1列目はそのまま / 本人はそのまま / 列が進むほど高い
+	EXPECT(MachineCostCents(EMachine::Conveyor, 0, 300.f) == 3000 && MachineCostCents(EMachine::Conveyor, 10, 300.f) == 3000);
+	{ SkillTree Pr; EXPECT(Pr.NextPrice(ESkill::Collector) == 5000 && Pr.NextPrice(ESkill::Stack5) == 6000 && Pr.NextPrice(ESkill::CollectorRange) == 10000 && Pr.NextPrice(ESkill::SortBander) == 250000 * 2); }   // 1列目はそのまま / 本人はそのまま / 列が進むほど高い
 
 	// 回収機の箱: ジョーカーは箱に残る
 	CardBin Bin(3);
@@ -606,8 +632,14 @@ static void SimulateFrequencies()
 	}
 }
 
-int main()
+#include "core_properties.inl"
+#include "machine_tests.inl"
+
+int main(int Argc, char** Argv)
 {
+	if (Argc == 2 && std::string_view(Argv[1]) == "--transport") { TestTransport(); return Failures ? 1 : 0; }
+	const bool Long = Argc == 2 && std::string_view(Argv[1]) == "--long";
+	if (Argc != 1 && !Long) { return 2; }
 	TestHands();
 	TestStack();
 	TestSell();
@@ -618,7 +650,10 @@ int main()
 	TestMachines();
 	TestRebury();
 	TestProcessors();
+	TestTransport();
+	TestMachineRegressions();
 	SimulateFrequencies();
+	TestProperties(Long);
 	if (Failures == 0) { std::printf("ALL TESTS PASSED\n"); return 0; }
 	std::printf("%d FAILURES\n", Failures);
 	return 1;

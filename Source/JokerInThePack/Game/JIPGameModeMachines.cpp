@@ -1,9 +1,11 @@
 // AJIPGameMode のうち、装置 (発電機・回収機・仕分け機) の建設・電力・操作の部分
 #include "JokerInThePack.h"
 #include "Game/JIPGameMode.h"
+#include <algorithm>
 
 #include "Cards/JIPCardField.h"
 #include "Components/AudioComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
 #include "Game/JIPAchievements.h"
 #include "Game/JIPAudio.h"
@@ -95,6 +97,22 @@ namespace
 		default: return AJIPSorter::StaticClass();
 		}
 	}
+
+	void ClearMachineSite(AJIPCardField* Field, jip::EMachine Kind, const FVector& Location, float YawDeg, float LengthCm)
+	{
+		if (!Field) { return; }
+		if (Kind == jip::EMachine::Conveyor)
+		{
+			const FVector Dir = FRotator(0.f, YawDeg, 0.f).Vector();
+			for (float T = 0.f; T <= LengthCm + 1.f; T += 25.f) { Field->ClearLooseCards(Location + Dir * FMath::Min(T, LengthCm), 22.f); }
+		}
+		else { Field->ClearLooseCards(Location, jip::GetMachineDef(Kind).FootprintCm + 10.f); }
+	}
+}
+
+jip::Packages& AJIPGameMode::HeldPackages()
+{
+	return HeldPacks;
 }
 
 void AJIPGameMode::ClearMachines()
@@ -104,7 +122,9 @@ void AJIPGameMode::ClearMachines()
 		if (M) { M->Destroy(); }
 	}
 	Machines.Reset();
-	UpdateMachinePower(0.f);
+	MachineTime = {};
+	DroppedGuideId = 0;   // 前のランで搬送中の案内札を忘れる
+	DistributePower(0.f);
 	HideBuildGhost();
 	HideRangeRing();
 	RefreshObstacles();
@@ -152,8 +172,34 @@ void AJIPGameMode::GetPowerSummary(float& OutDemandKW, float& OutSupplyKW) const
 	OutSupplyKW = SupplyKW;
 }
 
-// ---- 電力: 燃料のある発電機の範囲にいる装置へ、出力を分ける ----
+// 電力・装置・搬送を同じ刻みで進める。描画は各アクターの Tick で1回だけ
 void AJIPGameMode::UpdateMachinePower(float DeltaSeconds)
+{
+	if (!Field) { return; }
+	const int32 SpeedLevel = Skills.Level(jip::ESkill::ConveyorSpeed);
+	TArray<AJIPConveyor*, TInlineAllocator<32>> Belts;
+	bool bFirstStep = true;
+	Field->AdvanceCards(DeltaSeconds, *this, [&]()
+	{
+		if (Machines.IsEmpty()) { DistributePower(0.f); return; }
+		if (bFirstStep)
+		{
+			for (AJIPMachine* M : Machines)
+			{
+				if (AJIPConveyor* Belt = Cast<AJIPConveyor>(M)) { Belts.Add(Belt); }
+			}
+			bFirstStep = false;
+		}
+		const float Speed = jip::ConveyorSpeedCm(SpeedLevel) * Buffs.MachineSpeed;
+		DistributePower(jip::MachineStepSeconds);
+		for (AJIPMachine* M : Machines) { if (M->NeedsPower()) { M->StepMachine(jip::MachineStepSeconds); } }
+		for (AJIPConveyor* Belt : Belts) { Belt->Advance(Speed); }
+		for (AJIPConveyor* Belt : Belts) { Belt->PassEnd(*this); }
+		for (AJIPConveyor* Belt : Belts) { Belt->FeedStart(Speed, SpeedLevel); }
+	});
+}
+
+void AJIPGameMode::DistributePower(float DeltaSeconds)
 {
 	DemandKW = 0.f;
 	SupplyKW = 0.f;
@@ -171,6 +217,8 @@ void AJIPGameMode::UpdateMachinePower(float DeltaSeconds)
 		Nd.X = static_cast<float>(M->GetActorLocation().X);
 		Nd.Y = static_cast<float>(M->GetActorLocation().Y);
 		Nd.bGenerator = M->IsGenerator();
+		Nd.bEnabled = M->IsEnabled();
+		Nd.bConveyor = M->GetKind() == jip::EMachine::Conveyor;
 		Nd.CapKw = M->GetCapKw();
 		Nd.bHasFuel = M->HasFuel();
 		Nd.LoadKw = M->IsGenerator() ? 0.f : M->GetLoadKw();
@@ -185,12 +233,24 @@ void AJIPGameMode::UpdateMachinePower(float DeltaSeconds)
 		}
 	}
 	const jip::PowerResult R = jip::SolvePower(Nodes);
+	float Supplied = 0.f;
+	bool bShort = false;
 	for (int32 I = 0; I < N; ++I)
 	{
 		AJIPMachine* M = Machines[I];
-		if (M->IsGenerator()) { M->ApplyDraw(R.DrawKw[I], DeltaSeconds); }
-		else { M->SetPower(R.Connected[I] != 0, R.Factor[I]); }
+		if (M->IsGenerator())
+		{
+			M->ApplyDraw(R.DrawKw[I], DeltaSeconds);
+			Supplied += R.DrawKw[I];
+		}
+		else if (!Nodes[I].bConveyor)
+		{
+			M->SetPower(R.Connected[I] != 0, R.Factor[I]);
+			bShort |= Nodes[I].LoadKw > 0.f && R.Factor[I] < 1.f;
+		}
 	}
+	// 不足時は届いた電力を出す。別系統の余力で赤表示を消さない
+	if (bShort) { SupplyKW = Supplied; }
 }
 
 TArray<jip::EMachine> AJIPGameMode::GetBuildableMachines() const
@@ -246,24 +306,38 @@ bool AJIPGameMode::CanBuildAt(jip::EMachine Kind, const FVector& Location, float
 			}
 		}
 	}
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	// コンベアは低くてまたげるので、線の上に立っていても引ける
+	if (const AJIPCharacter* Player = PC && Kind != jip::EMachine::Conveyor ? Cast<AJIPCharacter>(PC->GetPawn()) : nullptr)
+	{
+		const UCapsuleComponent* Capsule = Player->GetCapsuleComponent();
+		float Radius, HalfHeight;
+		Capsule->GetScaledCapsuleSize(Radius, HalfHeight);
+		const FVector Local = FRotator(0.f, YawDeg, 0.f).UnrotateVector(Capsule->GetComponentLocation() - Location);
+		if (GetDefault<AJIPMachine>(ClassFor(Kind))->OverlapsCapsule(Local, Radius, HalfHeight, LengthCm))
+		{
+			OutReason = BuildTr("You're standing in the way. Step aside.", "自分に重なる。少し離れよう");
+			return false;
+		}
+	}
 	if (Kind == jip::EMachine::Conveyor)
 	{
-		// 細長いので、50cm おきに床を調べる (山の上には置けない。散らかったカードは、置くときによける)
 		const FVector Dir = FRotator(0.f, YawDeg, 0.f).Vector();
-		const int32 Steps = FMath::Max(2, FMath::CeilToInt(LengthCm / 50.f));
-		bool bBare = true;
-		for (int32 K = 0; K <= Steps && bBare; ++K)
-		{
-			bBare = Field->IsAreaBare(Location + Dir * (LengthCm * K / Steps), 18.f, 0.f, false);
-		}
-		if (!bBare)
+		if (jip::BeltHitsPile(Field->GetPile(), Location.X, Location.Y, Dir.X, Dir.Y, LengthCm))
 		{
 			OutReason = BuildTr("Not on the pile. Blow the pile away first.", "山の上には置けない。先に山を崩そう");
 			return false;
 		}
+		const FVector Midpoint = Location + Dir * (LengthCm * 0.5f);
 		for (const AJIPMachine* M : Machines)
 		{
-			if (M && M != Ignore && M->IsGenerator() && FVector::Dist2D(M->GetActorLocation(), Location + Dir * (LengthCm * 0.5f)) < LengthCm * 0.5f + 50.f)
+			if (!M || M == Ignore || !M->IsGenerator()) { continue; }
+			// 以前から置けた端の配置は残す。旧判定の内側だけ底面で確かめる。
+			if (FVector::Dist2D(M->GetActorLocation(), Midpoint) >= LengthCm * 0.5f + 50.f) { continue; }
+			const FRotator GeneratorRotation = M->GetActorRotation();
+			const FVector LocalMid = GeneratorRotation.UnrotateVector(Midpoint - M->GetActorLocation());
+			const FVector LocalDir = GeneratorRotation.UnrotateVector(Dir);
+			if (jip::BeltHitsGenerator(LocalMid.X, LocalMid.Y, LocalDir.X, LocalDir.Y, LengthCm))
 			{
 				OutReason = BuildTr("Too close to a generator.", "発電機に近すぎる");
 				return false;
@@ -316,6 +390,7 @@ bool AJIPGameMode::TryBuildMachine(jip::EMachine Kind, const FVector& Location, 
 	const int64 PaidNow = BuildCostFor(Kind, LengthCm);   // 追加する前の台数で決める
 	AJIPMachine* M = SpawnBuiltMachine(Kind, Location, YawDeg, LengthCm, PaidNow);
 	if (!M) { return false; }
+	ClearMachineSite(Field, Kind, Location, YawDeg, LengthCm);
 	RefreshObstacles();
 	RequestAutoSave();
 	NoteBuilt(Kind);
@@ -329,19 +404,6 @@ bool AJIPGameMode::TryBuildMachine(jip::EMachine Kind, const FVector& Location, 
 
 AJIPMachine* AJIPGameMode::SpawnBuiltMachine(jip::EMachine Kind, const FVector& Location, float YawDeg, float LengthCm, int64 Cost)
 {
-	// 置く所に散らかった地上のカードは、外へよける (山の上でなければ、散らかっていても置ける)
-	if (Field)
-	{
-		if (Kind == jip::EMachine::Conveyor)
-		{
-			const FVector Dir = FRotator(0.f, YawDeg, 0.f).Vector();
-			for (float T = 0.f; T <= LengthCm + 1.f; T += 25.f) { Field->ClearLooseCards(Location + Dir * FMath::Min(T, LengthCm), 22.f); }
-		}
-		else
-		{
-			Field->ClearLooseCards(Location, jip::GetMachineDef(Kind).FootprintCm + 10.f);
-		}
-	}
 	FActorSpawnParameters P;
 	P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	AJIPMachine* M = GetWorld()->SpawnActor<AJIPMachine>(ClassFor(Kind), Location, FRotator(0.f, YawDeg, 0.f), P);
@@ -411,7 +473,8 @@ bool AJIPGameMode::CanStartConveyorAt(const FVector& Point, FString& OutReason) 
 		OutReason = BuildTr("It would go through the wall.", "壁にめり込む");
 		return false;
 	}
-	if (!Field->IsAreaBare(Point, 18.f, 0.f, false))
+	const jip::PileModel& Pile = Field->GetPile();
+	if (Pile.HeightAt(static_cast<float>(Point.X), static_cast<float>(Point.Y)) > Pile.Config().FloorZ + 0.3f)
 	{
 		OutReason = BuildTr("Not on the pile. Blow the pile away first.", "山の上には置けない。先に山を崩そう");
 		return false;
@@ -464,12 +527,22 @@ bool AJIPGameMode::TryBuildConveyorRun(const FVector& A, const FVector& B)
 	}
 	TArray<FJIPConveyorSeg> Segs;
 	PlanConveyorRun(A, B, Segs);
+	const int32 OriginalCount = Machines.Num();
 	int64 Paid = 0;
 	for (const FJIPConveyorSeg& S : Segs)
 	{
 		const int64 C = BuildCostFor(jip::EMachine::Conveyor, S.Length);
-		if (SpawnBuiltMachine(jip::EMachine::Conveyor, S.Start, S.Yaw, S.Length, C)) { Paid += C; }
+		if (!SpawnBuiltMachine(jip::EMachine::Conveyor, S.Start, S.Yaw, S.Length, C))
+		{
+			while (Machines.Num() > OriginalCount) { Machines.Pop(EAllowShrinking::No)->Destroy(); }
+			JIPAudio::Play(this, EJIPSound::Error, 0.6f);
+			AddToast(BuildTr("Couldn't build the conveyor.", "コンベアを建設できなかった"), FLinearColor(1.f, 0.6f, 0.4f), 2.5f);
+			return false;
+		}
+		Paid += C;
 	}
+	// 全区間を作れたときだけ、床の札をよけて精算する
+	for (const FJIPConveyorSeg& S : Segs) { ClearMachineSite(Field, jip::EMachine::Conveyor, S.Start, S.Yaw, S.Length); }
 	ChipsCents -= Paid;
 	RefreshObstacles();
 	RequestAutoSave();
@@ -572,17 +645,9 @@ bool AJIPGameMode::TryMoveMachine(AJIPMachine* Machine, const FVector& Location,
 		if (!Reason.IsEmpty()) { AddToast(Reason, FLinearColor(1.f, 0.6f, 0.4f), 2.5f); }
 		return false;
 	}
-	// 置く所に散らかったカードは、建てるときと同じく外へよける
-	if (Field)
-	{
-		if (Cv)
-		{
-			const FVector Dir = FRotator(0.f, YawDeg, 0.f).Vector();
-			for (float T = 0.f; T <= Len + 1.f; T += 25.f) { Field->ClearLooseCards(Location + Dir * FMath::Min(T, Len), 22.f); }
-		}
-		else { Field->ClearLooseCards(Location, Machine->GetFootprint() + 10.f); }
-	}
-	Machine->SetActorLocationAndRotation(Location, FRotator(0.f, YawDeg, 0.f), false, nullptr, ETeleportType::TeleportPhysics);
+	if (!Machine->SetActorLocationAndRotation(Location, FRotator(0.f, YawDeg, 0.f), false, nullptr, ETeleportType::TeleportPhysics)) { return false; }
+	if (AJIPDroneBase* Base = Cast<AJIPDroneBase>(Machine)) { Base->Recall(); }
+	ClearMachineSite(Field, Machine->GetKind(), Location, YawDeg, Len);
 	RefreshObstacles();
 	RequestAutoSave();
 	JIPAudio::Play(this, EJIPSound::UIMove, 0.7f, 1.1f);
@@ -606,34 +671,18 @@ AJIPMachine* AJIPGameMode::FindMachineAt(const FVector& Point, float Margin) con
 bool AJIPGameMode::InteractMachines(const FVector& PlayerLocation)
 {
 	if (Phase != EJIPPhase::Playing) { return false; }
-	TArray<AJIPMachine*> Near;
-	for (AJIPMachine* M : Machines)
-	{
-		if (M && M->IsInReach(PlayerLocation)) { Near.Add(M); }
-	}
-	Near.Sort([&PlayerLocation](const AJIPMachine& A, const AJIPMachine& B)
-	{
-		return FVector::DistSquared2D(A.GetActorLocation(), PlayerLocation) < FVector::DistSquared2D(B.GetActorLocation(), PlayerLocation);
-	});
-	for (AJIPMachine* M : Near)
-	{
-		if (M->Interact(this, PlayerLocation)) { return true; }
-	}
-	return false;
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const AJIPCharacter* Ch = PC ? Cast<AJIPCharacter>(PC->GetPawn()) : nullptr;
+	AJIPMachine* Target = Ch ? Ch->GetInteractionMachine(PlayerLocation) : nullptr;
+	return Target && Target->Interact(this, PlayerLocation);
 }
 
 FString AJIPGameMode::GetMachinePrompt(const FVector& PlayerLocation) const
 {
-	float BestD = TNumericLimits<float>::Max();
-	FString Text;
-	for (const AJIPMachine* M : Machines)
-	{
-		if (!M || !M->IsInReach(PlayerLocation)) { continue; }
-		const FString P = M->GetPrompt(this, PlayerLocation);
-		const float D = static_cast<float>(FVector::DistSquared2D(M->GetActorLocation(), PlayerLocation));
-		if (!P.IsEmpty() && D < BestD) { BestD = D; Text = P; }
-	}
-	return Text;
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const AJIPCharacter* Ch = PC ? Cast<AJIPCharacter>(PC->GetPawn()) : nullptr;
+	const AJIPMachine* Target = Ch ? Ch->GetInteractionMachine(PlayerLocation) : nullptr;
+	return Target ? Target->GetPrompt(this, PlayerLocation) : FString();
 }
 
 void AJIPGameMode::ShowBuildGhost(jip::EMachine Kind, const FVector& Location, float YawDeg, bool bValid, float LengthCm)
@@ -662,8 +711,18 @@ void AJIPGameMode::DeliverCard(const jip::Card& C, bool bByMachine)
 	if (C.IsJoker())
 	{
 		// 間違って納品ボックスに入ったジョーカーは売らない。ロストさせず、山の中のランダムな場所へ戻す (まだ見つけたことにはならない)
-		if (Field && Field->ReburyJoker(C.JokerId))
+		// Field の実体は書き込み可能だが、山の取得口は const だけ
+		if (Field && (Field->ReburyJoker(C.JokerId)
+			|| jip::ReburyRemaining(const_cast<jip::PileModel&>(Field->GetPile()), C.JokerId, FPlatformTime::Cycles64())))
 		{
+			// 別の地上札に目印を移せなければ、案内をやり直す。
+			if (bGuideJokerChecked && FoundJokers.IsEmpty() && (DroppedGuideId == 0 || DroppedGuideId == C.JokerId))
+			{
+				DroppedGuideId = 0;
+				bGuideJokerChecked = Field->FindLiveJoker(GuideJokerPos);
+				bGuideRetry = !bGuideJokerChecked;
+				GuideJokerTimer = 0.f;
+			}
 			AddToast(jip::IsJapanese() ? TEXT("ジョーカーが紛れ込んでいた! 山の中のどこかへ戻った") : TEXT("A Joker slipped in! It went back into the pile."), FLinearColor(1.f, 0.7f, 0.3f), 3.5f);
 		}
 		else
@@ -679,6 +738,10 @@ bool AJIPGameMode::ToggleMachineEnabled(AJIPMachine* Machine)
 {
 	if (Phase != EJIPPhase::Playing || !Machine || !Machine->NeedsPower()) { return false; }
 	Machine->SetEnabled(!Machine->IsEnabled());
+	if (!Machine->IsEnabled())
+	{
+		if (AJIPDroneBase* Base = Cast<AJIPDroneBase>(Machine)) { Base->Recall(); }
+	}
 	JIPAudio::Play(this, EJIPSound::UIMove, 0.6f, Machine->IsEnabled() ? 1.2f : 0.8f);
 	AddToast(jip::IsJapanese() ? FString::Printf(TEXT("%s: %s"), *Machine->GetDisplayName(), Machine->IsEnabled() ? TEXT("ON") : TEXT("OFF"))
 		: FString::Printf(TEXT("%s: %s"), *Machine->GetDisplayName(), Machine->IsEnabled() ? TEXT("ON") : TEXT("OFF")), Machine->IsEnabled() ? FLinearColor(0.5f, 1.f, 0.6f) : FLinearColor(0.8f, 0.8f, 0.8f), 1.5f);
@@ -693,6 +756,17 @@ bool AJIPGameMode::ShouldMuteChipTick() const
 	return !Pawn || !Tray->IsInReach(Pawn->GetActorLocation());
 }
 
+void AJIPGameMode::CollectTrayCards()
+{
+	if (!Tray || !Field) { return; }
+	// 天板の真上だけ。横や下から当たった札は台に跳ね返される。
+	const FVector P = Tray->GetDeliveryPoint();
+	TArray<jip::Card> Near;
+	Field->TakeAwakeCardsOverBox(Tray->GetActorLocation(), 91.f, 51.f, FMath::DegreesToRadians(static_cast<float>(Tray->GetActorRotation().Yaw)),
+		static_cast<float>(P.Z) - 12.f, static_cast<float>(P.Z) + 150.f, 64, Near);
+	for (const jip::Card& C : Near) { DeliverCard(C, false); }
+}
+
 void AJIPGameMode::TickDeliveries(float DeltaSeconds)
 {
 	if (!Tray || !Field) { return; }
@@ -703,35 +777,22 @@ void AJIPGameMode::TickDeliveries(float DeltaSeconds)
 		const APawn* SoundPawn = SoundPC ? SoundPC->GetPawn() : nullptr;
 		if (!SoundPawn || !Tray->IsInReach(SoundPawn->GetActorLocation())) { DeliverySound->Stop(); DeliverySound.Reset(); }
 	}
-	// 納品ボックスに近づいた (飛んでいる) カードは納品される (投げたカードなど)
-	{
-		// 判定は台の上の緑の天板の真上だけ。横や下から当たったカードは、台に跳ね返される (RefreshObstacles)
-		const FVector P = Tray->GetDeliveryPoint();
-		TArray<jip::Card> Near;
-		Field->TakeAwakeCardsOverBox(Tray->GetActorLocation(), 91.f, 51.f, FMath::DegreesToRadians(static_cast<float>(Tray->GetActorRotation().Yaw)),
-			static_cast<float>(P.Z) - 12.f, static_cast<float>(P.Z) + 150.f, 64, Near);
-		for (const jip::Card& C : Near) { DeliverCard(C, false); }
-	}
 
 	// 0.6秒ごとにまとめて売る。機械 (コンベア) と手持ち・投げたぶんは、文字の色を変える
-	if (bShowOptions) { return; }   // 設定を開いている間は、落ちてきたカードを受け取るだけで、まだ売らない
-	DeliveryTimer += DeltaSeconds;
-	if (DeliveryTimer < 0.6f || (PendingMachine.empty() && PendingManual.empty())) { return; }
-	DeliveryTimer = 0.f;
+	if (Phase != EJIPPhase::Playing || bShowOptions) { return; }
+	// 空転中の待ち時間は1回分まで。精算時は端数を次へ回す
+	DeliveryTimer = FMath::Min(DeliveryTimer, 0.6f) + DeltaSeconds;
+	if (DeliveryTimer + 1.e-6f < 0.6f || (PendingMachine.empty() && PendingManual.empty())) { return; }
+	DeliveryTimer = FMath::Max(0.f, DeliveryTimer - 0.6f);
 	auto Flush = [this](std::vector<jip::Card>& List, const FColor& Color, float HeightOffset, bool bFromMachine)
 	{
 		if (List.empty()) { return; }
-		jip::SaleModifiers M;
-		M.SameBackSet = Buffs.SameBackSetPrice;
-		M.FaceCards = Buffs.FaceCardPrice;
-		M.PackedSet = Buffs.PackedSetPrice;
-		const jip::SaleResult S = jip::SellCards(List, PileCfg.NumBacks, M);
-		const int64 Before = ChipsCents;
-		AddIncome(static_cast<int64>(FMath::RoundToDouble(static_cast<double>(S.TotalCents) * Skills.SellPrice())), bFromMachine);
+		const bool bCollectorSale = bFromMachine && std::any_of(List.begin(), List.end(), jip::FromCollector);
+		const jip::SaleResult S = SellAndCredit(List, bFromMachine);
 		List.clear();
-		const int64 Got = ChipsCents - Before;
+		const int64 Got = S.TotalCents;
 		MissionEvent(EMissionKind::Deliver);
-		if (bFromMachine) { MissionEvent(EMissionKind::ConveyorDeliver); }
+		if (bCollectorSale && Got > 0) { MissionEvent(EMissionKind::ConveyorDeliver); }
 		UnlockAchievement(JIPAch::FirstSale);
 		NoteCardsSold(S.LooseCards + (S.MixedSets + S.SameBackSets + S.BandedSets + S.Boxes) * 52);
 		if (S.Boxes > 0) { UnlockAchievement(JIPAch::BoxSold); }

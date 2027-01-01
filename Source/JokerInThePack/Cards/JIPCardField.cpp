@@ -1,18 +1,23 @@
 #include "Cards/JIPCardField.h"
 
 #include "Algo/IsSorted.h"
+#include <algorithm>
 #include "Async/ParallelFor.h"
 #include "Cards/JIPCardMesh.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "GameFramework/GameModeBase.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "Game/JIPAutoSave.h"
+#include "Game/JIPGameMode.h"
 #include "JokerInThePack.h"
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/Texture2D.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "ProceduralMeshComponent.h"
 
 namespace
@@ -20,6 +25,40 @@ namespace
 	const TCHAR* CardMaterialPath = TEXT("/Game/JokerInThePack/Materials/M_Card.M_Card");
 	const TCHAR* PileMaterialPath = TEXT("/Game/JokerInThePack/Materials/M_Pile.M_Pile");
 	const TCHAR* FieldFallbackMaterialPath = TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial");
+
+	float CardRadiusSquared(float HT)
+	{
+		return FMath::Square(JIPCardMesh::HalfWidth) + FMath::Square(JIPCardMesh::HalfLength) + HT * HT;
+	}
+
+	FVector3f CardExtent(const FQuat4f& Q, float HT)
+	{
+		return Q.GetAxisX().GetAbs() * JIPCardMesh::HalfWidth + Q.GetAxisY().GetAbs() * JIPCardMesh::HalfLength + Q.GetAxisZ().GetAbs() * HT;
+	}
+
+	// 自分の投影に相手の外接球を足す。格子の端に近いときだけ2マス先に届く。
+	struct FCardContactRange
+	{
+		int32 X0, X1, Y0, Y1;
+		float Reach2;
+		FVector3f Limit;
+
+		FCardContactRange(const FVector3f& P, const FQuat4f& Q, float HT, const FVector2f& Origin, float Cell, int32 NX, int32 NY)
+		{
+			const float R2 = CardRadiusSquared(HT);
+			Reach2 = 4.f * R2;
+			Limit = CardExtent(Q, HT) + FVector3f(FMath::Sqrt(R2));
+			X0 = FMath::Clamp(FMath::FloorToInt((P.X - Limit.X - Origin.X) / Cell), 0, NX - 1);
+			X1 = FMath::Clamp(FMath::FloorToInt((P.X + Limit.X - Origin.X) / Cell), 0, NX - 1);
+			Y0 = FMath::Clamp(FMath::FloorToInt((P.Y - Limit.Y - Origin.Y) / Cell), 0, NY - 1);
+			Y1 = FMath::Clamp(FMath::FloorToInt((P.Y + Limit.Y - Origin.Y) / Cell), 0, NY - 1);
+		}
+
+		bool TooFar(const FVector3f& D) const
+		{
+			return D.SizeSquared() > Reach2 || FMath::Abs(D.Z) > Limit.Z || FMath::Abs(D.X) > Limit.X || FMath::Abs(D.Y) > Limit.Y;
+		}
+	};
 
 	float WearOf(const jip::Card& C)
 	{
@@ -33,6 +72,90 @@ namespace
 }
 
 double GJIPProfExt[4] = {};
+
+namespace JIPPerf
+{
+	bool bEnabled = false;
+	double CheckSeconds = 0.0;
+	struct FStats
+	{
+		double Total = 0.0, Peak = 0.0;
+		int64 Calls = 0, Samples = 0, Checks = 0, Errors = 0;
+	};
+	static FStats Stats[Count];
+	static int32 Frames = 0;
+
+	struct FIdleCounts
+	{
+		int32 Samples = 0;
+		int64 Placed = 0, Returned = 0, Woken = 0, Rollbacks = 0, Passes = 0;
+	};
+	static FIdleCounts Idle;
+	static FVector ViewAnchor = FVector::ZeroVector;
+	static FRotator RotationAnchor = FRotator::ZeroRotator;
+	static double StillSeconds = -1.0;
+	static bool bIdle = false;
+
+	static void SampleIdle(const APlayerController* PC, bool bAsleep, float DeltaSeconds)
+	{
+		bIdle = false;
+		if (!PC || !bAsleep) { StillSeconds = -1.0; return; }
+		FVector Eye;
+		FRotator Aim;
+		PC->GetPlayerViewPoint(Eye, Aim);
+		if (StillSeconds < 0.0 || !Eye.Equals(ViewAnchor, 0.01) || !Aim.Equals(RotationAnchor, 0.01))
+		{
+			ViewAnchor = Eye;
+			RotationAnchor = Aim;
+			StillSeconds = 0.0;
+			return;
+		}
+		StillSeconds += DeltaSeconds;
+		bIdle = StillSeconds >= 2.0;
+		if (bIdle) { ++Idle.Samples; }
+	}
+
+	bool Sample(ESection Section, int32 Interval)
+	{
+		return bEnabled && Stats[Section].Samples++ % Interval == 0;
+	}
+
+	void Check(ESection Section, int32 Errors)
+	{
+		++Stats[Section].Checks;
+		Stats[Section].Errors += Errors;
+	}
+
+	void Record(ESection Section, double Start)
+	{
+		FStats& S = Stats[Section];
+		const double Ms = (FPlatformTime::Seconds() - CheckSeconds - Start) * 1000.0;
+		S.Total += Ms;
+		S.Peak = FMath::Max(S.Peak, Ms);
+		++S.Calls;
+	}
+
+	static void Report(bool bEnd)
+	{
+		if (!bEnabled || (!bEnd && ++Frames < 300)) { return; }
+		const TCHAR* Names[Count] = { TEXT("local"), TEXT("place"), TEXT("dig"), TEXT("vacuum"), TEXT("refill"), TEXT("absorb"), TEXT("avalanche"), TEXT("grid"), TEXT("sim"),
+			TEXT("mesh"), TEXT("chunk"), TEXT("submit"), TEXT("sync"), TEXT("shadow"), TEXT("belt"), TEXT("ghost") };
+		for (int32 I = 0; I < Count; ++I)
+		{
+			FStats& S = Stats[I];
+			if (S.Calls == 0) { continue; }
+			const FString FrameMax = I == Absorb ? FString::Printf(TEXT(" frame_max_ms=%.4f"), S.Peak) : FString();
+			UE_LOG(LogJIP, Log, TEXT("JIPPerfCheck %s calls=%lld avg_ms=%.4f max_ms=%.4f checks=%lld mismatches=%lld%s"),
+				Names[I], S.Calls, S.Total / static_cast<double>(S.Calls), S.Peak, S.Checks, S.Errors, *FrameMax);
+			S = FStats{};
+		}
+		UE_LOG(LogJIP, Log, TEXT("JIPPerfCheck idle frames=%d placed=%lld returned=%lld woken=%lld rollbacks=%lld place_passes=%lld end=%d"),
+			Idle.Samples, Idle.Placed, Idle.Returned, Idle.Woken, Idle.Rollbacks, Idle.Passes, bEnd ? 1 : 0);
+		Idle = FIdleCounts{};
+		if (bEnd) { StillSeconds = -1.0; bIdle = false; }
+		Frames = 0;
+	}
+}
 
 namespace
 {
@@ -67,16 +190,17 @@ AJIPCardField::AJIPCardField()
 	ShadowInstances->SetMobility(EComponentMobility::Movable);
 	ShadowInstances->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	ShadowInstances->SetCanEverAffectNavigation(false);
+	ShadowInstances->SetRemoveSwap(); // 削除は末尾からだけ
 	ShadowInstances->CastShadow = true;
 	ShadowInstances->bAffectDistanceFieldLighting = false;
 	ShadowInstances->SetRenderInMainPass(false);  // 画面には描かず、影だけ
 	ShadowInstances->SetRenderInDepthPass(false);
 
-	bGridCheck = FParse::Param(FCommandLine::Get(), TEXT("JIPGridCheck"));
-	bOverlapFix = !FParse::Param(FCommandLine::Get(), TEXT("JIPNoOverlapFix"));
-	bShellClearFix = !FParse::Param(FCommandLine::Get(), TEXT("JIPNoShellClear"));
-	FParse::Value(FCommandLine::Get(), TEXT("JIPShadowScale="), ShadowProxyScale);   // テスト用
-	FParse::Value(FCommandLine::Get(), TEXT("JIPShadowLift="), ShadowProxyLift);
+	bGridCheck = FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPGridCheck"));
+	bOverlapFix = !FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPNoOverlapFix"));
+	bShellClearFix = !FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPNoShellClear"));
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("JIPShadowScale="), ShadowProxyScale);   // テスト用
+	FParse::Value(JIPLaunch::DebugArgs(), TEXT("JIPShadowLift="), ShadowProxyLift);
 	PileMesh = CreateDefaultSubobject<UProceduralMeshComponent>(TEXT("PileMesh"));
 	PileMesh->SetupAttachment(Root);
 	PileMesh->bUseAsyncCooking = true;
@@ -92,6 +216,13 @@ AJIPCardField::AJIPCardField()
 void AJIPCardField::BeginPlay()
 {
 	Super::BeginPlay();
+	// 入力 → 装置・手持ち・物理 → 描画更新の順にする。
+	if (AGameModeBase* Mode = GetWorld()->GetAuthGameMode())
+	{
+		Mode->AddTickPrerequisiteActor(GetWorld()->GetFirstPlayerController());
+		AddTickPrerequisiteActor(Mode);
+	}
+	JIPPerf::bEnabled = FParse::Param(JIPLaunch::DebugArgs(), TEXT("JIPPerfCheck"));
 	EnsureAssets();
 }
 
@@ -108,6 +239,7 @@ void AJIPCardField::EndPlay(const EEndPlayReason::Type EndPlayReason)
 			UE_LOG(LogJIP, Log, TEXT("JIPGridCheck total: mismatches=0 checks=%lld"), GridCheckCount);
 		}
 	}
+	JIPPerf::Report(true);
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -157,6 +289,7 @@ void AJIPCardField::EnsureAssets()
 // ============================================================================
 void AJIPCardField::UpdateBounds()
 {
+	ResetLocalCover();
 	const jip::PileConfig& Config = Pile.Config();
 	const float W = static_cast<float>(Config.CellsX) * Config.CellSize;
 	const float H = static_cast<float>(Config.CellsY) * Config.CellSize;
@@ -170,7 +303,6 @@ void AJIPCardField::UpdateBounds()
 	GridY = FMath::CeilToInt(static_cast<float>(FieldBounds.GetSize().Y) / GridCell);
 	GridHead.SetNumUninitialized(GridX * GridY);
 	for (int32& V : GridHead) { V = INDEX_NONE; }
-	bGridPendingMoves = false;
 	bBoundsReady = true;
 }
 
@@ -195,21 +327,38 @@ void AJIPCardField::SetRoomMargin(float InMargin)
 void AJIPCardField::InitField(const jip::PileConfig& Config, int32 InitialSurfaceCards, const FJIPFieldSnapshot* Snapshot)
 {
 	EnsureAssets();
+	if (JIPPerf::bEnabled) { JIPPerf::StillSeconds = -1.0; JIPPerf::bIdle = false; }
 
+	bAbsorbing = false;
 	Live.Reset();
+	LivePacks = {};
 	AwakeList.Reset();
 	MovedThisFrame.Reset();
 	SettledMoved.Reset();
 	CardInstances->ClearInstances();
 	ShadowInstances->ClearInstances();
-	ShadowCount = 0;
+	ShadowSlots.Reset();
+	LiveJokers.Reset();
+	PrevSynced.Reset();
+	ResetLocalCover();
 	InstanceCapacity = 0;
 	bShellAllDirty = true;
-	bShellIncremental = !FParse::Param(FCommandLine::Get(), TEXT("ShellFull"));
+	bShellIncremental = !FParse::Param(JIPLaunch::DebugArgs(), TEXT("ShellFull"));
 	HighlightedIndex = INDEX_NONE;
 	DigAccumulator = 0.f;
+	ToolClock = {};
+	ToolSimMs = 0.0;
+	HandInput = {};
+	bStepped = false;
+	VacuumAccumulator = 0.f;
 
 	Pile.Build(Config);
+	EnsureShellBlocks();
+	ShellNoRoomUntil.Reset();
+	RetryOnSleep.Reset();
+	StillBlocked.Reset();
+	RangeScale = 1.f;
+	Maintenance = jip::ShellMaintenance{};
 	if (Snapshot && !Pile.ImportState(Snapshot->Pile))
 	{
 		UE_LOG(LogJIP, Warning, TEXT("CardField: the saved pile does not match this pile. Starting from a fresh pile."));
@@ -250,6 +399,7 @@ void AJIPCardField::InitField(const jip::PileConfig& Config, int32 InitialSurfac
 		{
 			const FJIPLiveRec& R = Snapshot->Live[K];
 			FVector3f P = R.Pos;
+			bool bRestoreAwake = R.bAwake;
 			if (bShellClearFix && !R.bAwake)
 			{
 				bool bOk = false;
@@ -263,17 +413,18 @@ void AJIPCardField::InitField(const jip::PileConfig& Config, int32 InitialSurfac
 				if (!bOk)
 				{
 					int32 CX = 0, CY = 0;
-					if (Pile.WorldToCell(R.Pos.X, R.Pos.Y, CX, CY))
+					if (!R.Data.IsJoker() && Pile.WorldToCell(R.Pos.X, R.Pos.Y, CX, CY))
 					{
 						Pile.ReturnToCell(Pile.CellIndex(CX, CY), R.Data);
 						++Returned;
 						continue;
 					}
 					P = R.Pos;
+					bRestoreAwake = R.Data.IsJoker(); // 案内の札は地上で重なりを解く
 				}
 				else if (P.Z != R.Pos.Z) { ++Lifted; }
 			}
-			AddLiveCard(R.Data, P, R.Vel, R.Rot, R.Ang, R.bAwake);
+			AddLiveCard(R.Data, P, R.Vel, R.Rot, R.Ang, bRestoreAwake);
 		}
 		UE_LOG(LogJIP, Log, TEXT("CardField: restored %d cards (lifted %d, returned %d to the pile because they overlapped others) in %.0f ms"),
 			NumRec - Returned, Lifted, Returned, (FPlatformTime::Seconds() - T0) * 1000.0);
@@ -295,42 +446,60 @@ void AJIPCardField::InitField(const jip::PileConfig& Config, int32 InitialSurfac
 void AJIPCardField::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (JIPPerf::bEnabled) { JIPPerf::SampleIdle(GetWorld()->GetFirstPlayerController(), AwakeList.IsEmpty(), DeltaSeconds); }
 
 	FProfScope ProfAll(ProfMs[ProfSim]);
 	const double T0 = FPlatformTime::Seconds();
-	MovedThisFrame = AwakeList;
-	if (AwakeList.Num() > 0)
+	// 設定画面など、装置が止まっている間も同じ時計で札だけ動かす。
+	if (!bStepped)
 	{
-		bShellDirty = true; // 動いているカードが眠ったあとにもう一度調べる
-		const float Dt = FMath::Min(DeltaSeconds, 1.f / 30.f);
-		// 動いている枚数が多いときはサブステップを減らす (重いフレームがさらに重くなる悪循環を防ぐ)
-		const int32 Steps = AwakeList.Num() > 30000 ? 1 : FMath::Clamp(FMath::CeilToInt(Dt * 120.f), 1, 2);
-		for (int32 S = 0; S < Steps; ++S)
-		{
-			SimStep(Dt / static_cast<float>(Steps));
-		}
+		HandInput = {};
+		ToolClock.Advance(DeltaSeconds, [](){}, [](){}, [this]() { AdvancePhysics(jip::MachineStepSeconds); });
 	}
+	bStepped = false;
+	MovedThisFrame.Append(AwakeList);   // 刻みのあとで蹴られた札も、このコマで描画に送る (重複は SyncInstances が除く)
 	const double T1 = FPlatformTime::Seconds();
 	++ProfFrames;
 	AwakeAccum += AwakeList.Num();
 	{ FProfScope P(ProfMs[ProfSync]); SyncInstances(); }
 	{ FProfScope P(ProfMs[ProfShadow]); UpdateShadowCasters(DeltaSeconds); }
 	const double T2 = FPlatformTime::Seconds();
-	LastSimMs = static_cast<float>((T1 - T0) * 1000.0);
+	ProfMs[ProfSim] += ToolSimMs;
+	LastSimMs = static_cast<float>((T1 - T0) * 1000.0 + ToolSimMs);
+	ToolSimMs = 0.0;
 	LastSyncMs = static_cast<float>((T2 - T1) * 1000.0);
 
-	MeshTimer += DeltaSeconds;
-	if (MeshTimer >= 0.1f)
+	// 初回の非同期生成が終わった区画だけ、通常の更新待ちに合流させる。
+	for (int32 I = WaitingForCook.Num() - 1; I >= 0; --I)
 	{
-		MeshTimer = 0.f;
+		const int32 Section = WaitingForCook[I];
+		if (PileChunks[Section]->GetBodySetup()->TriMeshGeometries.IsEmpty()) { continue; }
+		if (PendingChunks.IsEmpty())
+		{
+			PendingSince = FPlatformTime::Seconds();
+			PendingFrames = 0;
+		}
+		PendingChunks.AddUnique(Section);
+		WaitingForCook.RemoveAtSwap(I, EAllowShrinking::No);
+	}
+	MeshTimer += DeltaSeconds;
+	if (MeshTimer >= 0.1f || !PendingChunks.IsEmpty())
+	{
+		JIPPerf::FScope Perf(JIPPerf::Mesh);
 		FProfScope P(ProfMs[ProfPileMesh]);
-		UpdatePileMesh(false);
+		if (!PendingChunks.IsEmpty()) { FlushChunks(MeshTimer >= 0.1f); }
+		if (MeshTimer >= 0.1f)
+		{
+			MeshTimer = 0.f;
+			UpdatePileMesh(false);
+		}
 	}
 
+	UpdateFocus();
 	AbsorbTimer += DeltaSeconds;
-	if (AbsorbTimer >= 0.5f)
+	if (bAbsorbing || AbsorbTimer >= 0.5f)
 	{
-		AbsorbTimer = 0.f;
+		if (!bAbsorbing) { AbsorbTimer = 0.f; }
 		if (bAutoAbsorb)
 		{
 			FProfScope P(ProfMs[ProfAbsorb]);
@@ -344,7 +513,6 @@ void AJIPCardField::Tick(float DeltaSeconds)
 		UpdateAvalanche();
 	}
 
-	UpdateFocus();
 	ShellTimer += DeltaSeconds;
 	if (ShellTimer >= 0.15f)
 	{
@@ -355,6 +523,7 @@ void AJIPCardField::Tick(float DeltaSeconds)
 			RefillShell();
 		}
 	}
+	JIPPerf::Report(false);
 }
 
 // ============================================================================
@@ -368,19 +537,16 @@ void AJIPCardField::SettleOnSleep(int32 I, int32 Depth)
 	const float HW = JIPCardMesh::HalfWidth;
 	const float HL = JIPCardMesh::HalfLength;
 	const float Want = 2.f * HT;
-	const float Reach2 = FMath::Square(2.f * HL + 1.f);
-	bool bMoved = false;
+	const FVector3f N = C.Rot.GetAxisZ();
+	const FVector3f IX = C.Rot.GetAxisX();
+	const FVector3f IY = C.Rot.GetAxisY();
+	const FCardContactRange Range(C.Pos, C.Rot, HT, GridOrigin, GridCell, GridX, GridY);
 	for (int32 Iter = 0; Iter < 4; ++Iter)
 	{
-		const FVector3f N = C.Rot.GetAxisZ();
-		const FVector3f IX = C.Rot.GetAxisX();
-		const FVector3f IY = C.Rot.GetAxisY();
 		float Lift = 0.f;
-		const int32 CX = FMath::Clamp(FMath::FloorToInt((C.Pos.X - GridOrigin.X) / GridCell), 0, GridX - 1);
-		const int32 CY = FMath::Clamp(FMath::FloorToInt((C.Pos.Y - GridOrigin.Y) / GridCell), 0, GridY - 1);
-		for (int32 Y = FMath::Max(0, CY - 1); Y <= FMath::Min(GridY - 1, CY + 1); ++Y)
+		for (int32 Y = Range.Y0; Y <= Range.Y1; ++Y)
 		{
-			for (int32 X = FMath::Max(0, CX - 1); X <= FMath::Min(GridX - 1, CX + 1); ++X)
+			for (int32 X = Range.X0; X <= Range.X1; ++X)
 			{
 				for (int32 J = GridHead[Y * GridX + X]; J != INDEX_NONE; J = GridNext[J])
 				{
@@ -388,7 +554,7 @@ void AJIPCardField::SettleOnSleep(int32 I, int32 Depth)
 					const FJIPLiveCard& O = Live[J];
 					if (O.bAwake) { continue; }
 					const FVector3f D = C.Pos - O.Pos;
-					if (D.SizeSquared() > Reach2) { continue; }
+					if (Range.TooFar(D)) { continue; }
 					FVector3f NJ = O.Rot.GetAxisZ();
 					if (FMath::Abs(FVector3f::DotProduct(N, NJ)) < 0.9f) { continue; }
 					if (NJ.Z < 0.f) { NJ = -NJ; }
@@ -409,7 +575,7 @@ void AJIPCardField::SettleOnSleep(int32 I, int32 Depth)
 					if (Dz < -0.5f * HT)
 					{
 						// 相手が少しだけ上に乗っている: 相手を持ち上げる (こちらは下へは動かせない)
-						if (Depth < 2) { LiftLater.Add(TPair<int32, float>(J, (Want + Dz) / NJ.Z)); }
+						if (Depth < 2) { LiftLater.Add(TPair<int32, float>(J, O.Pos.Z + (Want + Dz) / NJ.Z)); }
 						continue;
 					}
 					Lift = FMath::Max(Lift, (Want - Dz) / NJ.Z);
@@ -418,14 +584,18 @@ void AJIPCardField::SettleOnSleep(int32 I, int32 Depth)
 		}
 		if (Lift <= 0.f) { break; }
 		C.Pos.Z += FMath::Min(Lift, 1.f);
-		bMoved = true;
+		LiftLater.Reset(); // 自分を上げる前の押し上げ量は使わない
 	}
-	if (bMoved && CardCell[I] != GridIndexOf(C.Pos)) { GridUnlink(I); GridLink(I); }
 	for (const TPair<int32, float>& L : LiftLater)
 	{
 		FJIPLiveCard& O = Live[L.Key];
-		if (O.bAwake || L.Value <= 0.f) { continue; }
-		O.Pos.Z += FMath::Min(L.Value, 1.f);
+		// 別の札から既に押し上げられた分を二重に足さない。
+		if (O.bAwake || O.Pos.Z >= L.Value) { continue; }
+		if (bAbsorbing) { ForgetAbsorbCard(L.Key); }
+		O.bShadowMoved = true;
+		O.Pos.Z = FMath::Min(L.Value, O.Pos.Z + 1.f);
+		InvalidateLocal(O.Pos);
+		MarkShellBlocksAt(O.Pos.X, O.Pos.Y, 10.f);
 		SettledMoved.Add(L.Key);   // 描画の位置も直す
 		SettleOnSleep(L.Key, Depth + 1);   // 持ち上げた先で、さらに上のカードと重ならないように
 	}
@@ -446,11 +616,12 @@ namespace
 template <typename VisitType>
 void AJIPCardField::VisitGridCards(const TCHAR* Operation, const FVector3f& A, const FVector3f& B, float Radius, VisitType Visit) const
 {
+	JIPPerf::FScope Perf(JIPPerf::Grid);
 	auto ScanAll = [&]()
 	{
 		for (int32 I = 0; I < Live.Num(); ++I) { Visit(I, true); }
 	};
-	if (bGridPendingMoves || GridHead.IsEmpty() || CardCell.Num() < Live.Num())
+	if (GridHead.IsEmpty() || CardCell.Num() < Live.Num())
 	{
 		ScanAll();
 		return;
@@ -468,7 +639,8 @@ void AJIPCardField::VisitGridCards(const TCHAR* Operation, const FVector3f& A, c
 		return;
 	}
 
-	TArray<int32, TInlineAllocator<512>> Candidates;
+	TArray<int32>& Candidates = GridCandidates;
+	Candidates.Reset();
 	const int32 SortLimit = Live.Num() / 4;
 	for (int32 Y = Y0; Y <= Y1; ++Y)
 	{
@@ -485,8 +657,10 @@ void AJIPCardField::VisitGridCards(const TCHAR* Operation, const FVector3f& A, c
 	Candidates.Sort();
 
 	// 精密判定を通る番号・処理・順番を、乱数やカードの状態を変えずに照合する
-	if (bGridCheck)
+	const bool bPerfGrid = JIPPerf::Sample(JIPPerf::Grid, 60);
+	if (bGridCheck || bPerfGrid)
 	{
+		JIPPerf::FComparison ComparePerf;
 		++GridCheckCount;
 		TArray<TPair<int32, EJIPGridHit>> Hits;
 		for (int32 I : Candidates)
@@ -507,7 +681,9 @@ void AJIPCardField::VisitGridCards(const TCHAR* Operation, const FVector3f& A, c
 			}
 			++K;
 		}
-		if (Expected != INDEX_NONE || K != Hits.Num())
+		const bool bMismatch = Expected != INDEX_NONE || K != Hits.Num();
+		if (bPerfGrid) { JIPPerf::Check(JIPPerf::Grid, bMismatch ? 1 : 0); }
+		if (bMismatch)
 		{
 			if (++GridMismatchCount <= 20)
 			{
@@ -579,14 +755,127 @@ void AJIPCardField::BuildGrid()
 	}
 }
 
+void AJIPCardField::SetRoomCollision(float InCeilingZ, const TArray<FBox>& InCabinets)
+{
+	CeilingZ = InCeilingZ;
+	float Front = 1.0e9f;
+	for (const FBox& Box : InCabinets) { Front = FMath::Min(Front, static_cast<float>(Box.Min.X)); }
+	if (Front != CabinetMinX && !CabinetSolids.IsEmpty())
+	{
+		// 部屋の拡張で台が移動したら、元の台の上の札を落とす。
+		for (int32 I = 0; I < Live.Num(); ++I)
+		{
+			const FVector3f& P = Live[I].Pos;
+			if (Live[I].bAwake || P.X < CabinetMinX - 6.f) { continue; }
+			for (const FBox& Box : CabinetSolids)
+			{
+				if (Box.ExpandBy(6.0).IsInside(FVector(P))) { WakeCard(I); break; }
+			}
+		}
+	}
+	CabinetMinX = Front;
+	CabinetSolids = InCabinets;
+}
+
+bool AJIPCardField::SweepCabinet(const FVector3f& Start, const FVector3f& End, const FVector3f& Extent, FVector3f& OutHit, FVector3f& OutNormal) const
+{
+	// 薄い天板やくぼみの側面も飛び越さないよう、移動中に最初に当たる面を探す。
+	float First = 2.f;
+	const float Y0 = FMath::Min(Start.Y, End.Y) - Extent.Y;
+	const float Y1 = FMath::Max(Start.Y, End.Y) + Extent.Y;
+	for (const FBox& Box : CabinetSolids)
+	{
+		if (Y0 > Box.Max.Y || Y1 < Box.Min.Y) { continue; }
+		FVector At, Face;
+		float Time = 0.f;
+		if (!FMath::LineExtentBoxIntersection(Box, FVector(Start), FVector(End), FVector(Extent), At, Face, Time) || Time >= First) { continue; }
+		if (Time == 0.f)
+		{
+			// 回転や手元からの投げ出しで既に中にいるときは最寄りの面に戻す。
+			const FBox Expanded = Box.ExpandBy(FVector(Extent));
+			double Depth = 1.0e9;
+			for (int32 Axis = 0; Axis < 3; ++Axis)
+			{
+				const double Low = Start[Axis] - Expanded.Min[Axis];
+				const double High = Expanded.Max[Axis] - Start[Axis];
+				const bool bLow = Low < High && (Axis != 2 || Box.Min.Z > 0.0);
+				const double Distance = bLow ? Low : High;
+				if (Distance >= Depth) { continue; }
+				Depth = Distance;
+				Face = FVector::ZeroVector;
+				Face[Axis] = bLow ? -1.0 : 1.0;
+			}
+			At = FVector(Start) + Face * Depth;
+			if (FVector::DotProduct(FVector(End) - At, Face) > 0.0) { continue; }
+		}
+		First = Time;
+		OutHit = FVector3f(At);
+		OutNormal = FVector3f(Face);
+	}
+	return First <= 1.f;
+}
+
+void AJIPCardField::AdvanceCards(float DeltaSeconds, AJIPGameMode& Game, TFunctionRef<void()> StepMachines)
+{
+	bStepped = true;
+	if (Game.GetPhase() != EJIPPhase::Playing || Game.IsOptionsOpen() || Game.IsTreeOpen() || Game.IsCodexOpen() || Game.IsInspectOpen())
+	{
+		ClearHandInput();
+	}
+	int32 BlowerSteps = 0;
+	TArray<jip::Card> Sucked;
+	jip::Packages SuckedPacks;
+	const int32 Steps = ToolClock.Advance(DeltaSeconds, StepMachines, [&]()
+	{
+		if (HandInput.Rate <= 0.f) { return; }
+		if (HandInput.bBlow)
+		{
+			DigStep(HandInput.Point, HandInput.Direction, jip::MachineStepSeconds, HandInput.Rate, HandInput.Radius, true);
+			++BlowerSteps;
+			return;
+		}
+		const int32 Room = Game.GetVacuumRoom() - Sucked.Num();
+		if (Room > 0)
+		{
+			VacuumAt(HandInput.Point, HandInput.Direction, jip::MachineStepSeconds, HandInput.Rate, HandInput.Radius, Room, Sucked, SuckedPacks, nullptr);
+		}
+	}, [this, &Game]()
+	{
+		FProfScope P(ToolSimMs);
+		AdvancePhysics(jip::MachineStepSeconds, &Game);
+	}, HandInput.bCarried);
+	// 押し続けていれば次の入力で上書き。離していれば次の1刻みだけ使う。
+	if (Steps == 0 && HandInput.Rate > 0.f) { HandInput.bCarried = true; }
+	else { ClearHandInput(); }
+	if (BlowerSteps > 0) { Game.MissionEvent(EMissionKind::UseBlower, 0, ToolClock.BlowerMilliseconds(BlowerSteps)); }
+	if (Sucked.Num() > 0) { Game.AddVacuumedCards(Sucked, SuckedPacks); }
+}
+
+void AJIPCardField::AdvancePhysics(float Dt, AJIPGameMode* Game)
+{
+	if (AwakeList.IsEmpty()) { return; }
+	// 吸引の途中で眠った札も、次の描画更新まで残す。
+	MovedThisFrame.Append(AwakeList);
+	Maintenance.RequestSweep();
+	StillBlocked.Reset();
+	bShellDirty = true;
+	const int32 Steps = AwakeList.Num() > 30000 ? 1 : FMath::Clamp(FMath::CeilToInt(Dt * 120.f), 1, 2);
+	for (int32 S = 0; S < Steps; ++S)
+	{
+		SimStep(Dt / static_cast<float>(Steps));
+		if (Game) { Game->CollectTrayCards(); }
+	}
+}
+
 void AJIPCardField::SimStep(float H)
 {
+	JIPPerf::FScope Perf(JIPPerf::Sim);
 	if (AwakeList.Num() == 0) { return; }
 	FProfScope ProfStep(ProfMs[ProfSimStep]);
 	const double TS0 = FPlatformTime::Seconds();
 
 	const int32 NumAwake = AwakeList.Num();
-	StepScratch.SetNumUninitialized(NumAwake);
+	StepScratch.SetNumUninitialized(NumAwake, EAllowShrinking::No);
 
 	const float HT = CollisionHalfThickness;
 	const float HW = JIPCardMesh::HalfWidth;
@@ -725,21 +1014,19 @@ void AJIPCardField::SimStep(float H)
 		{
 			const FVector3f AXa = Q.GetAxisX() * HW;
 			const FVector3f AYa = Q.GetAxisY() * HL;
-			const float Reach2 = FMath::Square(2.f * HL + 1.f);
 			// 自分の高さ方向の広がり (傾いたカードほど縦に広がる)。相手との高さの差がこれ以下のカードだけを調べる
 			const float EZi = FMath::Abs(AXa.Z) + FMath::Abs(AYa.Z) + HT * FMath::Abs(Q.GetAxisZ().Z) + 0.3f;
-			const int32 CX = FMath::Clamp(FMath::FloorToInt((P.X - GridOrigin.X) / GridCell), 0, GridX - 1);
-			const int32 CY = FMath::Clamp(FMath::FloorToInt((P.Y - GridOrigin.Y) / GridCell), 0, GridY - 1);
-			for (int32 Y = FMath::Max(0, CY - 1); Y <= FMath::Min(GridY - 1, CY + 1); ++Y)
+			const FCardContactRange Range(P, Q, HT, GridOrigin, GridCell, GridX, GridY);
+			for (int32 Y = Range.Y0; Y <= Range.Y1; ++Y)
 			{
-				for (int32 X = FMath::Max(0, CX - 1); X <= FMath::Min(GridX - 1, CX + 1); ++X)
+				for (int32 X = Range.X0; X <= Range.X1; ++X)
 				{
 					for (int32 J = GridHead[Y * GridX + X]; J != INDEX_NONE; J = GridNext[J])
 					{
 						if (J == I) { continue; }
 						const FJIPLiveCard& O = Live[J];
 						const FVector3f D = P - O.Pos;
-						if (D.SizeSquared() > Reach2) { continue; }
+						if (Range.TooFar(D)) { continue; }
 						// 相手の高さ方向の広がり (クォータニオンから軸の Z 成分だけを出す)。上下に離れていれば重ならないので飛ばす
 						const float OXz = 2.f * (O.Rot.X * O.Rot.Z - O.Rot.W * O.Rot.Y);
 						const float OYz = 2.f * (O.Rot.Y * O.Rot.Z + O.Rot.W * O.Rot.X);
@@ -824,6 +1111,23 @@ void AJIPCardField::SimStep(float H)
 		const float CorrLen = Corr.Size();
 		if (CorrLen > 1.f) { Corr *= 1.f / CorrLen; }
 		P += Corr;
+		if (FMath::Max(C.Pos.X, P.X) >= CabinetMinX - 6.f)
+		{
+			const FVector3f Extent = CardExtent(Q, HT);
+			FVector3f From = C.Pos;
+			// 床を滑った先で奥や側面にも当たる。各軸で1回まで。
+			for (int32 Pass = 0; Pass < 3; ++Pass)
+			{
+				FVector3f Hit, Normal;
+				if (!SweepCabinet(From, P, Extent, Hit, Normal)) { break; }
+				From = Hit + Normal * 0.01f;
+				P += Normal * FVector3f::DotProduct(From - P, Normal);
+				const float Vin = FVector3f::DotProduct(V, Normal);
+				if (Vin < 0.f) { V -= Normal * (Vin * (Normal.Z > 0.f ? 1.f : 1.2f)); }
+				if (Normal.Z > 0.f) { bContact = true; Support += Normal; }
+				if ((P - From).SizeSquared() < 1.e-6f) { break; }
+			}
+		}
 
 		// ---- 接触の応答 ----
 		// 寝かせる途中 (接触面に対して傾いたまま) で眠ると、床に刺さったように見えるので、傾きを覚えておく
@@ -874,6 +1178,16 @@ void AJIPCardField::SimStep(float H)
 		if (P.Y < MinY) { P.Y = MinY; V.Y = FMath::Abs(V.Y) * 0.2f; }
 		if (P.Y > MaxY) { P.Y = MaxY; V.Y = -FMath::Abs(V.Y) * 0.2f; }
 		if (P.Z < FloorZ - 20.f) { P.Z = FloorZ + 1.f; V = FVector3f::ZeroVector; }
+
+		if (P.Z >= CeilingZ - 6.f)
+		{
+			const float MaxZ = CeilingZ - CardExtent(Q, HT).Z;
+			if (P.Z > MaxZ)
+			{
+				P.Z = MaxZ;
+				if (V.Z > 0.f) { V.Z *= -0.2f; }
+			}
+		}
 
 		// ---- 眠り ----
 		float Rest = C.RestTime;
@@ -930,7 +1244,8 @@ void AJIPCardField::SimStep(float H)
 	// 書き戻し
 	// 動いている枚数が多いときは、動き続けられる時間を短くする
 	const float AwakeLimit = FMath::Lerp(MaxAwakeSeconds, 0.8f, FMath::Clamp(static_cast<float>(NumAwake - AwakeCrowdCap) / 1500.f, 0.f, 1.f));
-	TArray<int32> Expired;
+	TArray<int32>& Expired = ExpiredScratch;
+	Expired.Reset();
 	int32 Write = 0;
 	for (int32 K = 0; K < NumAwake; ++K)
 	{
@@ -938,9 +1253,12 @@ void AJIPCardField::SimStep(float H)
 		FJIPLiveCard& C = Live[I];
 		const FJIPStepOut& Out = StepScratch[K];
 		MarkShellBlocksAt(C.Pos.X, C.Pos.Y, 10.f); // 動く前の場所
+		if (C.Vel.SizeSquared() <= 900.f) { InvalidateLocal(C.Pos); }
+		if (Out.bSleep || Out.Vel.SizeSquared() <= 900.f) { InvalidateLocal(Out.Pos); }
 		C.Origin |= 2;
 		C.Pos = Out.Pos;
 		C.Rot = Out.Rot;
+		C.bShadowMoved = true;
 		if (CardCell[I] != GridIndexOf(C.Pos)) { GridUnlink(I); GridLink(I); }
 		MarkShellBlocksAt(C.Pos.X, C.Pos.Y, 10.f); // 動いた先
 		C.RestTime = Out.RestTime;
@@ -970,18 +1288,19 @@ void AJIPCardField::SimStep(float H)
 		}
 	}
 	AwakeList.SetNum(Write, EAllowShrinking::No);
-	bGridPendingMoves = false;
 	// 動き続けた時間が長すぎるカードは山に戻す (着地して止まっていれば、ここには来ない)
 	if (Expired.Num() > 0)
 	{
-		TArray<int32> Gone;
+		TArray<int32>& Gone = GoneScratch;
+		Gone.Reset();
 		for (int32 I : Expired)
 		{
 			int32 CX = 0, CY = 0;
 			if (!Pile.WorldToCell(Live[I].Pos.X, Live[I].Pos.Y, CX, CY)) { continue; }
-			Pile.ReturnToCell(Pile.CellIndex(CX, CY), Live[I].Data);
+			Pile.ReturnToCell(Pile.CellIndex(CX, CY), Live[I].Data, LivePacks.At(I));
 			Gone.Add(I);
 		}
+		if (JIPPerf::bEnabled && JIPPerf::bIdle) { JIPPerf::Idle.Returned += Gone.Num(); }
 		ExpiredAwakeTotal += Gone.Num();
 		RemoveLiveCards(Gone);
 	}
@@ -995,15 +1314,17 @@ FTransform AJIPCardField::MakeInstanceTransform(const FJIPLiveCard& C) const
 
 void AJIPCardField::SyncInstances()
 {
+	JIPPerf::FScope Perf(JIPPerf::Sync);
 	// 動いたカードと、前フレームに動いていたカード (止まった瞬間に前位置=現在位置にそろえる) を更新する。
 	// 前フレームの位置を明示的に渡さないと動きベクトルが出ず、TSR で残像・半透明になる。
 	if (SettledMoved.Num() > 0) { MovedThisFrame.Append(SettledMoved); SettledMoved.Reset(); }   // 止まるときに持ち上げたカード
-	if (MovedThisFrame.Num() == 0 && PrevSynced.Num() == 0)
+	const bool bCheckSync = JIPPerf::Sample(JIPPerf::Sync, 120);
+	if (!bCheckSync && MovedThisFrame.Num() == 0 && PrevSynced.Num() == 0)
 	{
 		return;
 	}
 	const int32 Num = Live.Num();
-	++SyncFrame;
+	if (++SyncFrame == 0) { SyncStamp.Reset(); ++SyncFrame; }
 	if (SyncStamp.Num() < Num) { SyncStamp.SetNumZeroed(Num); }
 
 	TArray<int32>& ToUpdate = SyncIndices;
@@ -1024,35 +1345,54 @@ void AJIPCardField::SyncInstances()
 		return FTransform(FQuat(C.PrevRot), FVector(C.PrevPos), FVector::OneVector);
 	};
 
-	const bool bUpdateAll = ToUpdate.Num() > Num / 3;
-	TArray<FTransform>& All = SyncCurrent;
-	TArray<FTransform>& Prev = SyncPrevious;
-	All.SetNumUninitialized(bUpdateAll ? Num : 1, EAllowShrinking::No);
-	Prev.SetNumUninitialized(bUpdateAll ? Num : 1, EAllowShrinking::No);
-	if (bUpdateAll)
+	// 密なときは印を順に読み、疎なときは並んでいる範囲だけまとめる。
+	if (ToUpdate.Num() > Num / 3)
 	{
-		ParallelFor(Num, [this, &All, &Prev, &PrevTransform](int32 I)
-		{
-			FJIPLiveCard& C = Live[I];
-			All[I] = MakeInstanceTransform(C);
-			Prev[I] = PrevTransform(C);
-			C.PrevPos = C.Pos;
-			C.PrevRot = C.Rot;
-		});
-		CardInstances->BatchUpdateInstancesTransforms(0, All, Prev, false, true, false);
+		ToUpdate.Reset();
+		for (int32 I = 0; I < Num; ++I) { if (SyncStamp[I] == SyncFrame) { ToUpdate.Add(I); } }
 	}
-	else
+	for (int32 K = 0; K < ToUpdate.Num(); )
 	{
-		for (int32 I : ToUpdate)
+		const int32 First = ToUpdate[K++];
+		int32 Len = 1;
+		while (K < ToUpdate.Num() && ToUpdate[K] == First + Len) { ++K; ++Len; }
+		SyncCurrent.SetNumUninitialized(Len, EAllowShrinking::No);
+		SyncPrevious.SetNumUninitialized(Len, EAllowShrinking::No);
+		auto Prepare = [this, First, &PrevTransform](int32 Offset)
 		{
-			FJIPLiveCard& C = Live[I];
-			// 1件ずつでも「前フレームの位置」付きのまとめ更新を使う
-			All[0] = MakeInstanceTransform(C);
-			Prev[0] = PrevTransform(C);
-			CardInstances->BatchUpdateInstancesTransforms(I, All, Prev, false, true, false);
-			C.PrevPos = C.Pos;
-			C.PrevRot = C.Rot;
+			const FJIPLiveCard& C = Live[First + Offset];
+			SyncCurrent[Offset] = MakeInstanceTransform(C);
+			SyncPrevious[Offset] = PrevTransform(C);
+		};
+		if (Len >= 2048) { ParallelFor(Len, Prepare); }
+		else { for (int32 J = 0; J < Len; ++J) { Prepare(J); } }
+		// UE 5.8 は現在・前位置とも TransformChanged で送る。
+		CardInstances->BatchUpdateInstancesTransforms(First, SyncCurrent, SyncPrevious, false, false, false);
+	}
+	if (bCheckSync)
+	{
+		JIPPerf::FComparison ComparePerf;
+		int32 Errors = 0, JokerIndex = 0;
+		for (int32 I = 0; I < Num; ++I)
+		{
+			if (Live[I].Data.IsJoker())
+			{
+				if (!LiveJokers.IsValidIndex(JokerIndex) || LiveJokers[JokerIndex] != I) { ++Errors; }
+				++JokerIndex;
+			}
+			const int32 Highlight = I * 4 + 3;
+			if (!CardInstances->PerInstanceSMCustomData.IsValidIndex(Highlight)
+				|| CardInstances->PerInstanceSMCustomData[Highlight] != (I == HighlightedIndex ? 1.f : 0.f)
+				|| !CardInstances->PerInstanceSMData.IsValidIndex(I) || !CardInstances->PerInstancePrevTransform.IsValidIndex(I)
+				|| !CardInstances->PerInstanceSMData[I].Transform.Equals(MakeInstanceTransform(Live[I]).ToMatrixWithScale(), 1.e-6)
+				|| !CardInstances->PerInstancePrevTransform[I].Equals(PrevTransform(Live[I]).ToMatrixWithScale(), 1.e-6)) { ++Errors; }
 		}
+		JIPPerf::Check(JIPPerf::Sync, Errors + FMath::Abs(JokerIndex - LiveJokers.Num()));
+	}
+	for (int32 I : ToUpdate)
+	{
+		Live[I].PrevPos = Live[I].Pos;
+		Live[I].PrevRot = Live[I].Rot;
 	}
 
 	if (ToUpdate.Num() > 0) { bShadowDirty = true; }
@@ -1076,7 +1416,7 @@ void AJIPCardField::SetInstanceCustomData(int32 Index)
 		WearOf(C.Data),
 		Index == HighlightedIndex ? 1.f : 0.f,
 	};
-	CardInstances->SetCustomData(Index, TArrayView<const float>(Data, 4), true);
+	CardInstances->SetCustomData(Index, TArrayView<const float>(Data, 4), false);
 }
 
 FQuat4f AJIPCardField::RandomCardRotation(bool bFaceUp, float MaxTiltDeg)
@@ -1109,7 +1449,7 @@ void AJIPCardField::EnsureInstanceCapacity(int32 Needed)
 	InstanceCapacity += Grow;
 }
 
-int32 AJIPCardField::AddLiveCard(const jip::Card& Data, const FVector3f& Pos, const FVector3f& Vel, const FQuat4f& Rot, const FVector3f& AngVel, bool bAwake)
+int32 AJIPCardField::AddLiveCard(const jip::Card& Data, const FVector3f& Pos, const FVector3f& Vel, const FQuat4f& Rot, const FVector3f& AngVel, bool bAwake, const jip::Pack& Contents)
 {
 	FJIPLiveCard C;
 	C.Data = Data;
@@ -1121,13 +1461,19 @@ int32 AJIPCardField::AddLiveCard(const jip::Card& Data, const FVector3f& Pos, co
 	C.PrevPos = Pos;
 	C.PrevRot = Rot;
 	EnsureInstanceCapacity(Live.Num() + 1);
+	C.ShadowId = ++NextShadowId;
 	const int32 Index = Live.Add(C);
+	if (!Contents.empty()) { LivePacks.Insert(Index, Contents); }
+	if (JIPPerf::bEnabled && JIPPerf::bIdle) { ++JIPPerf::Idle.Placed; }
+	if (C.Data.IsJoker()) { LiveJokers.Add(Index); }
 	GridLink(Index);
+	InvalidateLocal(Pos);
 	MarkShellBlocksAt(Pos.X, Pos.Y, 10.f);
 	bShellDirty = true;
 	bShadowDirty = true;
-	const TArray<FTransform> Same{ MakeInstanceTransform(C) };
-	CardInstances->BatchUpdateInstancesTransforms(Index, Same, Same, false, true, true);
+	SingleTransform.Reset(1);
+	SingleTransform.Add(MakeInstanceTransform(C));
+	CardInstances->BatchUpdateInstancesTransforms(Index, SingleTransform, SingleTransform, false, false, true);
 	SetInstanceCustomData(Index);
 	if (bAwake)
 	{
@@ -1139,8 +1485,10 @@ int32 AJIPCardField::AddLiveCard(const jip::Card& Data, const FVector3f& Pos, co
 void AJIPCardField::RemoveLiveCards(TArray<int32>& Indices)
 {
 	if (Indices.Num() == 0) { return; }
+	StillBlocked.Reset();
 	bShellDirty = true;
 	bShadowDirty = true;
+	SetHighlighted(INDEX_NONE); // 末尾の札を移す前に強調を消す
 	Indices.Sort([](int32 A, int32 B) { return A > B; });
 	int32 Prev = INDEX_NONE;
 	for (int32 I : Indices)
@@ -1148,7 +1496,22 @@ void AJIPCardField::RemoveLiveCards(TArray<int32>& Indices)
 		if (I == Prev || !Live.IsValidIndex(I)) { continue; }
 		Prev = I;
 		const int32 Last = Live.Num() - 1;
+		if (bAbsorbing)
+		{
+			if (&Indices != &FarScratch) { ForgetAbsorbCard(I); }
+			AbsorbOrder.RemoveSwap(I, Last);
+		}
 		MarkShellBlocksAt(Live[I].Pos.X, Live[I].Pos.Y, 10.f);
+		InvalidateLocal(Live[I].Pos);
+		if (Live[I].Data.IsJoker() || Live[Last].Data.IsJoker())
+		{
+			for (int32 K = LiveJokers.Num() - 1; K >= 0; --K)
+			{
+				if (LiveJokers[K] == I) { LiveJokers.RemoveAt(K, 1, EAllowShrinking::No); }
+				else if (LiveJokers[K] == Last) { LiveJokers[K] = I; }
+			}
+			LiveJokers.Sort();
+		}
 		GridUnlink(I);
 		if (I != Last)
 		{
@@ -1159,18 +1522,18 @@ void AJIPCardField::RemoveLiveCards(TArray<int32>& Indices)
 			GridLink(I);
 			Live[I].PrevPos = Live[I].Pos;
 			Live[I].PrevRot = Live[I].Rot;
-			const TArray<FTransform> Same{ MakeInstanceTransform(Live[I]) };
-			CardInstances->BatchUpdateInstancesTransforms(I, Same, Same, false, true, true);
+			SingleTransform.Reset(1);
+			SingleTransform.Add(MakeInstanceTransform(Live[I]));
+			CardInstances->BatchUpdateInstancesTransforms(I, SingleTransform, SingleTransform, false, false, true);
 			SetInstanceCustomData(I);
 		}
-		CardInstances->UpdateInstanceTransform(Last, HiddenTransform(), false, true, true);
+		CardInstances->UpdateInstanceTransform(Last, HiddenTransform(), false, false, true);
+		LivePacks.RemoveSwap(I, Last);
 		Live.Pop(EAllowShrinking::No);
 	}
-	HighlightedIndex = INDEX_NONE;
 	// 消えた末尾と眠った枠を除き、回収・物理更新の順を従来の再構築とそろえる
 	AwakeList.RemoveAll([this](int32 I) { return !Live.IsValidIndex(I) || !Live[I].bAwake; });
-	if (AwakeList.IsEmpty()) { bGridPendingMoves = false; }
-	else if (!Algo::IsSorted(AwakeList)) { AwakeList.Sort(); }
+	if (!AwakeList.IsEmpty() && !Algo::IsSorted(AwakeList)) { AwakeList.Sort(); }
 }
 
 void AJIPCardField::RebuildAwakeList()
@@ -1185,11 +1548,15 @@ void AJIPCardField::RebuildAwakeList()
 void AJIPCardField::WakeCard(int32 Index)
 {
 	FJIPLiveCard& C = Live[Index];
+	InvalidateLocal(C.Pos);
+	C.bShadowMoved = true;
 	C.RestTime = 0.f;
 	C.JitterAnchor = C.Pos;
 	C.JitterTime = 0.f;
 	if (!C.bAwake)
 	{
+		if (JIPPerf::bEnabled && JIPPerf::bIdle) { ++JIPPerf::Idle.Woken; }
+		if (bAbsorbing) { ForgetAbsorbCard(Index); }
 		C.bAwake = true;
 		C.AwakeAge = 0.f;
 		AwakeList.Add(Index);
@@ -1278,6 +1645,7 @@ void AJIPCardField::UpdateFocus()
 	if (bHasFocus && FVector::DistSquared2D(FocusPoint, LastFillFocus) > 60.f * 60.f)
 	{
 		LastFillFocus = FocusPoint;
+		StillBlocked.Reset();
 		bShellDirty = true;
 	}
 }
@@ -1296,13 +1664,20 @@ bool AJIPCardField::IsReserveCard(const FJIPLiveCard& C, float PileZ) const
 	return C.Pos.Z - PileZ < 0.2f;
 }
 
-void AJIPCardField::ThrowCard(const jip::Card& Data, const FVector& Pos, const FVector& Vel, const FQuat& Rot, const FVector& AngVel)
+void AJIPCardField::ThrowCard(const jip::Card& Data, const FVector& Pos, const FVector& Vel, const FQuat& Rot, const FVector& AngVel, const jip::Pack& Contents)
 {
-	AddLiveCard(Data, FVector3f(Pos), FVector3f(Vel), FQuat4f(Rot), FVector3f(AngVel), true);
+	AddLiveCard(Data, FVector3f(Pos), FVector3f(Vel), FQuat4f(Rot), FVector3f(AngVel), true, Contents);
 }
 
 void AJIPCardField::DigAt(const FVector& Point, const FVector& ViewDir, float DeltaSeconds, float DigSpeedMultiplier, float Radius, bool bBlow)
 {
+	if (!bBlow) { DigStep(Point, ViewDir, DeltaSeconds, DigSpeedMultiplier, Radius, false); return; }
+	if (DeltaSeconds > 0.f) { HandInput = { Point, ViewDir, DigSpeedMultiplier, Radius, true }; }
+}
+
+void AJIPCardField::DigStep(const FVector& Point, const FVector& ViewDir, float DeltaSeconds, float DigSpeedMultiplier, float Radius, bool bBlow)
+{
+	JIPPerf::FScope Perf(JIPPerf::Dig);
 	FProfScope Prof(ProfMs[ProfDig]);
 	const FVector3f P3(Point);
 	const FVector3f Fwd = FVector3f(ViewDir).GetSafeNormal();
@@ -1380,7 +1755,7 @@ void AJIPCardField::DigAt(const FVector& Point, const FVector& ViewDir, float De
 		float AimZ = 0.f, AimSlopeX = 0.f, AimSlopeY = 0.f;
 		Pile.SurfaceAt(static_cast<float>(Point.X), static_cast<float>(Point.Y), AimZ, AimSlopeX, AimSlopeY);
 		const int32 Reach = FMath::Max(1, FMath::CeilToInt(R * 0.8f / Cfg.CellSize));
-		std::vector<jip::Card> Taken;
+		auto& Taken = TakeScratch;
 		for (int32 N = Thrown; N < Budget; ++N)
 		{
 			// 照準の真下のセルを優先して掘る。周りのセルは、穴の壁が急 (照準からの距離より高く突き出す) なときだけ削る
@@ -1405,14 +1780,15 @@ void AJIPCardField::DigAt(const FVector& Point, const FVector& ViewDir, float De
 			}
 			if (BestCell == INDEX_NONE) { break; }
 			Taken.clear();
-			if (Pile.TakeFromCell(BestCell, 1, Taken) == 0) { break; }
+			jip::Packages DrawnPacks;
+			if (Pile.TakeFromCell(BestCell, 1, Taken, &DrawnPacks) == 0) { break; }
 			float X0, Y0;
 			Pile.CellCenter(BestCell, X0, Y0);
 			const float Half = Cfg.CellSize * 0.5f;
 			FJIPLiveCard Tmp;
 			Tmp.Pos = FVector3f(X0 + Random.FRandRange(-Half, Half), Y0 + Random.FRandRange(-Half, Half), Pile.CellTopZ(BestCell) + 1.f);
 			Launch(Tmp);
-			AddLiveCard(Taken[0], Tmp.Pos, Tmp.Vel, RandomCardRotation(Taken[0].FaceUp != 0, 30.f), Tmp.AngVel, true);
+			AddLiveCard(Taken[0], Tmp.Pos, Tmp.Vel, RandomCardRotation(Taken[0].FaceUp != 0, 30.f), Tmp.AngVel, true, DrawnPacks.Front());
 		}
 	}
 	if (!bCoreInReach && Thrown == 0) { DigAccumulator = 0.f; }
@@ -1428,8 +1804,14 @@ void AJIPCardField::DigAt(const FVector& Point, const FVector& ViewDir, float De
 
 static int64 GVacDbgCands = 0, GVacDbgLifted = 0, GVacDbgAbsorbed = 0, GVacDbgCalls = 0;
 
-void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float DeltaSeconds, float Rate, float Radius, int32 MaxAbsorb, TArray<jip::Card>& OutSucked, const FJIPVacuumOptions* Options)
+void AJIPCardField::AimVacuum(const FVector& Point, const FVector& Nozzle, float Rate, float Radius)
 {
+	HandInput = { Point, Nozzle, Rate, Radius, false };
+}
+
+void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float DeltaSeconds, float Rate, float Radius, int32 MaxAbsorb, TArray<jip::Card>& OutSucked, jip::Packages& OutPacks, const FJIPVacuumOptions* Options)
+{
+	JIPPerf::FScope Perf(JIPPerf::Vacuum);
 	const bool bAllowJokers = Options && Options->bAllowJokers;
 	const float PullScale = Options ? Options->PullScale : 1.f;
 	const float TubeMin = Options ? Options->TubeMin : 22.f;
@@ -1470,7 +1852,8 @@ void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float 
 	const FVector3f Seg = N3 - P3;
 	const float SegLen2 = FMath::Max(Seg.SizeSquared(), 1.f);
 
-	TArray<int32> Absorbed;
+	TArray<int32>& Absorbed = AbsorbedScratch;
+	Absorbed.Reset();
 	struct FCand { int32 Index; float Score; };
 	TArray<FCand, TInlineAllocator<512>> Cands;
 	const float QueryRadius = FMath::Max3(R, FMath::Abs(TubeMin), FMath::Abs(AbsorbR));
@@ -1492,7 +1875,12 @@ void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float 
 			const float Tube = FMath::Lerp(R, TubeMin, T); // 照準側は広く、ノズル側は細く
 			if (FVector3f::DistSquared(C.Pos, Closest) < Tube * Tube && (T > 0.02f || !bLift))   // 装置 (浮かせない) は、狙った点の奥側のカードも引き続ける
 			{
-				if (bApply) { Steer(C, 0.35f); }
+				if (bApply)
+			{
+				const bool bCovered = C.Vel.SizeSquared() <= 900.f;
+				Steer(C, 0.35f);
+				if (bCovered != (C.Vel.SizeSquared() <= 900.f)) { InvalidateLocal(C.Pos); }
+			}
 				return EJIPGridHit::Steer;
 			}
 		}
@@ -1530,7 +1918,7 @@ void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float 
 	if (bCoreInReach && bInPile && Lifted < Budget)
 	{
 		const int32 Reach = FMath::Max(1, FMath::CeilToInt(R * 0.8f / Cfg.CellSize));
-		std::vector<jip::Card> Taken;
+		auto& Taken = TakeScratch;
 		for (int32 N = Lifted; N < Budget; ++N)
 		{
 			// 照準の近くで一番高いセルから吸う
@@ -1551,7 +1939,8 @@ void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float 
 			}
 			if (BestCell == INDEX_NONE) { break; }
 			Taken.clear();
-			if (Pile.TakeFromCell(BestCell, 1, Taken) == 0) { break; }
+			jip::Packages DrawnPacks;
+			if (Pile.TakeFromCell(BestCell, 1, Taken, &DrawnPacks) == 0) { break; }
 			float X0, Y0;
 			Pile.CellCenter(BestCell, X0, Y0);
 			const float Half = Cfg.CellSize * 0.5f;
@@ -1566,7 +1955,7 @@ void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float 
 			Tmp.Pos = Pos;
 			Steer(Tmp, 1.f);
 			if (bLift) { Tmp.Vel.Z = FMath::Max(Tmp.Vel.Z, 150.f); }
-			AddLiveCard(Taken[0], Tmp.Pos, Tmp.Vel, RandomCardRotation(Taken[0].FaceUp != 0, 30.f), Tmp.AngVel, true);
+			AddLiveCard(Taken[0], Tmp.Pos, Tmp.Vel, RandomCardRotation(Taken[0].FaceUp != 0, 30.f), Tmp.AngVel, true, DrawnPacks.Front());
 		}
 	}
 	// 吸うものが何も無いときだけ、貯めた分を捨てる (カードがあるのに捨てると、1フレームで1枚に届かない速さ (毎秒25枚など) のとき、いつまでも吸い始められない)
@@ -1575,7 +1964,12 @@ void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float 
 	// 回収 (添字が変わるので最後にまとめて消す)
 	if (Absorbed.Num() > 0)
 	{
-		for (int32 I : Absorbed) { OutSucked.Add(Live[I].Data); }
+		for (int32 I : Absorbed)
+		{
+			const int32 Slot = OutSucked.Add(Live[I].Data);
+			if (Live[I].Data.IsBandedSet() || Live[I].Data.IsBox()) { OutPacks.Insert(Slot, LivePacks.At(I)); }
+		}
+		Maintenance.RequestSweep();
 		RemoveLiveCards(Absorbed);
 	}
 
@@ -1590,7 +1984,8 @@ void AJIPCardField::VacuumAt(const FVector& Point, const FVector& Nozzle, float 
 int32 AJIPCardField::TakeAwakeCardsOverBox(const FVector& Center, float HalfX, float HalfY, float YawRad, float ZMin, float ZMax, int32 MaxCards, TArray<jip::Card>& OutCards)
 {
 	const float Cs = FMath::Cos(YawRad), Sn = FMath::Sin(YawRad);
-	TArray<int32> Hit;
+	TArray<int32>& Hit = HitScratch;
+	Hit.Reset();
 	for (int32 I : AwakeList)
 	{
 		if (Hit.Num() >= MaxCards) { break; }
@@ -1612,7 +2007,8 @@ int32 AJIPCardField::TakeAwakeCardsOverBox(const FVector& Center, float HalfX, f
 int32 AJIPCardField::TakeAwakeCardsInZone(const FVector& Center, float Radius, float ZMin, float ZMax, int32 MaxCards, TArray<jip::Card>& OutCards)
 {
 	const float R2 = Radius * Radius;
-	TArray<int32> Hit;
+	TArray<int32>& Hit = HitScratch;
+	Hit.Reset();
 	for (int32 I : AwakeList)
 	{
 		if (Hit.Num() >= MaxCards) { break; }
@@ -1670,8 +2066,11 @@ void AJIPCardField::ClearLooseCards(const FVector& Center, float Radius)
 		const float Dist = Radius + Random.FRandRange(6.f, 18.f);
 		const float NX = static_cast<float>(Center.X) + Out.X * Dist;
 		const float NY = static_cast<float>(Center.Y) + Out.Y * Dist;
+		InvalidateLocal(C.Pos);
+		MarkShellBlocksAt(C.Pos.X, C.Pos.Y, 10.f);
 		C.Pos = FVector3f(NX, NY, FMath::Max(GetGroundHeight(NX, NY), Floor) + 2.f);
-		bGridPendingMoves = true; // 格子の付け替えは従来どおり次の SimStep で行う
+		if (CardCell[I] != GridIndexOf(C.Pos)) { GridUnlink(I); GridLink(I); }
+		MarkShellBlocksAt(C.Pos.X, C.Pos.Y, 10.f);
 		C.Vel = Out * Random.FRandRange(20.f, 60.f) + FVector3f(0.f, 0.f, Random.FRandRange(20.f, 60.f));
 		WakeCard(I);
 	}
@@ -1683,8 +2082,8 @@ bool AJIPCardField::FindCollectPoint(const FVector& Center, float Radius, FVecto
 	constexpr float CellCm = 40.f;
 	const int32 N = FMath::Max(1, FMath::CeilToInt(Radius / CellCm));
 	const int32 W = 2 * N + 1;
-	struct FBin { int32 Count = 0; float SX = 0.f, SY = 0.f, MaxZ = -1.0e9f; };
-	TArray<FBin> Bins;
+	TArray<FCollectBin>& Bins = CollectBins;
+	Bins.Reset(W * W);
 	Bins.SetNum(W * W);
 	const float R2 = Radius * Radius;
 	const FVector3f C3(Center);
@@ -1697,7 +2096,7 @@ bool AJIPCardField::FindCollectPoint(const FVector& Center, float Radius, FVecto
 		if (!bApply) { return EJIPGridHit::Candidate; }
 		const int32 BX = FMath::Clamp(FMath::FloorToInt((DX + CellCm * 0.5f) / CellCm) + N, 0, W - 1);
 		const int32 BY = FMath::Clamp(FMath::FloorToInt((DY + CellCm * 0.5f) / CellCm) + N, 0, W - 1);
-		FBin& B = Bins[BY * W + BX];
+		FCollectBin& B = Bins[BY * W + BX];
 		++B.Count;
 		B.SX += C.Pos.X;
 		B.SY += C.Pos.Y;
@@ -1716,7 +2115,7 @@ bool AJIPCardField::FindCollectPoint(const FVector& Center, float Radius, FVecto
 	}
 	if (Best != INDEX_NONE)
 	{
-		const FBin& B = Bins[Best];
+		const FCollectBin& B = Bins[Best];
 		OutPoint = FVector(B.SX / B.Count, B.SY / B.Count, B.MaxZ);
 		return true;
 	}
@@ -1917,7 +2316,7 @@ int32 AJIPCardField::FindAimedCard(const FVector& Origin, const FVector& Dir, fl
 			}
 		}
 		// 中心が視線に近いカード (予備)
-		if (Perp2 < BestNearPerp2 || (Perp2 < Pick2 && FMath::IsNearlyEqual(Perp2, BestNearPerp2, 1.f) && T < BestNearT))
+		if (T <= MaxDist && (Perp2 < BestNearPerp2 || (Perp2 < Pick2 && FMath::IsNearlyEqual(Perp2, BestNearPerp2, 1.f) && T < BestNearT)))
 		{
 			BestNearPerp2 = Perp2;
 			BestNearT = T;
@@ -1951,32 +2350,36 @@ int32 AJIPCardField::FindAimedCard(const FVector& Origin, const FVector& Dir, fl
 	return BestHit != INDEX_NONE ? BestHit : BestNear;
 }
 
-bool AJIPCardField::TakeLiveCard(int32 Index, jip::Card& OutCard)
+bool AJIPCardField::TakeLiveCard(int32 Index, jip::Card& OutCard, jip::Pack& Contents)
 {
 	if (!Live.IsValidIndex(Index)) { return false; }
+	Maintenance.RequestSweep();
 	OutCard = Live[Index].Data;
+	Contents = LivePacks.At(Index);
 	const FJIPLiveCard Taken = Live[Index];
 	const FVector Where(Taken.Pos);
 	// このカードの上に乗っていたカードだけを起こす (周りをまとめて起こすと、ずれたり跳ねたりして目立つ)
-	TArray<int32> Resting;
+	TArray<int32, TInlineAllocator<16>> Resting;
 	{
 		const FVector3f AX = Taken.Rot.GetAxisX();
 		const FVector3f AY = Taken.Rot.GetAxisY();
 		const FVector3f AZ = Taken.Rot.GetAxisZ();
 		const float HW = JIPCardMesh::HalfWidth + 0.5f;
 		const float HL = JIPCardMesh::HalfLength + 0.5f;
-		for (int32 I = 0; I < Live.Num(); ++I)
+		VisitGridCards(TEXT("TakeLiveCard"), Taken.Pos, Taken.Pos, 12.f, [&](int32 I, bool bApply)
 		{
-			if (I == Index) { continue; }
+			if (I == Index) { return EJIPGridHit::None; }
 			const FVector3f D = Live[I].Pos - Taken.Pos;
-			if (FMath::Abs(D.X) > 12.f || FMath::Abs(D.Y) > 12.f) { continue; }
+			if (FMath::Abs(D.X) > 12.f || FMath::Abs(D.Y) > 12.f) { return EJIPGridHit::None; }
 			const float Up = FVector3f::DotProduct(D, AZ);
-			if (Up < 0.05f || Up > 6.f) { continue; }
-			if (FMath::Abs(FVector3f::DotProduct(D, AX)) > HW || FMath::Abs(FVector3f::DotProduct(D, AY)) > HL) { continue; }
-			Resting.Add(I);
-		}
+			if (Up < 0.05f || Up > 6.f) { return EJIPGridHit::None; }
+			if (FMath::Abs(FVector3f::DotProduct(D, AX)) > HW || FMath::Abs(FVector3f::DotProduct(D, AY)) > HL) { return EJIPGridHit::None; }
+			if (bApply) { Resting.Add(I); }
+			return EJIPGridHit::Candidate;
+		});
 	}
-	TArray<int32> One;
+	TArray<int32>& One = HitScratch;
+	One.Reset(1);
 	One.Add(Index);
 	// 消すと最後のカードが Index に移るので、起こす相手の添字を合わせる
 	const int32 Last = Live.Num() - 1;
@@ -2046,11 +2449,11 @@ void AJIPCardField::SetHighlighted(int32 Index)
 	HighlightedIndex = Index;
 	if (Live.IsValidIndex(Old))
 	{
-		CardInstances->SetCustomDataValue(Old, 3, 0.f, true);
+		CardInstances->SetCustomDataValue(Old, 3, 0.f, false);
 	}
 	if (Live.IsValidIndex(Index))
 	{
-		CardInstances->SetCustomDataValue(Index, 3, 1.f, true);
+		CardInstances->SetCustomDataValue(Index, 3, 1.f, false);
 	}
 }
 
@@ -2071,20 +2474,14 @@ bool AJIPCardField::DropTestJoker(const FVector& From, const FVector2D& Dir, FVe
 
 bool AJIPCardField::FindLiveJoker(FVector& OutPos) const
 {
-	for (const FJIPLiveCard& C : Live)
-	{
-		if (C.Data.IsJoker()) { OutPos = FVector(C.Pos); return true; }
-	}
-	return false;
+	if (LiveJokers.IsEmpty()) { return false; }
+	OutPos = FVector(Live[LiveJokers[0]].Pos);
+	return true;
 }
 
 bool AJIPCardField::HasLiveJoker() const
 {
-	for (const FJIPLiveCard& C : Live)
-	{
-		if (C.Data.IsJoker()) { return true; }
-	}
-	return false;
+	return !LiveJokers.IsEmpty();
 }
 
 bool AJIPCardField::DropJokerOnPile(const FVector& From, const FVector2D& Dir, int32 PreferId, FVector& OutPos)
@@ -2099,7 +2496,7 @@ bool AJIPCardField::DropJokerOnPile(const FVector& From, const FVector2D& Dir, i
 		const int32 Cell = Pile.CellIndex(CX, CY);
 		if (Pile.CellCount(Cell) < 400) { continue; }   // 山の上 (薄いすそ野は避ける)
 		jip::Card C;
-		if (!Pile.SurfaceJoker(Cell, C, PreferId)) { return false; }
+		if (!Pile.SurfaceJoker(Cell, C, PreferId)) { continue; }
 		C.FaceUp = 1;
 		const float Z = Pile.HeightAt(X, Y) + 30.f;
 		OutPos = FVector(X, Y, Z);
@@ -2126,9 +2523,9 @@ bool AJIPCardField::FindNearestJoker(const FVector& From, float MaxDist, FVector
 		const float D = static_cast<float>(FVector::Dist(P, From));
 		if (D < Best) { Best = D; OutPos = P; bFound = true; }
 	}
-	for (const FJIPLiveCard& C : Live)
+	for (int32 I : LiveJokers)
 	{
-		if (!C.Data.IsJoker()) { continue; }
+		const FJIPLiveCard& C = Live[I];
 		const FVector P(C.Pos);
 		const float D = static_cast<float>(FVector::Dist(P, From));
 		if (D < Best) { Best = D; OutPos = P; bFound = true; }
@@ -2142,57 +2539,88 @@ bool AJIPCardField::FindNearestJoker(const FVector& From, float MaxDist, FVector
 // ============================================================================
 void AJIPCardField::AbsorbFarCards()
 {
-	FVector Viewer = FieldBounds.GetCenter();
-	if (const APlayerController* PC = GetWorld()->GetFirstPlayerController())
+	JIPPerf::FScope Perf(JIPPerf::Absorb);
+	const FVector Viewer = bHasFocus ? FocusPoint : FieldBounds.GetCenter();
+	// 削除・描画更新の余裕を残し、集計と返却を合わせて1フレームに1回まで。
+	const double Deadline = FPlatformTime::Seconds() + 0.00115;
+	const auto& Cfg = Pile.Config();
+	if (!bAbsorbing)
 	{
-		if (const APawn* Pawn = PC->GetPawn())
+		// 描画距離の調整でリセットされる LastCoverView とは別に、実際の移動を測る。
+		if (FVector::DistSquared(Viewer, LastAbsorbView) > 40.f * 40.f
+			|| (CoverFront != CoverBack && FMath::Abs(FMath::FindDeltaAngleDegrees(FocusYawDeg, LastAbsorbYaw)) > 6.f))
 		{
-			Viewer = Pawn->GetActorLocation();
+			LastAbsorbView = Viewer;
+			LastAbsorbYaw = FocusYawDeg;
+			Maintenance.RequestSweep();
 		}
+		// 地上のカードが上限を超えたら、カードを描く距離を縮める。余裕ができたら少しずつ戻す
+		{
+			const float Prev = RangeScale;
+			if (Live.Num() > LiveBudget) { RangeScale = FMath::Max(0.3f, RangeScale * 0.9f); }
+			else if (Maintenance.CanExpand && Live.Num() < static_cast<int32>(static_cast<float>(LiveBudget) * 0.8f)) { RangeScale = FMath::Min(1.f, RangeScale * 1.04f); }
+			if (RangeScale != Prev)
+			{
+				LastCoverView = FVector(1.0e9);
+				bShellDirty = true;
+				if (!CoverActive()) { ShellBlockFill.Init(1, ShellBlockFill.Num()); }
+			}
+			if (!Maintenance.BeginSweep(NextShadowId, RangeScale < Prev)) { return; }
+		}
+		bAbsorbing = true;
+		AbsorbScan = AbsorbRead = AbsorbReturned = 0;
+		AbsorbOrder.Begin(Live.Num());
+		AbsorbCells.SetNumUninitialized(Live.Num(), EAllowShrinking::No);
+		CellCardCount.Init(0, Pile.NumCells());
 	}
-	// 地上のカードが上限を超えたら、カードを描く距離を縮める。余裕ができたら少しずつ戻す
+
+	// 先に全セルの密度を数える。負の値は集計対象外の札を区別する。
+	while (AbsorbScan < AbsorbOrder.Size())
 	{
-		const float Prev = RangeScale;
-		if (Live.Num() > LiveBudget) { RangeScale = FMath::Max(0.3f, RangeScale * 0.9f); }
-		else if (Live.Num() < static_cast<int32>(static_cast<float>(LiveBudget) * 0.8f)) { RangeScale = FMath::Min(1.f, RangeScale * 1.04f); }
-		if (RangeScale > Prev * 1.02f) { LastCoverView = FVector(1.0e9); bShellDirty = true; } // 広がった分を敷き直す
+		if ((AbsorbScan & 127) == 0 && FPlatformTime::Seconds() >= Deadline) { return; }
+		const int32 Rank = AbsorbScan++;
+		const int32 I = AbsorbOrder.Index(Rank);
+		AbsorbCells[Rank] = INDEX_NONE;
+		if (I == INDEX_NONE) { continue; }
+		const FJIPLiveCard& C = Live[I];
+		int32 CX, CY;
+		if (C.bAwake || !Pile.WorldToCell(C.Pos.X, C.Pos.Y, CX, CY)) { continue; }
+		const int32 Cell = Pile.CellIndex(CX, CY);
+		if (C.Pos.Z - Pile.HeightAt(C.Pos.X, C.Pos.Y) < 25.f)
+		{
+			++CellCardCount[Cell];
+			AbsorbCells[Rank] = Cell;
+		}
+		else { AbsorbCells[Rank] = -2; }
 	}
-	// 表面を覆う分は残し、それより多く積もったカードだけを遠いところから山に戻す
-	CountCellCards();
 	const int32 Keep = ShellKeepPerCell;
 	const int32 MinKeep = FMath::Max(1, ShellKeepPerCell / 2);
-	const bool bOverBudget = Live.Num() > LiveBudget;
 	const float Far2 = AbsorbDistance * AbsorbDistance;
 	// 2枚重ねの範囲から十分離れた所の、下に敷いたカード (見えていない) は山に戻す
 	const float ReserveFar2 = FMath::Square(ShellDepthRadius + 350.f);
-	const jip::PileConfig& Cfg = Pile.Config();
 	const float SubSize = Cfg.CellSize / static_cast<float>(ShellSub);
 	const bool bCountValid = SubX > 0 && ShellCount.Num() == SubX * SubY;
-	TArray<int32> Remove;
-	TArray<uint8> HeightChanged;
-	HeightChanged.SetNumZeroed(Pile.NumCells());
+	TArray<int32>& Remove = FarScratch;
+	Remove.Reset();
 	auto ReturnCard = [&](int32 Index, int32 Cell)
 	{
-		Pile.ReturnToCell(Cell, Live[Index].Data);
+		Pile.ReturnToCell(Cell, Live[Index].Data, LivePacks.At(Index));
 		Remove.Add(Index);
-		// セル中心を頂点に補間するため、隣のセルでも集計時の高さが変わり得る
-		const int32 CX = Cell % Cfg.CellsX;
-		const int32 CY = Cell / Cfg.CellsX;
-		for (int32 Y = FMath::Max(0, CY - 1); Y <= FMath::Min(Cfg.CellsY - 1, CY + 1); ++Y)
-		{
-			for (int32 X = FMath::Max(0, CX - 1); X <= FMath::Min(Cfg.CellsX - 1, CX + 1); ++X)
-			{
-				HeightChanged[Pile.CellIndex(X, Y)] = 1;
-			}
-		}
+		++AbsorbReturned;
 	};
-	for (const FAbsorbCandidate& Candidate : AbsorbCandidates)
+	while (AbsorbRead < AbsorbOrder.Size() && AbsorbReturned < 4000)
 	{
-		if (Remove.Num() >= 4000) { break; }
-		const int32 I = Candidate.Index;
-		const int32 Cell = Candidate.Cell;
+		if (Remove.Num() >= 96 || ((AbsorbRead & 63) == 0 && FPlatformTime::Seconds() >= Deadline)) { break; }
+		const int32 Rank = AbsorbRead++;
+		const int32 I = AbsorbOrder.Index(Rank);
+		if (I == INDEX_NONE || AbsorbCells[Rank] == INDEX_NONE) { continue; }
 		const FJIPLiveCard& C = Live[I];
-		const float PileZ = HeightChanged[Cell] ? Pile.HeightAt(C.Pos.X, C.Pos.Y) : Candidate.PileZ;
+		int32 CX, CY;
+		if (C.bAwake || C.Data.IsJoker() || !Maintenance.Eligible(C.ShadowId)
+			|| !Pile.WorldToCell(C.Pos.X, C.Pos.Y, CX, CY)) { continue; }
+		const int32 Cell = Pile.CellIndex(CX, CY);
+		// 前フレームや直前の返却で隣のセルの補間も変わる。
+		const float PileZ = Pile.HeightAt(C.Pos.X, C.Pos.Y);
 		const float DX = C.Pos.X - static_cast<float>(Viewer.X);
 		const float DY = C.Pos.Y - static_cast<float>(Viewer.Y);
 		if (bCountValid && DebrisHideDepth > 0.f)
@@ -2236,13 +2664,18 @@ void AJIPCardField::AbsorbFarCards()
 		}
 		if (DX * DX + DY * DY < Far2) { continue; }
 		const bool bLoose = C.Pos.Z - PileZ >= 25.f;
-		if (!bLoose && CellCardCount[Cell] <= Keep && !bOverBudget) { continue; }
-		if (!bLoose && CellCardCount[Cell] <= MinKeep) { continue; }
+		if (!bLoose && !jip::ShellMaintenance::CanThinCell(CellCardCount[Cell], Keep, MinKeep, Live.Num(), Remove.Num(), LiveBudget)) { continue; }
 		if (!bLoose) { --CellCardCount[Cell]; }
 		ReturnCard(I, Cell);
 	}
+	if (JIPPerf::bEnabled && JIPPerf::bIdle) { JIPPerf::Idle.Returned += Remove.Num(); }
 	CoverRemovedTotal += Remove.Num();
 	RemoveLiveCards(Remove);
+	if (AbsorbRead == AbsorbOrder.Size() || AbsorbReturned >= 4000)
+	{
+		bAbsorbing = false;
+		Maintenance.More = AbsorbRead < AbsorbOrder.Size();
+	}
 }
 
 // ============================================================================
@@ -2253,6 +2686,16 @@ void AJIPCardField::UpdatePileMesh(bool bForceAll)
 	const jip::PileConfig& Cfg = Pile.Config();
 	if (bForceAll)
 	{
+		PendingChunks.Reset();
+		WaitingForCook.Reset();
+		ChunkGroup.SetNumUninitialized(ChunksX * ChunksY);
+		MeshPoints.SetNumUninitialized(Pile.NumCells());
+		for (int32 C = 0; C < Pile.NumCells(); ++C)
+		{
+			float WX, WY;
+			Pile.CellCenter(C, WX, WY);
+			MeshPoints[C] = FVector(WX, WY, Pile.SurfaceVertexZ(C));
+		}
 		for (int32 Y = 0; Y < ChunksY; ++Y)
 		{
 			for (int32 X = 0; X < ChunksX; ++X)
@@ -2262,47 +2705,118 @@ void AJIPCardField::UpdatePileMesh(bool bForceAll)
 		}
 		MeshBuiltCount.SetNumUninitialized(Pile.NumCells());
 		for (int32 C = 0; C < Pile.NumCells(); ++C) { MeshBuiltCount[C] = Pile.CellCount(C); }
+		ShellSeenCount = MeshBuiltCount;
 		return;
 	}
 
-	std::vector<int> Cells;
-	Pile.ConsumeDirtyCells(Cells);
-	for (int Cell : Cells)
+	Pile.ConsumeDirtyCells(MeshChanges);
+	if (MeshChanges.empty()) { return; }
+	for (int32 I = 0; I < ChunkGroup.Num(); ++I) { ChunkGroup[I] = I; }
+	const int64 Thresh = static_cast<int64>(Cfg.CardsPerCellPerCm * 1.0f);
+	auto NeedsUpdate = [Thresh](int64 Now, int64 Built)
+	{
+		return Now != Built && (Now == 0 || Built == 0 || FMath::Abs(Now - Built) >= Thresh);
+	};
+	for (int Cell : MeshChanges)
 	{
 		const int32 CX = Cell % Cfg.CellsX;
 		const int32 CY = Cell / Cfg.CellsX;
+		// 置けず同じセルに戻しただけでも dirty になる。高さが変わったときだけ補充へ渡す。
+		const int64 Now = Pile.CellCount(Cell);
+		if (jip::ShellMaintenance::HeightChanged(ShellSeenCount[Cell], Now))
 		{
 			float MX, MY;
 			Pile.CellCenter(Cell, MX, MY);
 			MarkShellBlocksAt(MX, MY, Cfg.CellSize);
 		}
 		// 表面の高さが 1cm も変わっていなければ、メッシュは作り直さない (遠くのカードを山に戻すたびに、何千ものメッシュを作り直して重くなっていた)
-		if (MeshBuiltCount.Num() == Pile.NumCells())
+		if (!NeedsUpdate(Now, MeshBuiltCount[Cell])) { continue; }
+		// 閾値未満の高さが片側の区画だけに混ざらないよう、送る高さをここで確定する。
+		MeshBuiltCount[Cell] = Now;
+		MeshPoints[Cell].Z = Pile.SurfaceVertexZ(Cell);
+		// 境界の頂点は両側で共有し、その法線はさらに1セル先を参照する。
+		const int32 X0 = FMath::Max(0, CX - 2) / ChunkCells;
+		const int32 Y0 = FMath::Max(0, CY - 2) / ChunkCells;
+		const int32 X1 = FMath::Min(Cfg.CellsX - 1, CX + 1) / ChunkCells;
+		const int32 Y1 = FMath::Min(Cfg.CellsY - 1, CY + 1) / ChunkCells;
+		for (int32 Y = Y0; Y <= Y1; ++Y)
 		{
-			const int64 Now = Pile.CellCount(Cell);
-			const int64 Thresh = static_cast<int64>(Cfg.CardsPerCellPerCm * 1.0f);
-			if (FMath::Abs(Now - MeshBuiltCount[Cell]) < Thresh && Now > 0 && MeshBuiltCount[Cell] > 0) { continue; }
-			MeshBuiltCount[Cell] = Now;
-		}
-		for (int32 DY = -1; DY <= 1; ++DY)
-		{
-			for (int32 DX = -1; DX <= 1; ++DX)
+			for (int32 X = X0; X <= X1; ++X)
 			{
-				const int32 X = FMath::Clamp(CX + DX, 0, Cfg.CellsX - 1) / ChunkCells;
-				const int32 Y = FMath::Clamp(CY + DY, 0, Cfg.CellsY - 1) / ChunkCells;
-				DirtyChunks.Add(Y * ChunksX + X);
+				const int32 Section = Y * ChunksX + X;
+				DirtyChunks.Add(Section);
+				// 同じ変更が境界にかかるブロックは一緒に送る。
+				const int32 From = ChunkGroup[Section], To = ChunkGroup[Y0 * ChunksX + X0];
+				if (From != To)
+				{
+					for (int32& Group : ChunkGroup) { if (Group == From) { Group = To; } }
+				}
 			}
 		}
 	}
-	for (int32 Section : DirtyChunks)
+	if (JIPPerf::Sample(JIPPerf::Mesh, 10))
 	{
-		BuildChunk(Section % ChunksX, Section / ChunksX, false);
+		JIPPerf::FComparison ComparePerf;
+		int32 Errors = 0;
+		for (int32 I = 0; I < Pile.NumCells(); ++I)
+		{
+			const int64 Built = MeshBuiltCount[I];
+			const float Z = Built > 0 ? Cfg.FloorZ + static_cast<float>(Built) / Cfg.CardsPerCellPerCm : Cfg.FloorZ - jip::PileModel::EmptyCellDrop;
+			const int64 Current = Pile.CellCount(I);
+			if (MeshPoints[I].Z != Z || NeedsUpdate(Current, Built)
+				|| (Current == Built && MeshPoints[I].Z != Pile.SurfaceVertexZ(I))) { ++Errors; }
+		}
+		JIPPerf::Check(JIPPerf::Mesh, Errors);
 	}
+	if (DirtyChunks.Num() == 0) { return; }
+	for (int32 Section : DirtyChunks) { PendingChunks.Add(Section); }
 	DirtyChunks.Reset();
+	PendingSince = FPlatformTime::Seconds();
+	PendingFrames = 0;
+	FlushChunks(false);
+}
+
+void AJIPCardField::FlushChunks(bool bDrain)
+{
+	// 遠方は残りの回に均等配分。3フレーム後、50ms経過、次の高さ取得のうち最初のTickで完了。
+	const int32 Budget = FMath::DivideAndRoundUp(PendingChunks.Num(), FMath::Max(1, 4 - PendingFrames));
+	bDrain |= PendingFrames++ >= 3 || FPlatformTime::Seconds() - PendingSince >= 0.05;
+	FVector Viewer = FocusPoint;
+	if (const APlayerController* PC = GetWorld()->GetFirstPlayerController())
+	{
+		if (const APawn* Pawn = PC->GetPawn()) { Viewer = Pawn->GetActorLocation(); }
+	}
+	const auto& Cfg = Pile.Config();
+	int32 Sent = 0;
+	while (!PendingChunks.IsEmpty())
+	{
+		double Best = TNumericLimits<double>::Max();
+		int32 NextGroup = INDEX_NONE;
+		for (int32 Section : PendingChunks)
+		{
+			const int32 X = (Section % ChunksX) * ChunkCells;
+			const int32 Y = (Section / ChunksX) * ChunkCells;
+			const FVector& Lo = MeshPoints[Pile.CellIndex(X, Y)];
+			const FVector& Hi = MeshPoints[Pile.CellIndex(FMath::Min(X + ChunkCells, Cfg.CellsX - 1), FMath::Min(Y + ChunkCells, Cfg.CellsY - 1))];
+			const double D2 = FMath::Square(Viewer.X - FMath::Clamp(Viewer.X, Lo.X, Hi.X))
+				+ FMath::Square(Viewer.Y - FMath::Clamp(Viewer.Y, Lo.Y, Hi.Y));
+			if (NextGroup == INDEX_NONE || D2 < Best) { Best = D2; NextGroup = ChunkGroup[Section]; }
+		}
+		if (!bDrain && Sent >= Budget && Best > 200.0 * 200.0) { break; }
+		for (int32 I = PendingChunks.Num() - 1; I >= 0; --I)
+		{
+			const int32 Section = PendingChunks[I];
+			if (!bDrain && ChunkGroup[Section] != NextGroup) { continue; }
+			BuildChunk(Section % ChunksX, Section / ChunksX, false);
+			PendingChunks.RemoveAtSwap(I, 1, EAllowShrinking::No);
+			++Sent;
+		}
+	}
 }
 
 void AJIPCardField::BuildChunk(int32 ChunkX, int32 ChunkY, bool bCreate)
 {
+	JIPPerf::FScope Perf(JIPPerf::Chunk);
 	const jip::PileConfig& Cfg = Pile.Config();
 	const int32 X0 = ChunkX * ChunkCells;
 	const int32 Y0 = ChunkY * ChunkCells;
@@ -2317,32 +2831,32 @@ void AJIPCardField::BuildChunk(int32 ChunkX, int32 ChunkY, bool bCreate)
 		X = FMath::Clamp(X, 0, Cfg.CellsX - 1);
 		Y = FMath::Clamp(Y, 0, Cfg.CellsY - 1);
 		// 空のセルは床より少し下に沈めて、床が見えるようにする (カードの当たり判定と同じ値)
-		return Pile.SurfaceVertexZ(Pile.CellIndex(X, Y));
+		return static_cast<float>(MeshPoints[Pile.CellIndex(X, Y)].Z);
 	};
-
-	TArray<FVector> Verts;
-	TArray<FVector> Normals;
-	TArray<FVector2D> UV0;
-	Verts.Reserve(NX * NY);
-	Normals.Reserve(NX * NY);
-	UV0.Reserve(NX * NY);
-	for (int32 Y = Y0; Y <= Y1; ++Y)
-	{
-		for (int32 X = X0; X <= X1; ++X)
-		{
-			float WX, WY;
-			Pile.CellCenter(Pile.CellIndex(X, Y), WX, WY);
-			Verts.Add(FVector(WX, WY, VertexZ(X, Y)));
-			const float DZX = VertexZ(X + 1, Y) - VertexZ(X - 1, Y);
-			const float DZY = VertexZ(X, Y + 1) - VertexZ(X, Y - 1);
-			Normals.Add(FVector(-DZX, -DZY, 2.f * Cfg.CellSize).GetSafeNormal());
-			UV0.Add(FVector2D(WX / 100.f, WY / 100.f));
-		}
-	}
 
 	const int32 Section = ChunkY * ChunksX + ChunkX;
 	if (!PileChunks.IsValidIndex(Section)) { return; }
 	UProceduralMeshComponent* Comp = PileChunks[Section];
+	bCreate |= !Comp;
+	auto& Verts = ChunkVertices;
+	auto& Normals = ChunkNormals;
+	auto& UV0 = ChunkUV;
+	Verts.Reset(NX * NY);
+	Normals.Reset(NX * NY);
+	UV0.Reset(NX * NY);
+	for (int32 Y = Y0; Y <= Y1; ++Y)
+	{
+		for (int32 X = X0; X <= X1; ++X)
+		{
+			const FVector& Point = MeshPoints[Pile.CellIndex(X, Y)];
+			Verts.Add(Point);
+			const float DZX = VertexZ(X + 1, Y) - VertexZ(X - 1, Y);
+			const float DZY = VertexZ(X, Y + 1) - VertexZ(X, Y - 1);
+			Normals.Add(FVector(-DZX, -DZY, 2.f * Cfg.CellSize).GetSafeNormal());
+			if (bCreate) { UV0.Add(FVector2D(static_cast<float>(Point.X) / 100.f, static_cast<float>(Point.Y) / 100.f)); }
+		}
+	}
+
 	if (!Comp)
 	{
 		Comp = NewObject<UProceduralMeshComponent>(this);
@@ -2353,12 +2867,11 @@ void AJIPCardField::BuildChunk(int32 ChunkX, int32 ChunkY, bool bCreate)
 		Comp->SetupAttachment(PileMesh);
 		Comp->RegisterComponent();
 		PileChunks[Section] = Comp;
-		bCreate = true;
 	}
 	if (bCreate)
 	{
-		TArray<int32> Tris;
-		Tris.Reserve((NX - 1) * (NY - 1) * 6);
+		auto& Tris = ChunkTriangles;
+		Tris.Reset((NX - 1) * (NY - 1) * 6);
 		for (int32 Y = 0; Y < NY - 1; ++Y)
 		{
 			for (int32 X = 0; X < NX - 1; ++X)
@@ -2375,7 +2888,27 @@ void AJIPCardField::BuildChunk(int32 ChunkX, int32 ChunkY, bool bCreate)
 	}
 	else
 	{
+		// 生成中の頂点更新は、初回の形状が取り付けられると失われる。
+		if (Comp->GetBodySetup()->TriMeshGeometries.IsEmpty()) { WaitingForCook.AddUnique(Section); }
+		// 空のUV配列なら既存のUVを保持する。衝突と描画は同じ呼び出しで更新。
+		JIPPerf::FScope SubmitPerf(JIPPerf::Submit);
 		Comp->UpdateMeshSection_LinearColor(0, Verts, Normals, UV0, TArray<FLinearColor>(), TArray<FProcMeshTangent>());
+	}
+	if (JIPPerf::Sample(JIPPerf::Chunk, 8))
+	{
+		JIPPerf::FComparison ComparePerf;
+		const FProcMeshSection* Data = Comp->GetProcMeshSection(0);
+		int32 Errors = 0;
+		if (!Data || Data->ProcVertexBuffer.Num() != NX * NY) { ++Errors; }
+		else
+		{
+			for (int32 K = 0; K < NX * NY; ++K)
+			{
+				const auto& V = Data->ProcVertexBuffer[K];
+				if (V.Position != Verts[K] || V.Normal != Normals[K]) { ++Errors; }
+			}
+		}
+		JIPPerf::Check(JIPPerf::Chunk, Errors);
 	}
 }
 
@@ -2384,24 +2917,33 @@ void AJIPCardField::BuildChunk(int32 ChunkX, int32 ChunkY, bool bCreate)
 // ============================================================================
 void AJIPCardField::ClearLive()
 {
-	for (const FJIPLiveCard& C : Live)
+	StillBlocked.Reset();
+	RetryOnSleep.Reset();
+	Maintenance.RequestSweep();
+	for (int32 I = 0; I < Live.Num(); ++I)
 	{
+		const FJIPLiveCard& C = Live[I];
 		int32 CX = 0, CY = 0;
 		if (Pile.WorldToCell(C.Pos.X, C.Pos.Y, CX, CY))
 		{
-			Pile.ReturnToCell(Pile.CellIndex(CX, CY), C.Data);
+			if (JIPPerf::bEnabled && JIPPerf::bIdle) { ++JIPPerf::Idle.Returned; }
+			Pile.ReturnToCell(Pile.CellIndex(CX, CY), C.Data, LivePacks.At(I));
 		}
 	}
+	bAbsorbing = false;
 	Live.Reset();
+	LivePacks = {};
 	AwakeList.Reset();
 	MovedThisFrame.Reset();
 	HighlightedIndex = INDEX_NONE;
 	CardInstances->ClearInstances();
 	ShadowInstances->ClearInstances();
-	ShadowCount = 0;
+	ShadowSlots.Reset();
+	LiveJokers.Reset();
+	PrevSynced.Reset();
+	ResetLocalCover();
 	bShadowDirty = true;
 	InstanceCapacity = 0;
-	bGridPendingMoves = false;
 	for (int32& V : GridHead) { V = INDEX_NONE; }
 }
 
@@ -2433,11 +2975,12 @@ int32 AJIPCardField::SpawnOnCells(const TArray<int32>& Picks, bool bAwake)
 	TArray<FTransform> Transforms;
 	Transforms.Reserve(Picks.Num());
 	const int32 FirstIndex = Live.Num();
-	std::vector<jip::Card> Taken;
+	auto& Taken = TakeScratch;
 	for (int32 Cell : Picks)
 	{
 		Taken.clear();
-		if (Pile.TakeFromCell(Cell, 1, Taken) == 0) { continue; }
+		jip::Packages DrawnPacks;
+		if (Pile.TakeFromCell(Cell, 1, Taken, &DrawnPacks) == 0) { continue; }
 		float X0, Y0;
 		Pile.CellCenter(Cell, X0, Y0);
 		const float Half = Cfg.CellSize * 0.5f;
@@ -2465,14 +3008,19 @@ int32 AJIPCardField::SpawnOnCells(const TArray<int32>& Picks, bool bAwake)
 		{
 			C.Vel = FVector3f(Random.FRandRange(-50.f, 50.f), Random.FRandRange(-50.f, 50.f), Random.FRandRange(0.f, 100.f));
 		}
+		C.ShadowId = ++NextShadowId;
+		LivePacks.Append(DrawnPacks, Live.Num());
 		Live.Add(C);
+		if (C.Data.IsJoker()) { LiveJokers.Add(Live.Num() - 1); }
 		GridLink(Live.Num() - 1);
+		InvalidateLocal(C.Pos);
 		Transforms.Add(MakeInstanceTransform(C));
 	}
 	if (Transforms.Num() == 0) { return 0; }
+	if (JIPPerf::bEnabled && JIPPerf::bIdle) { JIPPerf::Idle.Placed += Transforms.Num(); }
 
 	EnsureInstanceCapacity(FirstIndex + Transforms.Num());
-	CardInstances->BatchUpdateInstancesTransforms(FirstIndex, Transforms, Transforms, false, true, true);
+	CardInstances->BatchUpdateInstancesTransforms(FirstIndex, Transforms, Transforms, false, false, true);
 	bShadowDirty = true;
 	for (int32 I = FirstIndex; I < Live.Num(); ++I)
 	{
@@ -2485,21 +3033,13 @@ int32 AJIPCardField::SpawnOnCells(const TArray<int32>& Picks, bool bAwake)
 // ============================================================================
 // 山の表面を本物のカードで覆う (塊のメッシュが見えないようにする)
 // ============================================================================
-void AJIPCardField::CountCellCards()
+void AJIPCardField::ForgetAbsorbCard(int32 Index)
 {
-	CellCardCount.Init(0, Pile.NumCells());
-	AbsorbCandidates.Reset(Live.Num());
-	for (int32 I = 0; I < Live.Num(); ++I)
-	{
-		const FJIPLiveCard& C = Live[I];
-		if (C.bAwake) { continue; }
-		int32 CX = 0, CY = 0;
-		if (!Pile.WorldToCell(C.Pos.X, C.Pos.Y, CX, CY)) { continue; }
-		const int32 Cell = Pile.CellIndex(CX, CY);
-		const float PileZ = Pile.HeightAt(C.Pos.X, C.Pos.Y);
-		if (C.Pos.Z - PileZ < 25.f) { ++CellCardCount[Cell]; }
-		if (!C.Data.IsJoker()) { AbsorbCandidates.Add({ I, Cell, PileZ }); }
-	}
+	const int32 Rank = AbsorbOrder.RankOf(Index);
+	if (Rank == INDEX_NONE || Rank >= AbsorbScan) { return; }
+	const int32 Cell = AbsorbCells[Rank];
+	if (Cell >= 0) { --CellCardCount[Cell]; }
+	AbsorbCells[Rank] = INDEX_NONE;
 }
 
 void AJIPCardField::RebuildShell()
@@ -2534,11 +3074,15 @@ void AJIPCardField::MarkShellRegion(const FVector& Center, float Radius, bool bD
 void AJIPCardField::UpdateAvalanche()
 {
 	if (!Pile.HasPendingRelax()) { return; }
-	std::vector<jip::SpilledCard> Spilled;
-	std::vector<int> Lowered;
+	JIPPerf::FScope Perf(JIPPerf::Avalanche);
+	auto& Spilled = SpillScratch;
+	auto& Lowered = LoweredScratch;
+	Spilled.clear();
+	Lowered.clear();
 	// 1フレームに動かす枚数を抑えて、何フレームかかけて崩れていくようにする
 	const int32 Moved = Pile.Relax(6000, 50, Spilled, Lowered);
 	if (Moved <= 0) { return; }
+	StillBlocked.Reset();
 	const jip::PileConfig& Cfg = Pile.Config();
 
 	// 転がり出るカード (本物のカードとして斜面を滑り落ちる)
@@ -2560,22 +3104,35 @@ void AJIPCardField::UpdateAvalanche()
 		Down = (Down - N * FVector3f::DotProduct(Down, N)).GetSafeNormal();
 		const FVector3f Vel = Down * Random.FRandRange(60.f, 160.f) + N * Random.FRandRange(10.f, 40.f);
 		const FVector3f Ang = N * Random.FRandRange(-3.f, 3.f);
-		AddLiveCard(S.C, Pos, Vel, Slope * RandomCardRotation(S.C.FaceUp != 0, 6.f), Ang, true);
+		AddLiveCard(S.C, Pos, Vel, Slope * RandomCardRotation(S.C.FaceUp != 0, 6.f), Ang, true, S.Contents);
 	}
 
 	// 低くなったセルの上で眠っていたカードを起こす (支えを失って滑り落ちる)
 	if (Lowered.size() > 0)
 	{
 		if (LoweredFlags.Num() != Pile.NumCells()) { LoweredFlags.Init(0, Pile.NumCells()); }
-		for (int C : Lowered) { LoweredFlags[C] = 1; }
-		for (int32 I = 0; I < Live.Num(); ++I)
+		FVector3f Lo, Hi;
+		Pile.CellCenter(Lowered.front(), Lo.X, Lo.Y);
+		Lo.Z = 0.f;
+		Hi = Lo;
+		for (int Cell : Lowered)
+		{
+			LoweredFlags[Cell] = 1;
+			float WX, WY;
+			Pile.CellCenter(Cell, WX, WY);
+			Lo.X = FMath::Min(Lo.X, WX);
+			Lo.Y = FMath::Min(Lo.Y, WY);
+			Hi.X = FMath::Max(Hi.X, WX);
+			Hi.Y = FMath::Max(Hi.Y, WY);
+		}
+		VisitGridCards(TEXT("UpdateAvalanche"), Lo, Hi, Cfg.CellSize * 0.5f, [&](int32 I, bool bApply)
 		{
 			const FJIPLiveCard& C = Live[I];
-			if (C.bAwake) { continue; }
 			int32 CX = 0, CY = 0;
-			if (!Pile.WorldToCell(C.Pos.X, C.Pos.Y, CX, CY)) { continue; }
-			if (LoweredFlags[Pile.CellIndex(CX, CY)]) { WakeCard(I); }
-		}
+			if (C.bAwake || !Pile.WorldToCell(C.Pos.X, C.Pos.Y, CX, CY) || !LoweredFlags[Pile.CellIndex(CX, CY)]) { return EJIPGridHit::None; }
+			if (bApply) { WakeCard(I); }
+			return EJIPGridHit::Candidate;
+		});
 		for (int C : Lowered) { LoweredFlags[C] = 0; }
 	}
 	bShellDirty = true;
@@ -2599,10 +3156,24 @@ struct FJIPBlockRect
 	}
 };
 
+bool AJIPCardField::CoverViewChanged() const
+{
+	return LastCoverView.X > 1.0e8 || FVector::DistSquared(FocusPoint, LastCoverView) > 40.f * 40.f
+		|| (CoverFront != CoverBack && FMath::Abs(FMath::FindDeltaAngleDegrees(FocusYawDeg, LastCoverYaw)) > 6.f);
+}
+
 void AJIPCardField::RefillShell()
 {
-	// 地上のカードに変化が無ければ何もしない
-	if (!bShellDirty && !bShellAllDirty) { LastShellSpawned = 0; return; }
+	JIPPerf::FScope Perf(JIPPerf::Refill);
+	// 動作中の待ち時間で見送った穴を、静止した状態で一度だけ確認する。
+	if (AwakeList.IsEmpty() && RetryOnSleep.Num() > 0)
+	{
+		for (int32 B : RetryOnSleep) { ShellBlockDirty[B] = 1; }
+		RetryOnSleep.Reset();
+		bShellDirty = true;
+	}
+	// 静止中の振り向きも補充の周期で調べる。
+	if (!bShellDirty && !bShellAllDirty && !(CoverActive() && bHasFocus && CoverViewChanged())) { LastShellSpawned = 0; return; }
 	if (bShellIncremental && !bShellAllDirty && SubX > 0 && ShellTop.Num() == SubX * SubY)
 	{
 		RefillShellBlocks();
@@ -2611,19 +3182,22 @@ void AJIPCardField::RefillShell()
 	bShellAllDirty = false;
 	if (ShellBlockDirty.Num() > 0) { FMemory::Memzero(ShellBlockDirty.GetData(), ShellBlockDirty.Num()); }
 	RefillShellFull();
+	ShellBlockFill.Init(LastShellSpawned >= ShellMaxSpawnPerPass ? 1 : 0, ShellBlockFill.Num());
+	if (bHasFocus) { LastCoverView = FocusPoint; LastCoverYaw = FocusYawDeg; }
 }
 
 void AJIPCardField::SetCoverRange(float Front, float Back)
 {
 	const bool bNew = Front < 3600.f || Back < 3600.f;
 	if (bNew == bCoverCull && FMath::IsNearlyEqual(Front, CoverFront, 1.f) && FMath::IsNearlyEqual(Back, CoverBack, 1.f)) { return; }
+	Maintenance.RequestSweep();
+	StillBlocked.Reset();
 	bCoverCull = bNew;
 	CoverFront = Front;
 	CoverBack = Back;
 	// 範囲が変わったので、全ブロックを埋め直しの対象にする (広がった分を敷く)
 	LastCoverView = FVector(1.0e9);
 	if (ShellBlockFill.Num() > 0) { FMemory::Memset(ShellBlockFill.GetData(), 1, ShellBlockFill.Num()); }
-	if (ShellBlockReq.Num() > 0) { FMemory::Memzero(ShellBlockReq.GetData(), ShellBlockReq.Num()); }
 	bShellDirty = true;
 }
 
@@ -2646,8 +3220,9 @@ bool AJIPCardField::CellRequired(int32 Cell) const
 	Pile.CellCenter(Cell, X, Y);
 	const float Dx = X - static_cast<float>(FocusPoint.X);
 	const float Dy = Y - static_cast<float>(FocusPoint.Y);
-	const float Dz = Pile.CellTopZ(Cell) - static_cast<float>(FocusPoint.Z);
 	const float R = CoverRadiusAt(Dx, Dy);
+	if (Dx * Dx + Dy * Dy > R * R) { return false; }
+	const float Dz = Pile.CellTopZ(Cell) - static_cast<float>(FocusPoint.Z);
 	return Dx * Dx + Dy * Dy + Dz * Dz <= R * R;
 }
 
@@ -2733,7 +3308,7 @@ void AJIPCardField::EnsureShellBlocks()
 		ShellBlockDirty.Init(1, ShellBlocksX * ShellBlocksY);
 		ShellBlockWork.Init(0, ShellBlocksX * ShellBlocksY);
 		ShellBlockFill.Init(1, ShellBlocksX * ShellBlocksY);
-		ShellBlockReq.Init(0, ShellBlocksX * ShellBlocksY);
+		ShellSkipped.Init(0, ShellBlocksX * ShellBlocksY);
 	}
 }
 
@@ -2764,6 +3339,13 @@ void AJIPCardField::ComputeShellBlock(int32 Block, TArray<int32>& OutBuried)
 	const int32 GX1 = FMath::Min(SubX - 1, GX0 + SubPerBlock - 1);
 	const int32 GY0 = BY * SubPerBlock;
 	const int32 GY1 = FMath::Min(SubY - 1, GY0 + SubPerBlock - 1);
+	if (!LocalCover.IsEmpty())
+	{
+		for (int32 Y = GY0 / ShellSub; Y <= GY1 / ShellSub; ++Y)
+		{
+			for (int32 X = GX0 / ShellSub; X <= GX1 / ShellSub; ++X) { LocalCover[Pile.CellIndex(X, Y)].Depth = 0; }
+		}
+	}
 	for (int32 GY = GY0; GY <= GY1; ++GY)
 	{
 		for (int32 GX = GX0; GX <= GX1; ++GX)
@@ -2851,46 +3433,39 @@ void AJIPCardField::RefillShellBlocks()
 		LastShellBlockFocus = FocusPoint;
 	}
 	// カードで覆う範囲が変わった (歩いた・向きを変えた) ら、新しく範囲に入ったブロックだけ埋め直す。被覆の計算し直しは要らない
-	if (CoverActive() && bHasFocus)
+	if (CoverActive() && bHasFocus && CoverViewChanged())
 	{
-		const jip::PileConfig& CCfg = Pile.Config();
-		const float YawDiff = FMath::Abs(FMath::FindDeltaAngleDegrees(FocusYawDeg, LastCoverYaw));
-		if (LastCoverView.X > 1.0e8 || FVector::DistSquared2D(FocusPoint, LastCoverView) > 40.f * 40.f || YawDiff > 6.f)
+		LastCoverView = FocusPoint;
+		LastCoverYaw = FocusYawDeg;
+		// 前回飛ばしたセルが1つでも入れば、そのブロックを補充する。
+		const auto& Cfg = Pile.Config();
+		const float BlockSize = Cfg.CellSize * ShellBlockCells;
+		const float MaxRange = FMath::Max(350.f, FMath::Max(CoverFront, CoverBack) * RangeScale);
+		const float Limit2 = FMath::Square(MaxRange + BlockSize);
+		for (int32 B = 0; B < NumBlocks; ++B)
 		{
-			LastCoverView = FocusPoint;
-			LastCoverYaw = FocusYawDeg;
-			const float BlockSize = CCfg.CellSize * static_cast<float>(ShellBlockCells);
-			for (int32 BY = 0; BY < ShellBlocksY; ++BY)
+			uint32 Bits = ShellSkipped[B];
+			if (!Bits || ShellBlockDirty[B] || ShellBlockFill[B]) { continue; }
+			const int32 BX = B % ShellBlocksX, BY = B / ShellBlocksX;
+			const float DX = Cfg.OriginX + (BX + 0.5f) * BlockSize - static_cast<float>(FocusPoint.X);
+			const float DY = Cfg.OriginY + (BY + 0.5f) * BlockSize - static_cast<float>(FocusPoint.Y);
+			if (DX * DX + DY * DY > Limit2) { continue; }
+			while (Bits)
 			{
-				for (int32 BX = 0; BX < ShellBlocksX; ++BX)
-				{
-					const float CX = CCfg.OriginX + (static_cast<float>(BX) + 0.5f) * BlockSize;
-					const float CY = CCfg.OriginY + (static_cast<float>(BY) + 0.5f) * BlockSize;
-					const float Dx = CX - static_cast<float>(FocusPoint.X);
-					const float Dy = CY - static_cast<float>(FocusPoint.Y);
-					const float Dz = Pile.HeightAt(CX, CY) - static_cast<float>(FocusPoint.Z);
-					const float R = CoverRadiusAt(Dx, Dy) + 0.75f * BlockSize; // ブロックの端まで含めて調べる
-					const uint8 ReqNow = (Dx * Dx + Dy * Dy + Dz * Dz <= R * R) ? 1 : 0;
-					const int32 Bi = BY * ShellBlocksX + BX;
-					if (ReqNow && !ShellBlockReq[Bi]) { ShellBlockFill[Bi] = 1; bShellDirty = true; }
-					ShellBlockReq[Bi] = ReqNow;
-				}
+				const int32 Bit = static_cast<int32>(FMath::CountTrailingZeros(Bits));
+				const int32 X = BX * ShellBlockCells + Bit % ShellBlockCells;
+				const int32 Y = BY * ShellBlockCells + Bit / ShellBlockCells;
+				if (CellRequired(Pile.CellIndex(X, Y))) { ShellBlockFill[B] = 1; break; }
+				Bits &= Bits - 1;
 			}
 		}
 	}
-	// 取りこぼしの保険: 毎回 8 ブロックずつ順に調べ直す
-	for (int32 K = 0; K < 8; ++K)
-	{
-		ShellBlockDirty[ShellPatrol % NumBlocks] = 1;
-		++ShellPatrol;
-	}
 
-	// 被覆を計算し直すブロック (ToCompute) と、埋めるブロック (ShellBlockWork = 計算し直す + 範囲が広がった)
-	TArray<uint8> ToCompute;
-	ToCompute.SetNumUninitialized(NumBlocks);
+	// 被覆を計算し直すブロック (BlockList) と、埋めるブロック (ShellBlockWork = 計算し直す + 範囲が広がった)
+	BlockList.Reset();
 	for (int32 B = 0; B < NumBlocks; ++B)
 	{
-		ToCompute[B] = ShellBlockDirty[B];
+		if (ShellBlockDirty[B]) { BlockList.Add(B); }
 		ShellBlockWork[B] = (ShellBlockDirty[B] || ShellBlockFill[B]) ? 1 : 0;
 	}
 	bShellDirty = false;
@@ -2900,17 +3475,17 @@ void AJIPCardField::RefillShellBlocks()
 	TSet<int32> BuriedSet;
 	{
 		FProfScope P(ProfMs[ProfShellCompute]);
-		TArray<int32> WorkList;
-		for (int32 B = 0; B < NumBlocks; ++B)
+		ProfMs[ProfShellBlocks] += static_cast<double>(BlockList.Num());
+		if (BlockBuried.Num() < BlockList.Num()) { BlockBuried.SetNum(BlockList.Num()); }
+		ParallelFor(BlockList.Num(), [this](int32 K)
 		{
-			if (ToCompute[B]) { WorkList.Add(B); }
+			BlockBuried[K].Reset();
+			ComputeShellBlock(BlockList[K], BlockBuried[K]);
+		});
+		for (int32 K = 0; K < BlockList.Num(); ++K)
+		{
+			for (int32 I : BlockBuried[K]) { BuriedSet.Add(I); }
 		}
-		ProfMs[ProfShellBlocks] += static_cast<double>(WorkList.Num());
-		// 各ブロックは自分の小区画にしか書かないので並列に計算できる
-		TArray<TArray<int32>> BuriedPer;
-		BuriedPer.SetNum(WorkList.Num());
-		ParallelFor(WorkList.Num(), [this, &WorkList, &BuriedPer](int32 K) { ComputeShellBlock(WorkList[K], BuriedPer[K]); });
-		for (const TArray<int32>& Per : BuriedPer) { for (int32 I : Per) { BuriedSet.Add(I); } }
 	}
 	// 崩れて上に積もった分の下に埋もれたカードは山に戻す (見えないので)
 	if (BuriedSet.Num() > 0)
@@ -2922,11 +3497,12 @@ void AJIPCardField::RefillShellBlocks()
 			if (Live[I].Data.IsJoker()) { WakeCard(I); continue; } // ジョーカーは表に押し出す
 			int32 CX = 0, CY = 0;
 			if (!Pile.WorldToCell(Live[I].Pos.X, Live[I].Pos.Y, CX, CY)) { continue; }
-			Pile.ReturnToCell(Pile.CellIndex(CX, CY), Live[I].Data);
+			Pile.ReturnToCell(Pile.CellIndex(CX, CY), Live[I].Data, LivePacks.At(I));
 			Buried.Add(I);
 		}
 		if (Buried.Num() > 0)
 		{
+			if (JIPPerf::bEnabled && JIPPerf::bIdle) { JIPPerf::Idle.Returned += Buried.Num(); }
 			RemoveLiveCards(Buried); // 取り除いた場所のブロックは「変化あり」になる
 			TArray<int32> Ignore;
 			for (int32 B = 0; B < NumBlocks; ++B)
@@ -2966,11 +3542,12 @@ void AJIPCardField::RefillShellFull()
 			if (Live[I].Data.IsJoker()) { WakeCard(I); continue; } // ジョーカーは表に押し出す
 			int32 CX = 0, CY = 0;
 			if (!Pile.WorldToCell(Live[I].Pos.X, Live[I].Pos.Y, CX, CY)) { continue; }
-			Pile.ReturnToCell(Pile.CellIndex(CX, CY), Live[I].Data);
+			Pile.ReturnToCell(Pile.CellIndex(CX, CY), Live[I].Data, LivePacks.At(I));
 			Buried.Add(I);
 		}
 		if (Buried.Num() > 0)
 		{
+			if (JIPPerf::bEnabled && JIPPerf::bIdle) { JIPPerf::Idle.Returned += Buried.Num(); }
 			RemoveLiveCards(Buried);
 			ComputeShellCoverage();
 		}
@@ -3005,12 +3582,17 @@ bool AJIPCardField::MakeShellStamp(const FVector3f& Pos, const FQuat4f& Rot, FJI
 	return Out.GX0 <= Out.GX1 && Out.GY0 <= Out.GY1;
 }
 
+static bool ShellStampCovers(const FJIPShellStamp& St, float DX, float DY)
+{
+	const float U = (DX * St.AYy - DY * St.AYx) * St.InvDet;
+	const float V = (St.AXx * DY - St.AXy * DX) * St.InvDet;
+	return FMath::Abs(U) <= JIPCardMesh::HalfWidth * 0.94f && FMath::Abs(V) <= JIPCardMesh::HalfLength * 0.94f;
+}
+
 void AJIPCardField::ApplyShellStamp(const FJIPShellStamp& St, int32 RowMin, int32 RowMax, int32 ColMin, int32 ColMax)
 {
 	const jip::PileConfig& Cfg = Pile.Config();
 	const float S = Cfg.CellSize / static_cast<float>(ShellSub);
-	const float HW = JIPCardMesh::HalfWidth * 0.94f;
-	const float HL = JIPCardMesh::HalfLength * 0.94f;
 	const int32 Y0 = FMath::Max(St.GY0, RowMin);
 	const int32 Y1 = FMath::Min(St.GY1, RowMax);
 	for (int32 GY = Y0; GY <= Y1; ++GY)
@@ -3019,9 +3601,7 @@ void AJIPCardField::ApplyShellStamp(const FJIPShellStamp& St, int32 RowMin, int3
 		for (int32 GX = FMath::Max(St.GX0, ColMin); GX <= FMath::Min(St.GX1, ColMax); ++GX)
 		{
 			const float DX = Cfg.OriginX + (static_cast<float>(GX) + 0.5f) * S - St.X;
-			const float U = (DX * St.AYy - DY * St.AYx) * St.InvDet;
-			const float V = (St.AXx * DY - St.AXy * DX) * St.InvDet;
-			if (FMath::Abs(U) > HW || FMath::Abs(V) > HL) { continue; }
+			if (!ShellStampCovers(St, DX, DY)) { continue; }
 			const int32 Idx = GY * SubX + GX;
 			ShellTop[Idx] = FMath::Max(ShellTop[Idx], St.ZHigh);
 			ShellBottom[Idx] = FMath::Min(ShellBottom[Idx], St.ZLow);
@@ -3043,14 +3623,21 @@ void AJIPCardField::SetStampLayers(FJIPShellStamp& St, const FVector3f& Pos, con
 	St.ZHigh = Above + Dev;
 }
 
-void AJIPCardField::StampCoverage(const FVector3f& Pos, const FQuat4f& Rot)
+bool AJIPCardField::StampPlacement(const FVector3f& Pos, const FQuat4f& Rot, int32 GX, int32 GY)
 {
+	// 次の被覆計算でも残る札だけ採用する。補正後の高さと投影で判定する。
+	const float Above = Pos.Z - Pile.HeightAt(Pos.X, Pos.Y);
 	FJIPShellStamp St;
-	if (MakeShellStamp(Pos, Rot, St))
-	{
-		SetStampLayers(St, Pos, Rot, Pos.Z - Pile.HeightAt(Pos.X, Pos.Y));
-		ApplyShellStamp(St, 0, SubY - 1);
-	}
+	if (Above < ShellFloorLayer - 0.6f || Above > 20.f || !MakeShellStamp(Pos, Rot, St)) { return false; }
+	if (GX < St.GX0 || GX > St.GX1 || GY < St.GY0 || GY > St.GY1) { return false; }
+	const auto& Cfg = Pile.Config();
+	const float S = Cfg.CellSize / static_cast<float>(ShellSub);
+	const float DX = Cfg.OriginX + (static_cast<float>(GX) + 0.5f) * S - St.X;
+	const float DY = Cfg.OriginY + (static_cast<float>(GY) + 0.5f) * S - St.Y;
+	if (!ShellStampCovers(St, DX, DY)) { return false; }
+	SetStampLayers(St, Pos, Rot, Above);
+	ApplyShellStamp(St, 0, SubY - 1);
+	return true;
 }
 
 float AJIPCardField::MaxCoverTop(float X, float Y, float Radius) const
@@ -3135,21 +3722,7 @@ void AJIPCardField::ComputeShellCoverage()
 	ShellTop.Init(NoCover, SubX * SubY);
 	ShellBottom.Init(NoBottom, SubX * SubY);
 	ShellCount.Init(0, SubX * SubY);
-	CellBusy.Init(0, Pile.NumCells());
-
-	// 動いているカードの下は、落ち着くまで埋めない (積もる前に下から湧いて見えないように)
-	for (int32 I : AwakeList)
-	{
-		if (!Live.IsValidIndex(I)) { continue; }
-		const FJIPLiveCard& C = Live[I];
-		int32 CX = 0, CY = 0;
-		// ほぼ止まって小刻みに揺れているだけのカードは待たない (いつまでも埋まらなくなるため)
-		if (C.Vel.SizeSquared() < 30.f * 30.f) { continue; }
-		if (C.Pos.Z - Pile.HeightAt(C.Pos.X, C.Pos.Y) < 150.f && Pile.WorldToCell(C.Pos.X, C.Pos.Y, CX, CY))
-		{
-			CellBusy[Pile.CellIndex(CX, CY)] = 1;
-		}
-	}
+	ResetLocalCover();
 
 	// 1) 眠っている表面近くのカードを、真上から見た形に変換 (並列)
 	const int32 N = Live.Num();
@@ -3220,10 +3793,18 @@ int32 AJIPCardField::FillShellGaps(int32 MaxSpawn, bool bIgnoreDigTime, bool bBl
 	const float Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f;
 
 	// 覆われていない小区画を集める
-	TArray<int32> Gaps;
+	TArray<int32>& Gaps = RefillGaps;
+	Gaps.Reset();
 	auto CollectGaps = [&](int32 Cell, int32 CellBlock)
 	{
-		if (!CellRequired(Cell)) { return; } // 見える範囲の外は、カードを置かず山のメッシュだけにする
+		if (!CellRequired(Cell))
+		{
+			static_assert(ShellBlockCells * ShellBlockCells <= 32);
+			const int32 Col = (Cell % Cfg.CellsX) % ShellBlockCells;
+			const int32 Row = (Cell / Cfg.CellsX) % ShellBlockCells;
+			ShellSkipped[CellBlock] |= 1u << (Row * ShellBlockCells + Col);
+			return;
+		}
 		if (Pile.CellCount(Cell) <= 0)
 		{
 			// 空のセルでも、隣の山の斜面がはみ出している小区画は埋める
@@ -3267,7 +3848,8 @@ int32 AJIPCardField::FillShellGaps(int32 MaxSpawn, bool bIgnoreDigTime, bool bBl
 			Columns.Reset();
 			for (int32 BX = 0; BX < ShellBlocksX; ++BX)
 			{
-				if (ShellBlockWork[BY * ShellBlocksX + BX]) { Columns.Add(BX); }
+				const int32 B = BY * ShellBlocksX + BX;
+				if (ShellBlockWork[B]) { Columns.Add(BX); ShellSkipped[B] = 0; }
 			}
 			if (Columns.IsEmpty()) { continue; }
 			const int32 EndY = FMath::Min((BY + 1) * ShellBlockCells, Cfg.CellsY);
@@ -3286,13 +3868,41 @@ int32 AJIPCardField::FillShellGaps(int32 MaxSpawn, bool bIgnoreDigTime, bool bBl
 	}
 	else
 	{
-		for (int32 Cell = 0; Cell < Pile.NumCells(); ++Cell) { CollectGaps(Cell, 0); }
+		ShellSkipped.Init(0, ShellBlocksX * ShellBlocksY);
+		for (int32 Cell = 0; Cell < Pile.NumCells(); ++Cell)
+		{
+			const int32 BX = (Cell % Cfg.CellsX) / ShellBlockCells;
+			const int32 BY = (Cell / Cfg.CellsX) / ShellBlockCells;
+			CollectGaps(Cell, BY * ShellBlocksX + BX);
+		}
 	}
 	return PlaceShellCards(Gaps, MaxSpawn, true);
 }
 
+void AJIPCardField::ResetLocalCover()
+{
+	LocalCover.Reset();
+	LocalHeights.Reset();
+}
+
+void AJIPCardField::InvalidateLocal(const FVector3f& Pos)
+{
+	if (LocalCover.IsEmpty()) { return; }
+	const auto& Cfg = Pile.Config();
+	// カードの対角の半分より広く取る。
+	const int32 X0 = FMath::Max(0, FMath::FloorToInt((Pos.X - 8.f - Cfg.OriginX) / Cfg.CellSize));
+	const int32 X1 = FMath::Min(Cfg.CellsX - 1, FMath::FloorToInt((Pos.X + 8.f - Cfg.OriginX) / Cfg.CellSize));
+	const int32 Y0 = FMath::Max(0, FMath::FloorToInt((Pos.Y - 8.f - Cfg.OriginY) / Cfg.CellSize));
+	const int32 Y1 = FMath::Min(Cfg.CellsY - 1, FMath::FloorToInt((Pos.Y + 8.f - Cfg.OriginY) / Cfg.CellSize));
+	for (int32 Y = Y0; Y <= Y1; ++Y)
+	{
+		for (int32 X = X0; X <= X1; ++X) { LocalCover[Pile.CellIndex(X, Y)].Depth = 0; }
+	}
+}
+
 void AJIPCardField::FillShellLocal(const FVector& Center, float Radius, bool bDepth)
 {
+	JIPPerf::FScope Perf(JIPPerf::Local);
 	if (SubX <= 0 || ShellTop.Num() != SubX * SubY) { return; }
 	FProfScope Prof(ProfMs[ProfFillLocal]);
 	const jip::PileConfig& Cfg = Pile.Config();
@@ -3305,105 +3915,242 @@ void AJIPCardField::FillShellLocal(const FVector& Center, float Radius, bool bDe
 	const int32 Y1 = FMath::Min(SubY - 1, FMath::FloorToInt((CYw + Radius - Cfg.OriginY) / S));
 	if (X0 > X1 || Y0 > Y1) { return; }
 
-	// この範囲だけ被覆を調べ直す
-	for (int32 GY = Y0; GY <= Y1; ++GY)
-	{
-		for (int32 GX = X0; GX <= X1; ++GX)
-		{
-			const int32 Idx = GY * SubX + GX;
-			ShellTop[Idx] = NoCover;
-			ShellBottom[Idx] = NoBottom;
-			ShellCount[Idx] = 0;
-		}
-	}
 	const float Margin = Radius + JIPCardMesh::HalfLength + 1.f;
-	auto Consider = [&](const FJIPLiveCard& C)
+	auto Recompute = [&](int32 RX0, int32 RY0, int32 RX1, int32 RY1)
 	{
-		if (FMath::Abs(C.Pos.X - CXw) > Margin || FMath::Abs(C.Pos.Y - CYw) > Margin) { return; }
-		if (C.bAwake && C.Vel.SizeSquared() > 30.f * 30.f) { return; }
-		const float Above = C.Pos.Z - Pile.HeightAt(C.Pos.X, C.Pos.Y);
-		if (Above < ShellFloorLayer - 0.6f || Above > 20.f) { return; }
-		FJIPShellStamp St;
-		if (MakeShellStamp(C.Pos, C.Rot, St)) { SetStampLayers(St, C.Pos, C.Rot, Above); ApplyShellStamp(St, Y0, Y1, X0, X1); } // 範囲外の枚数を二重に数えない
-	};
-	if (GridHead.Num() > 0)
-	{
-		// 近傍グリッドから、手元のセルだけを引く (毎フレーム全カードを走査しない)
-		const int32 GX0 = FMath::Clamp(FMath::FloorToInt((CXw - Margin - GridOrigin.X) / GridCell), 0, GridX - 1);
-		const int32 GX1 = FMath::Clamp(FMath::FloorToInt((CXw + Margin - GridOrigin.X) / GridCell), 0, GridX - 1);
-		const int32 GY0 = FMath::Clamp(FMath::FloorToInt((CYw - Margin - GridOrigin.Y) / GridCell), 0, GridY - 1);
-		const int32 GY1 = FMath::Clamp(FMath::FloorToInt((CYw + Margin - GridOrigin.Y) / GridCell), 0, GridY - 1);
-		for (int32 GY = GY0; GY <= GY1; ++GY)
+		// この範囲だけ被覆を調べ直す
+		for (int32 GY = RY0; GY <= RY1; ++GY)
 		{
-			for (int32 GX = GX0; GX <= GX1; ++GX)
+			for (int32 GX = RX0; GX <= RX1; ++GX)
 			{
-				for (int32 J = GridHead[GY * GridX + GX]; J != INDEX_NONE; J = GridNext[J]) { Consider(Live[J]); }
+				const int32 Idx = GY * SubX + GX;
+				ShellTop[Idx] = NoCover;
+				ShellBottom[Idx] = NoBottom;
+				ShellCount[Idx] = 0;
 			}
 		}
-	}
-	else
+		auto Consider = [&](const FJIPLiveCard& C)
+		{
+			if (FMath::Abs(C.Pos.X - CXw) > Margin || FMath::Abs(C.Pos.Y - CYw) > Margin) { return; }
+			if (C.bAwake && C.Vel.SizeSquared() > 30.f * 30.f) { return; }
+			const float Above = C.Pos.Z - Pile.HeightAt(C.Pos.X, C.Pos.Y);
+			if (Above < ShellFloorLayer - 0.6f || Above > 20.f) { return; }
+			FJIPShellStamp St;
+			if (MakeShellStamp(C.Pos, C.Rot, St)) { SetStampLayers(St, C.Pos, C.Rot, Above); ApplyShellStamp(St, RY0, RY1, RX0, RX1); } // 範囲外の枚数を二重に数えない
+		};
+		if (GridHead.Num() > 0)
+		{
+			// 近傍グリッドから、手元のセルだけを引く (毎フレーム全カードを走査しない)
+			int32 GX0 = FMath::Clamp(FMath::FloorToInt((CXw - Margin - GridOrigin.X) / GridCell), 0, GridX - 1);
+			int32 GX1 = FMath::Clamp(FMath::FloorToInt((CXw + Margin - GridOrigin.X) / GridCell), 0, GridX - 1);
+			int32 GY0 = FMath::Clamp(FMath::FloorToInt((CYw - Margin - GridOrigin.Y) / GridCell), 0, GridY - 1);
+			int32 GY1 = FMath::Clamp(FMath::FloorToInt((CYw + Margin - GridOrigin.Y) / GridCell), 0, GridY - 1);
+			if (RX0 != X0 || RX1 != X1 || RY0 != Y0 || RY1 != Y1)
+			{
+				const int32 First = GridIndexOf(FVector3f(Cfg.OriginX + RX0 * S - 8.f, Cfg.OriginY + RY0 * S - 8.f, 0.f));
+				const int32 Last = GridIndexOf(FVector3f(Cfg.OriginX + (RX1 + 1) * S + 8.f, Cfg.OriginY + (RY1 + 1) * S + 8.f, 0.f));
+				GX0 = FMath::Max(GX0, First % GridX);
+				GY0 = FMath::Max(GY0, First / GridX);
+				GX1 = FMath::Min(GX1, Last % GridX);
+				GY1 = FMath::Min(GY1, Last / GridX);
+			}
+			for (int32 GY = GY0; GY <= GY1; ++GY)
+			{
+				for (int32 GX = GX0; GX <= GX1; ++GX)
+				{
+					for (int32 J = GridHead[GY * GridX + GX]; J != INDEX_NONE; J = GridNext[J]) { Consider(Live[J]); }
+				}
+			}
+		}
+		else
+		{
+			for (const FJIPLiveCard& C : Live) { Consider(C); }
+		}
+	};
+
+	const int32 Left = X0 / ShellSub, Right = X1 / ShellSub;
+	const int32 Top = Y0 / ShellSub, Bottom = Y1 / ShellSub;
+	// 深さの範囲から完全に離れているときは、薄い区画を列挙しない。
+	const float Reach = FMath::Abs(ShellDepthRadius) + Radius + S;
+	const bool bMayNeedDepth = bDepth && bHasFocus && FMath::Abs(CXw - static_cast<float>(FocusPoint.X)) <= Reach
+		&& FMath::Abs(CYw - static_cast<float>(FocusPoint.Y)) <= Reach;
+	const int32 Depth = bMayNeedDepth ? FMath::Clamp(ShellDepthNear, 1, 255) : 1;
+	if (LocalCover.IsEmpty())
 	{
-		for (const FJIPLiveCard& C : Live) { Consider(C); }
+		LocalCover.SetNum(Pile.NumCells());
+		LocalHeights.Init(-1, Pile.NumCells());
 	}
 
-	TArray<int32> Gaps;
-	for (int32 GY = Y0; GY <= Y1; ++GY)
+	// 高さ・法線はセル中心間の補間。崩れ先や空セルの供給元も含めて調べる。
+	const int32 Halo = FMath::CeilToInt(0.5f + 8.f / Cfg.CellSize);
+	for (int32 Y = FMath::Max(0, Top - Halo); Y <= FMath::Min(Cfg.CellsY - 1, Bottom + Halo); ++Y)
 	{
-		for (int32 GX = X0; GX <= X1; ++GX)
+		for (int32 X = FMath::Max(0, Left - Halo); X <= FMath::Min(Cfg.CellsX - 1, Right + Halo); ++X)
 		{
-			const int32 Idx = GY * SubX + GX;
-			int32 Need = 1;
-			if (bDepth)
+			const int32 Cell = Pile.CellIndex(X, Y);
+			const int64 N = Pile.CellCount(Cell);
+			if (LocalHeights[Cell] == N) { continue; }
+			LocalHeights[Cell] = N;
+			for (int32 J = FMath::Max(0, Y - Halo); J <= FMath::Min(Cfg.CellsY - 1, Y + Halo); ++J)
 			{
-				const float WX = Cfg.OriginX + (static_cast<float>(GX) + 0.5f) * S;
-				const float WY = Cfg.OriginY + (static_cast<float>(GY) + 0.5f) * S;
-				if (InDepthZone(WX, WY)) { Need = FMath::Clamp(ShellDepthNear, 1, 255); }
+				for (int32 I = FMath::Max(0, X - Halo); I <= FMath::Min(Cfg.CellsX - 1, X + Halo); ++I)
+				{
+					LocalCover[Pile.CellIndex(I, J)].Depth = 0;
+				}
 			}
-			if (ShellCount[Idx] >= Need) { continue; }
-			if (ShellSourceCell(GX, GY) == INDEX_NONE) { continue; }
-			Gaps.Add(Idx);
 		}
 	}
-	PlaceShellCards(Gaps, 400, bDepth);
+
+	// 端は範囲で切られるので、同じ照準のときだけ共有する。
+	int32 Dirty = 0;
+	for (int32 Y = Top; Y <= Bottom; ++Y)
+	{
+		for (int32 X = Left; X <= Right; ++X)
+		{
+			FLocalCover& Entry = LocalCover[Pile.CellIndex(X, Y)];
+			const bool bInner = X > Left && X < Right && Y > Top && Y < Bottom && S >= 3.f;
+			const float Key = bInner ? -1.f : Radius;
+			if (Entry.Depth != Depth || Entry.RadiusKey != Key || (!bInner && (Entry.X != CXw || Entry.Y != CYw)))
+			{
+				Entry = { 0, 0, CXw, CYw, Key, 0 };
+				++Dirty;
+			}
+		}
+	}
+	const bool bFull = Dirty * 2 >= (Right - Left + 1) * (Bottom - Top + 1);
+	if (bFull) { Recompute(X0, Y0, X1, Y1); }
+	LocalGaps.Reset();
+	static_assert(ShellSub * ShellSub <= 64);
+	for (int32 Y = Top; Y <= Bottom; ++Y)
+	{
+		const int32 FirstRow = FMath::Max(Y0, Y * ShellSub);
+		const int32 LastRow = FMath::Min(Y1, (Y + 1) * ShellSub - 1);
+		for (int32 X = Left; X <= Right; )
+		{
+			if (LocalCover[Pile.CellIndex(X, Y)].Depth != 0) { ++X; continue; }
+			const int32 FirstCol = FMath::Max(X0, X * ShellSub);
+			do { ++X; } while (X <= Right && LocalCover[Pile.CellIndex(X, Y)].Depth == 0);
+			const int32 LastCol = FMath::Min(X1, X * ShellSub - 1);
+			if (!bFull) { Recompute(FirstCol, FirstRow, LastCol, LastRow); }
+			for (int32 GY = FirstRow; GY <= LastRow; ++GY)
+			{
+				for (int32 GX = FirstCol; GX <= LastCol; ++GX)
+				{
+					FLocalCover& Entry = LocalCover[Pile.CellIndex(GX / ShellSub, Y)];
+					Entry.Depth = Depth;
+					const int32 Have = ShellCount[GY * SubX + GX];
+					if (Have >= Depth || ShellSourceCell(GX, GY) == INDEX_NONE) { continue; }
+					const uint64 Bit = uint64(1) << ((GY % ShellSub) * ShellSub + GX % ShellSub);
+					if (Have == 0) { Entry.Bare |= Bit; } else { Entry.Thin |= Bit; }
+				}
+			}
+		}
+		// 視点は動くので薄い場所だけ深さを再判定。乱数に渡す順は行優先。
+		for (int32 GY = FirstRow; GY <= LastRow; ++GY)
+		{
+			const int32 Shift = (GY % ShellSub) * ShellSub;
+			constexpr uint64 RowMask = (uint64(1) << ShellSub) - 1;
+			for (int32 X = Left; X <= Right; ++X)
+			{
+				const FLocalCover& Entry = LocalCover[Pile.CellIndex(X, Y)];
+				uint64 Bits = ((Entry.Bare | Entry.Thin) >> Shift) & RowMask;
+				while (Bits)
+				{
+					const int32 Col = static_cast<int32>(FMath::CountTrailingZeros64(Bits));
+					Bits &= Bits - 1;
+					const int32 GX = X * ShellSub + Col;
+					if ((Entry.Bare & (uint64(1) << (Shift + Col))) ||
+						InDepthZone(Cfg.OriginX + (static_cast<float>(GX) + 0.5f) * S, Cfg.OriginY + (static_cast<float>(GY) + 0.5f) * S))
+					{
+						LocalGaps.Add(GY * SubX + GX);
+					}
+				}
+			}
+		}
+	}
+
+	if (JIPPerf::Sample(JIPPerf::Local, 60))
+	{
+		JIPPerf::FComparison ComparePerf;
+		TArray<float> Tops, Bottoms;
+		TArray<uint8> Counts;
+		for (int32 Y = Y0; Y <= Y1; ++Y)
+		{
+			const int32 Start = Y * SubX + X0;
+			Tops.Append(ShellTop.GetData() + Start, X1 - X0 + 1);
+			Bottoms.Append(ShellBottom.GetData() + Start, X1 - X0 + 1);
+			Counts.Append(ShellCount.GetData() + Start, X1 - X0 + 1);
+		}
+		Recompute(X0, Y0, X1, Y1);
+		int32 Errors = 0;
+		TArray<int32> Gaps;
+		for (int32 GY = Y0; GY <= Y1; ++GY)
+		{
+			for (int32 GX = X0; GX <= X1; ++GX)
+			{
+				const int32 Idx = GY * SubX + GX;
+				const int32 K = (GY - Y0) * (X1 - X0 + 1) + GX - X0;
+				if (Tops[K] != ShellTop[Idx] || Bottoms[K] != ShellBottom[Idx] || Counts[K] != ShellCount[Idx]) { ++Errors; }
+				int32 Need = 1;
+				if (bDepth)
+				{
+					const float WX = Cfg.OriginX + (static_cast<float>(GX) + 0.5f) * S;
+					const float WY = Cfg.OriginY + (static_cast<float>(GY) + 0.5f) * S;
+					if (InDepthZone(WX, WY)) { Need = FMath::Clamp(ShellDepthNear, 1, 255); }
+				}
+				if (ShellCount[Idx] >= Need) { continue; }
+				if (ShellSourceCell(GX, GY) == INDEX_NONE) { continue; }
+				Gaps.Add(Idx);
+			}
+		}
+		if (LocalGaps != Gaps) { ++Errors; }
+		JIPPerf::Check(JIPPerf::Local, Errors);
+		if (Errors) { LocalGaps = MoveTemp(Gaps); ResetLocalCover(); }
+	}
+	PlaceShellCards(LocalGaps, 400, bDepth);
 }
 
-float AJIPCardField::ShellClearance(const FVector3f& Pos, const FQuat4f& Rot, bool bUnder, int32 Skip) const
+float AJIPCardField::ShellClearance(const FVector3f& Pos, const FQuat4f& Rot, bool bUnder, float* Spacing) const
 {
+	if (Spacing) { *Spacing = 0.f; }
 	if (GridHead.Num() == 0) { return 0.f; }
 	const float HW = JIPCardMesh::HalfWidth;
 	const float HL = JIPCardMesh::HalfLength;
 	const float Clear = 2.f * CollisionHalfThickness;
-	const float Reach2 = FMath::Square(2.f * HL + 1.f);
 	FVector3f N = Rot.GetAxisZ();
 	if (N.Z < 0.f) { N = -N; }
 	const FVector3f IX = Rot.GetAxisX();
 	const FVector3f IY = Rot.GetAxisY();
 	float Move = 0.f; // 上へ (+) / 下へ (-)
-	const int32 CX = FMath::Clamp(FMath::FloorToInt((Pos.X - GridOrigin.X) / GridCell), 0, GridX - 1);
-	const int32 CY = FMath::Clamp(FMath::FloorToInt((Pos.Y - GridOrigin.Y) / GridCell), 0, GridY - 1);
-	for (int32 Y = FMath::Max(0, CY - 1); Y <= FMath::Min(GridY - 1, CY + 1); ++Y)
+	const FCardContactRange Range(Pos, Rot, CollisionHalfThickness, GridOrigin, GridCell, GridX, GridY);
+	for (int32 Y = Range.Y0; Y <= Range.Y1; ++Y)
 	{
-		for (int32 X = FMath::Max(0, CX - 1); X <= FMath::Min(GridX - 1, CX + 1); ++X)
+		for (int32 X = Range.X0; X <= Range.X1; ++X)
 		{
 			for (int32 J = GridHead[Y * GridX + X]; J != INDEX_NONE; J = GridNext[J])
 			{
-				if (J == Skip) { continue; }
 				const FJIPLiveCard& O = Live[J];
 				if (O.bAwake) { continue; }
 				const FVector3f D = Pos - O.Pos;
-				if (D.SizeSquared() > Reach2) { continue; }
+				if (Range.TooFar(D)) { continue; }
 				FVector3f NJ = O.Rot.GetAxisZ();
 				if (NJ.Z < 0.f) { NJ = -NJ; }
-				if (NJ.Z < 0.3f || FVector3f::DotProduct(N, NJ) < 0.8f) { continue; }
-				// 高さが十分離れている相手は細かく調べない (面の傾きの差で生じる高さの幅で見積もる)
-				{
-					const float Dz = FVector3f::DotProduct(D, NJ);
-					const float Ext = HW * FMath::Abs(FVector3f::DotProduct(IX, NJ)) + HL * FMath::Abs(FVector3f::DotProduct(IY, NJ));
-					const float MinH = Dz - Ext, MaxH = Dz + Ext;
-					if (bUnder ? (MaxH <= -Clear || MinH >= Clear) : (MinH >= Clear || MaxH <= -Clear)) { continue; }
-				}
+				const float Alignment = FVector3f::DotProduct(N, NJ);
+				if (NJ.Z < 0.3f || Alignment < 0.8f) { continue; }
 				const FVector3f OX = O.Rot.GetAxisX();
 				const FVector3f OY = O.Rot.GetAxisY();
+				const float Dz = FVector3f::DotProduct(D, NJ);
+				const float Ext = HW * FMath::Abs(FVector3f::DotProduct(IX, NJ)) + HL * FMath::Abs(FVector3f::DotProduct(IY, NJ));
+				// どちらかの面で厚みの分だけ離れていれば補正しない。
+				const bool bCorners = Spacing && N.Z >= 0.35f && Alignment >= 0.85f;
+				float CornerMove = 0.f, CornerGap = 0.f;
+				if (bCorners)
+				{
+					const float OtherExt = HW * FMath::Abs(FVector3f::DotProduct(OX, N)) + HL * FMath::Abs(FVector3f::DotProduct(OY, N));
+					CornerMove = jip::CornerClearance(Dz, FVector3f::DotProduct(D, N), Ext + Clear, OtherExt + Clear, NJ.Z, N.Z, bUnder, &CornerGap);
+					if (CornerMove == 0.f && CornerGap == 0.f) { continue; }
+				}
+				else if (FMath::Abs(Dz) >= Ext + Clear) { continue; }
 				// 平面の中で重ならない相手も除く (分離軸)
 				{
 					auto Apart = [&](const FVector3f& Ax)
@@ -3414,6 +4161,25 @@ float AJIPCardField::ShellClearance(const FVector3f& Pos, const FQuat4f& Rot, bo
 						return Dist >= RI + RO;
 					};
 					if (Apart(OX) || Apart(OY) || Apart(IX) || Apart(IY)) { continue; }
+				}
+				if (bCorners)
+				{
+					// 中点が両面に載る組と、ほぼ同じ平面にある組は四隅で離す。
+					auto AtMiddle = [&](const FVector3f& AxisX, const FVector3f& AxisY, const FVector3f& Normal)
+					{
+						const FVector3f V(D.X, D.Y, -(Normal.X * D.X + Normal.Y * D.Y) / Normal.Z);
+						return FMath::Abs(FVector3f::DotProduct(V, AxisX)) <= 2.f * HW
+							&& FMath::Abs(FVector3f::DotProduct(V, AxisY)) <= 2.f * HL;
+					};
+					const bool bSamePlane = Alignment >= 0.97f
+						&& FMath::Min(FMath::Abs(Dz), FMath::Abs(FVector3f::DotProduct(D, N))) < 0.2f;
+					if (bSamePlane || (AtMiddle(IX, IY, N) && AtMiddle(OX, OY, NJ)))
+					{
+						Move = bUnder ? FMath::Min(Move, CornerMove) : FMath::Max(Move, CornerMove);
+						*Spacing = bUnder ? FMath::Min(*Spacing, CornerGap) : FMath::Max(*Spacing, CornerGap);
+						continue;
+					}
+					if (CornerMove == 0.f) { continue; }
 				}
 				// 重なっている所だけで、このカードが相手の面からどれだけ上 (+) / 下 (-) にあるかを調べる
 				// (このカードの上の点を相手の面に、相手の上の点をこのカードの面に、5x5 ずつ当てる)
@@ -3462,6 +4228,8 @@ float AJIPCardField::ShellClearance(const FVector3f& Pos, const FQuat4f& Rot, bo
 
 int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool bDepth)
 {
+	JIPPerf::FScope Perf(JIPPerf::Place);
+	if (JIPPerf::bEnabled && JIPPerf::bIdle) { ++JIPPerf::Idle.Passes; }
 	if (Gaps.Num() == 0) { return 0; }
 	const jip::PileConfig& Cfg = Pile.Config();
 	const float S = Cfg.CellSize / static_cast<float>(ShellSub);
@@ -3480,10 +4248,12 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 		}
 	}
 
-	const float NowSec = static_cast<float>(FPlatformTime::Seconds() - ShellClockBase);
-	TArray<FTransform> Transforms;
+	const bool bStill = AwakeList.IsEmpty();
+	const float NowSec = bStill ? 0.f : static_cast<float>(FPlatformTime::Seconds() - ShellClockBase);
+	TArray<FTransform>& Transforms = PlacementTransforms;
+	Transforms.Reset();
 	const int32 FirstIndex = Live.Num();
-	std::vector<jip::Card> Taken;
+	auto& Taken = TakeScratch;
 	LastPopIdx.Reset();
 	for (int32 Idx : Gaps)
 	{
@@ -3492,6 +4262,22 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 		const int32 GY = Idx / SubX;
 		const float X = Cfg.OriginX + (static_cast<float>(GX) + 0.5f + Random.FRandRange(-0.4f, 0.4f)) * S;
 		const float Y = Cfg.OriginY + (static_cast<float>(GY) + 0.5f + Random.FRandRange(-0.4f, 0.4f)) * S;
+		// 動いている間だけ時刻で間引く。静止中は隣の補充や時間経過では再試行しない。
+		const int32 Have = ShellCount[Idx];
+		const int32 BlockedKey = Have == 0 ? Idx : ~Idx;
+		auto RetryVisible = [&]()
+		{
+			if (Have == 0) { RetryOnSleep.Add((GY / ShellSub / ShellBlockCells) * ShellBlocksX + GX / ShellSub / ShellBlockCells); }
+		};
+		if (bStill)
+		{
+			if (StillBlocked.Contains(BlockedKey)) { continue; }
+		}
+		else if (bShellClearFix && ShellNoRoomUntil.IsValidIndex(Idx) && ShellNoRoomUntil[Idx] > NowSec)
+		{
+			RetryVisible();
+			continue;
+		}
 		int32 Need = (bDepth && InDepthZone(X, Y)) ? FMath::Clamp(ShellDepthNear, 1, 255) : 1;
 		{
 			// 山が床すれすれ (薄い所) では、下に重ねる余地が無い。層を詰め込まず、入る枚数までにする
@@ -3499,9 +4285,7 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 			const int32 Fit = 1 + FMath::Max(0, FMath::FloorToInt((Space - 0.3f) / 0.3f));
 			Need = FMath::Min(Need, Fit);
 		}
-		const int32 Have = ShellCount[Idx];
 		if (Have >= Need) { continue; } // 先に置いたカードで覆われた
-		if (bShellClearFix && ShellNoRoomUntil.IsValidIndex(Idx) && ShellNoRoomUntil[Idx] > NowSec) { continue; } // 少し前に置けなかった所
 
 		// 層を決める。斜面に沿った「層」で比べ、重なる相手とは必ず一段ずらす
 		// (同じ層だと斜面上で同じ平面に並んでしまい、重なった所がちらつく)
@@ -3510,7 +4294,8 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 		const int32 Cell = ShellSourceCell(GX, GY); // 空のセルの縁なら隣のセルから取る
 		if (Cell == INDEX_NONE) { continue; }
 		Taken.clear();
-		if (Pile.TakeFromCell(Cell, 1, Taken) == 0) { continue; }
+		jip::Packages DrawnPacks;
+		if (Pile.TakeFromCell(Cell, 1, Taken, &DrawnPacks) == 0) { continue; }
 		float NX, NY, NZ;
 		Pile.NormalAt(X, Y, NX, NY, NZ);
 		const FQuat4f Slope = FQuat4f::FindBetweenNormals(FVector3f(0.f, 0.f, 1.f), FVector3f(NX, NY, NZ));
@@ -3537,7 +4322,13 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 			if (Have > 0)
 			{
 				// 2枚目: 見えない一番下に足す。余地が無ければ足さない (もう1枚は覆っている)
-				if (Lowest >= NoBottom) { Pile.ReturnToCell(Cell, Taken[0]); continue; }
+				if (Lowest >= NoBottom)
+				{
+					if (bStill) { StillBlocked.Add(BlockedKey); }
+					if (JIPPerf::bEnabled && JIPPerf::bIdle) { ++JIPPerf::Idle.Rollbacks; }
+					Pile.ReturnToCell(Cell, Taken[0], DrawnPacks.Front());
+					continue;
+				}
 				// 余地が尽きたら一番下に置く (上のカードに隠れて見えない。ごくわずかに高さをずらしてちらつかないようにする)
 				Layer = Under >= FloorLayer ? Under : FloorLayer + Random.FRandRange(0.f, 0.015f);
 			}
@@ -3557,7 +4348,6 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 			Rot = Slope * RandomCardRotation(Taken[0].FaceUp != 0, 0.8f); // 上に置くカードは従来どおり少し傾ける
 		}
 		const float Z = Ground + Layer + (Layer < Base ? 0.f : Random.FRandRange(0.f, 0.03f));
-		if (bDepth && Have == 0 && bNear) { ++VisiblePops; LastPopIdx.Add(Idx); } // 見えている所に置いた
 
 		FJIPLiveCard C;
 		C.Data = Taken[0];
@@ -3566,20 +4356,37 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 		// 山のすそで外側の角が床にもぐらないようにする。
 		// 下にもぐらせるカードは持ち上げると上のカードを突き抜けるので、傾きを直すだけにする
 		KeepCardAboveGround(C.Pos, C.Rot, Layer >= Base);
+		// 交わらない位置を残し、余裕があれば両面から見て角が離れる位置を優先する。
+		FJIPLiveCard ClearSpot;
+		bool bHasClearSpot = false;
+		auto PlacementMove = [&](bool bPlaceUnder)
+		{
+			float Spacing = 0.f;
+			const float Required = ShellClearance(C.Pos, C.Rot, bPlaceUnder, &Spacing);
+			if (Required != 0.f || Spacing == 0.f) { return Required; }
+			if (!bHasClearSpot || (!ClearSpot.bCentered && C.bCentered))
+			{
+				ClearSpot = C;
+				bHasClearSpot = true;
+			}
+			return Spacing;
+		};
+		bool bOk = !bShellClearFix;
 		if (bShellClearFix)
 		{
 			// 近くのカードと面どうしで交わっていたらずらす (交わった所は視点を動かすとちらつく)
 			const float MinZ = FMath::Max(Ground + ShellFloorLayer - 0.5f, Cfg.FloorZ + 0.15f);
 			bool bUnder = Layer < Base;
-			bool bOk = false;
 			for (int32 Pass = 0; Pass < 2 && !bOk; ++Pass)
 			{
 				const FVector3f Start = C.Pos;
 				float Total = 0.f;
-				for (int32 Iter = 0; Iter < 6; ++Iter)
+				// 最大6回ずらし、最後に到達した位置も判定する。
+				for (int32 Iter = 0; Iter <= 6; ++Iter)
 				{
-					const float M = ShellClearance(C.Pos, C.Rot, bUnder);
-					if (M == 0.f) { bOk = true; break; }
+					const float M = PlacementMove(bUnder);
+					if (M == 0.f) { bOk = true; C.bLastCorrection = Iter == 6; break; }
+					if (Iter == 6) { break; }
 					Total += FMath::Abs(M);
 					C.Pos.Z += M + (M > 0.f ? 0.01f : -0.01f);
 					if (Total > 2.f || C.Pos.Z < MinZ) { break; }
@@ -3593,35 +4400,84 @@ int32 AJIPCardField::PlaceShellCards(TArray<int32>& Gaps, int32 MaxSpawn, bool b
 					C.Pos.Z = Ground + FMath::Max(Base, Neighbor + Gap);
 				}
 			}
-			if (!bOk)
+		}
+		bool bPlaced = bOk && StampPlacement(C.Pos, C.Rot, GX, GY);
+		if (!bPlaced && Have == 0)
+		{
+			C.bCentered = true;
+			// 見える穴だけ、中心に寄せてもう一度。接触判定を通らなければ重ねない。
+			const float MidX = Cfg.OriginX + (static_cast<float>(GX) + 0.5f) * S;
+			const float MidY = Cfg.OriginY + (static_cast<float>(GY) + 0.5f) * S;
+			Pile.NormalAt(MidX, MidY, NX, NY, NZ);
+			const FQuat4f MidSlope = FQuat4f::FindBetweenNormals(FVector3f(0.f, 0.f, 1.f), FVector3f(NX, NY, NZ));
+			C.Rot = MidSlope * RandomCardRotation(C.Data.FaceUp != 0, 0.f);
+			const float MidGround = GetGroundHeight(MidX, MidY);
+			const float MidBase = (0.2f + HT) / FMath::Max(NZ, 0.45f);
+			C.Pos = FVector3f(MidX, MidY, MidGround + MidBase);
+			KeepCardAboveGround(C.Pos, C.Rot, true);
+			// 混み合う所では、静止後に足元の札の上端からも試す。
+			for (int32 Pass = 0; Pass < (bStill ? 2 : 1) && !bPlaced; ++Pass)
 			{
-				// 交わらずに置ける所が無い: 置かない (山のすその薄い所で、床すれすれに何枚も同じ高さで詰めると、
-				// 上を覆うカードが無いので重なりが見えてちらつく)。しばらくはこの小区画で試し直さない
-				Pile.ReturnToCell(Cell, Taken[0]);
-				if (ShellCount[Idx] == Have) { ShellCount[Idx] = static_cast<uint8>(FMath::Min(255, Have + 1)); }
-				if (ShellNoRoomUntil.Num() != SubX * SubY) { ShellNoRoomUntil.Init(0.f, SubX * SubY); }
-				ShellNoRoomUntil[Idx] = NowSec + (Have > 0 ? 6.f : 1.5f);
-				if (Have > 0) { ++ShellUnderKept; } else { ++ShellRejected; }
-				continue;
+				if (Pass == 1)
+				{
+					FootprintLayers(MidX, MidY, C.Rot, 1.7f, FootTop, Lowest);
+					const float OnTop = MidGround + FootTop + 2.4f * HT / FMath::Max(NZ, 0.45f);
+					C.Pos.Z = FMath::Max(C.Pos.Z, OnTop);
+					if (C.Pos.Z > MidGround + 20.f) { break; }
+				}
+				const float StartZ = C.Pos.Z;
+				for (int32 Iter = 0; Iter <= 6; ++Iter)
+				{
+					const float M = bShellClearFix ? PlacementMove(false) : 0.f;
+					if (M == 0.f)
+					{
+						C.bLastCorrection = Iter == 6;
+						bPlaced = StampPlacement(C.Pos, C.Rot, GX, GY);
+						break;
+					}
+					if (Iter == 6) { break; }
+					C.Pos.Z += M + 0.01f;
+					if (C.Pos.Z > StartZ + 2.f) { break; }
+				}
 			}
 		}
+		if (!bPlaced && bHasClearSpot && StampPlacement(ClearSpot.Pos, ClearSpot.Rot, GX, GY))
+		{
+			C = ClearSpot;
+			bPlaced = true;
+		}
+		if (!bPlaced)
+		{
+			if (JIPPerf::bEnabled && JIPPerf::bIdle) { ++JIPPerf::Idle.Rollbacks; }
+			Pile.ReturnToCell(Cell, Taken[0], DrawnPacks.Front());
+			if (bStill) { StillBlocked.Add(BlockedKey); }
+			else
+			{
+				RetryVisible();
+				if (ShellNoRoomUntil.Num() != SubX * SubY) { ShellNoRoomUntil.Init(0.f, SubX * SubY); }
+				ShellNoRoomUntil[Idx] = NowSec + (Have > 0 ? 6.f : 1.5f);
+			}
+			if (Have > 0) { ++ShellUnderKept; } else { ++ShellRejected; }
+			continue;
+		}
+		if (bDepth && Have == 0 && bNear) { ++VisiblePops; LastPopIdx.Add(Idx); }
 		C.PrevPos = C.Pos;
 		C.PrevRot = C.Rot;
 		C.bAwake = false;
 		C.Origin = 1;
+		C.ShadowId = ++NextShadowId;
+		LivePacks.Append(DrawnPacks, Live.Num());
 		Live.Add(C);
+		if (C.Data.IsJoker()) { LiveJokers.Add(Live.Num() - 1); }
 		GridLink(Live.Num() - 1);
+		InvalidateLocal(C.Pos);
 		Transforms.Add(MakeInstanceTransform(C));
-		StampCoverage(C.Pos, C.Rot);
-		// 小区画の中心が平行四辺形の縁ぎりぎりで外れることがあるので、置いた場所は覆われたことにする
-		ShellTop[Idx] = FMath::Max(ShellTop[Idx], Z - Ground);
-		ShellBottom[Idx] = FMath::Min(ShellBottom[Idx], Z - Ground);
-		if (ShellCount[Idx] == Have) { ShellCount[Idx] = static_cast<uint8>(FMath::Min(255, Have + 1)); }
 	}
 	if (Transforms.Num() == 0) { return 0; }
+	if (JIPPerf::bEnabled && JIPPerf::bIdle) { JIPPerf::Idle.Placed += Transforms.Num(); }
 
 	EnsureInstanceCapacity(FirstIndex + Transforms.Num());
-	CardInstances->BatchUpdateInstancesTransforms(FirstIndex, Transforms, Transforms, false, true, true);
+	CardInstances->BatchUpdateInstancesTransforms(FirstIndex, Transforms, Transforms, false, false, true);
 	bShadowDirty = true;
 	for (int32 I = FirstIndex; I < Live.Num(); ++I)
 	{
@@ -3646,6 +4502,7 @@ void AJIPCardField::UpdateShadowCasters(float DeltaSeconds)
 	const bool bMoved = bHasFocus && FVector::DistSquared2D(FocusPoint, LastShadowFocus) > 50.f * 50.f;
 	if (!bShadowDirty && !bMoved) { return; }
 	if (ShadowTimer < ShadowUpdateInterval) { return; } // 毎フレームは作り直さない
+	JIPPerf::FScope Perf(JIPPerf::Shadow);
 	ShadowTimer = 0.f;
 	bShadowDirty = false;
 	if (bHasFocus) { LastShadowFocus = FocusPoint; }
@@ -3653,9 +4510,18 @@ void AJIPCardField::UpdateShadowCasters(float DeltaSeconds)
 	const float FX = static_cast<float>(FocusPoint.X);
 	const float FY = static_cast<float>(FocusPoint.Y);
 	const float R2 = ShadowRadius * ShadowRadius;
-	TArray<int32> Near;
-	Near.Reserve(ShadowCount + 1024);
-	if (bHasFocus && GridHead.Num() > 0)
+	auto& Near = ShadowNear;
+	Near.Reset();
+	// 数万枚なら Live の順に一度で読む。巨大な山では従来の近傍走査を使う。
+	auto CollectShadow = [&](int32 Index)
+	{
+		const FJIPLiveCard& C = Live[Index];
+		const float DX = C.Pos.X - FX;
+		const float DY = C.Pos.Y - FY;
+		const float D2 = DX * DX + DY * DY;
+		if (!bHasFocus || D2 < R2) { Near.Add({ Index, D2, C.ShadowId, C.ShadowSlot, C.bShadowMoved }); }
+	};
+	if (bHasFocus && GridHead.Num() > 0 && Live.Num() > 65536)
 	{
 		// 近傍グリッドから、プレイヤーの周りのセルだけを引く (全カードを走査しない)
 		const int32 X0 = FMath::Clamp(FMath::FloorToInt((FX - ShadowRadius - GridOrigin.X) / GridCell), 0, GridX - 1);
@@ -3668,9 +4534,7 @@ void AJIPCardField::UpdateShadowCasters(float DeltaSeconds)
 			{
 				for (int32 J = GridHead[Y * GridX + X]; J != INDEX_NONE; J = GridNext[J])
 				{
-					const float DX = Live[J].Pos.X - FX;
-					const float DY = Live[J].Pos.Y - FY;
-					if (DX * DX + DY * DY < R2) { Near.Add(J); }
+					CollectShadow(J);
 				}
 			}
 		}
@@ -3679,41 +4543,106 @@ void AJIPCardField::UpdateShadowCasters(float DeltaSeconds)
 	{
 		for (int32 I = 0; I < Live.Num(); ++I)
 		{
-			const float DX = Live[I].Pos.X - FX;
-			const float DY = Live[I].Pos.Y - FY;
-			if (!bHasFocus || DX * DX + DY * DY < R2) { Near.Add(I); }
+			CollectShadow(I);
 		}
 	}
-	if (Near.Num() > ShadowMaxCards)
+	// 同距離は生成順で決める。Live の末尾交換があっても変わらない。
+	auto Closer = [](const FShadowCandidate& A, const FShadowCandidate& B)
 	{
-		// 多すぎたら近い順に残す
-		Near.Sort([this, FX, FY](int32 A, int32 B)
+		return A.Distance2 == B.Distance2 ? A.Id < B.Id : A.Distance2 < B.Distance2;
+	};
+	const int32 Limit = FMath::Max(0, ShadowMaxCards);
+	if (Near.Num() > Limit)
+	{
+		std::nth_element(Near.GetData(), Near.GetData() + Limit, Near.GetData() + Near.Num(), Closer);
+		Near.SetNum(Limit, EAllowShrinking::No);
+	}
+	auto TransformOf = [this](const FJIPLiveCard& C)
+	{
+		FTransform Xf = MakeInstanceTransform(C);
+		Xf.SetScale3D(FVector(ShadowProxyScale, ShadowProxyScale, 1.0));
+		Xf.AddToTranslation(Xf.GetRotation().GetAxisZ() * static_cast<double>(ShadowProxyLift));
+		return Xf;
+	};
+
+	const int32 OldNum = ShadowSlots.Num();
+	const int32 NewNum = Near.Num();
+	if (OldNum > NewNum)
+	{
+		ShadowRemove.Reset(OldNum - NewNum);
+		for (int32 I = OldNum - 1; I >= NewNum; --I) { ShadowRemove.Add(I); }
+		ShadowInstances->RemoveInstances(ShadowRemove, true);
+	}
+	ShadowSlots.SetNum(NewNum, EAllowShrinking::No);
+	// 既存の枠を予約し、入れ替わる札だけを残す。更新不要な枠では Live を再読しない。
+	constexpr int32 Unchanged = -2;
+	ShadowRemove.Reset();
+	for (const FShadowCandidate& Item : Near)
+	{
+		if (ShadowSlots.IsValidIndex(Item.Slot) && ShadowSlots[Item.Slot].Id == Item.Id)
 		{
-			const float DA = FMath::Square(Live[A].Pos.X - FX) + FMath::Square(Live[A].Pos.Y - FY);
-			const float DB = FMath::Square(Live[B].Pos.X - FX) + FMath::Square(Live[B].Pos.Y - FY);
-			return DA < DB;
-		});
-		Near.SetNum(ShadowMaxCards);
+			ShadowSlots[Item.Slot].Index = Item.bMoved ? Item.Index : Unchanged;
+		}
+		else { ShadowRemove.Add(Item.Index); }
 	}
-	TArray<FTransform> Xf;
-	Xf.SetNumUninitialized(Near.Num());
-	for (int32 K = 0; K < Near.Num(); ++K)
+	int32 FreeSlot = 0;
+	for (int32 Index : ShadowRemove)
 	{
-		Xf[K] = MakeInstanceTransform(Live[Near[K]]);
-		Xf[K].SetScale3D(FVector(ShadowProxyScale, ShadowProxyScale, 1.0));
-		Xf[K].AddToTranslation(Xf[K].GetRotation().GetAxisZ() * static_cast<double>(ShadowProxyLift));
+		while (ShadowSlots[FreeSlot].Index != INDEX_NONE) { ++FreeSlot; }
+		Live[Index].ShadowSlot = FreeSlot;
+		ShadowSlots[FreeSlot++].Index = Index;
 	}
-	if (Near.Num() == ShadowCount && ShadowCount > 0)
+
+	const int32 Existing = FMath::Min(OldNum, NewNum);
+	auto FlushBatch = [&](int32 End)
 	{
-		ShadowInstances->BatchUpdateInstancesTransforms(0, Xf, false, true, true);
+		if (ShadowBatch.IsEmpty()) { return; }
+		ShadowInstances->BatchUpdateInstancesTransforms(End - ShadowBatch.Num(), ShadowBatch, false, false, true);
+		ShadowBatch.Reset();
+	};
+	ShadowBatch.Reset();
+	for (int32 I = 0; I < NewNum; ++I)
+	{
+		if (I == Existing) { FlushBatch(I); }
+		FShadowSlot& Slot = ShadowSlots[I];
+		const int32 Index = Slot.Index;
+		Slot.Index = INDEX_NONE;
+		if (Index == Unchanged)
+		{
+			FlushBatch(I);
+			continue;
+		}
+		FJIPLiveCard& C = Live[Index];
+		C.bShadowMoved = false;
+		Slot.Id = C.ShadowId;
+		ShadowBatch.Add(TransformOf(C));
 	}
-	else
+	if (NewNum > OldNum) { ShadowInstances->AddInstances(ShadowBatch, false, false); }
+	else { FlushBatch(NewNum); }
+
+	if (JIPPerf::Sample(JIPPerf::Shadow, 10))
 	{
-		ShadowInstances->ClearInstances();
-		ShadowInstances->AddInstances(Xf, false, false);
-		ShadowCount = Near.Num();
+		JIPPerf::FComparison ComparePerf;
+		TArray<FShadowCandidate> Full;
+		for (int32 I = 0; I < Live.Num(); ++I)
+		{
+			const float D2 = FMath::Square(Live[I].Pos.X - FX) + FMath::Square(Live[I].Pos.Y - FY);
+			if (!bHasFocus || D2 < R2) { Full.Add({ I, D2, Live[I].ShadowId }); }
+		}
+		Full.Sort(Closer);
+		const int32 Expected = FMath::Min(Full.Num(), Limit);
+		int32 Errors = FMath::Abs(ShadowInstances->GetInstanceCount() - Expected);
+		for (int32 K = 0; K < Expected; ++K)
+		{
+			const FJIPLiveCard& C = Live[Full[K].Index];
+			const int32 I = C.ShadowSlot;
+			if (!ShadowSlots.IsValidIndex(I) || ShadowSlots[I].Id != C.ShadowId || !ShadowInstances->PerInstanceSMData.IsValidIndex(I)
+				|| !ShadowInstances->PerInstanceSMData[I].Transform.Equals(TransformOf(C).ToMatrixWithScale(), 1.e-6)) { ++Errors; }
+		}
+		JIPPerf::Check(JIPPerf::Shadow, Errors);
 	}
 }
+
 void AJIPCardField::DebugSetPileVisible(bool bVisible) { PileMesh->SetVisibility(bVisible, true); }
 
 void AJIPCardField::UpdatePileMeshOffset()
@@ -3727,6 +4656,9 @@ void AJIPCardField::SetShellLayers(int32 NumLayers)
 {
 	const int32 Count = FMath::Clamp(NumLayers, 1, 12);
 	if (Count == ShellDepthNear) { return; }
+	ResetLocalCover();
+	Maintenance.RequestSweep();
+	StillBlocked.Reset();
 	ShellDepthNear = Count;
 	ShellFloorLayer = -(static_cast<float>(Count) + 2.f); // 層3 = -5cm, 層6 = -8cm
 	UpdatePileMeshOffset();
@@ -3745,7 +4677,7 @@ FString AJIPCardField::DebugOverlapStats(const FVector& Center, float Radius, in
 	}
 	int32 Pairs = 0, Coplanar = 0, Thin = 0, AwakePairs = 0, Tilted = 0;
 	float MinSep = 1.0e9f;
-	const float Reach2 = FMath::Square(2.f * HL + 1.f);
+	const float Reach2 = 4.f * CardRadiusSquared(CollisionHalfThickness);
 	for (int32 A = 0; A < Ids.Num(); ++A)
 	{
 		const FJIPLiveCard& CA = Live[Ids[A]];
@@ -3781,6 +4713,7 @@ FString AJIPCardField::DebugOverlapStats(const FVector& Center, float Radius, in
 	// 見えている (上に別のカードが無い) 交差・すれすれの組を、カードの出どころ別に数える
 	const float FloorZ = Pile.Config().FloorZ;
 	int32 Exposed = 0, ExposedFloor = 0;
+	int32 CenteredPairs = 0, LastCorrectionPairs = 0;
 	TMap<FString, int32> ByOrigin;
 	FString Samples;
 	for (int32 A = 0; A < Ids.Num(); ++A)
@@ -3842,6 +4775,11 @@ FString AJIPCardField::DebugOverlapStats(const FVector& Center, float Radius, in
 			const bool bFloorArea = Pile.HeightAt(M.X, M.Y) - FloorZ < 5.f;
 			if (bFloorArea) { ++ExposedFloor; }
 			++Exposed;
+			if (CA.Origin == 1 && CB.Origin == 1)
+			{
+				if (CA.bCentered || CB.bCentered) { ++CenteredPairs; }
+				if (CA.bLastCorrection || CB.bLastCorrection) { ++LastCorrectionPairs; }
+			}
 			const uint8 OA = FMath::Min(CA.Origin, CB.Origin), OB = FMath::Max(CA.Origin, CB.Origin);
 			ByOrigin.FindOrAdd(FString::Printf(TEXT("%d+%d%s"), OA, OB, bCross ? TEXT("x") : TEXT("")))++;
 			if (Samples.Len() < 2400 && (bFloorArea || Samples.Len() < 600))
@@ -3854,6 +4792,7 @@ FString AJIPCardField::DebugOverlapStats(const FVector& Center, float Radius, in
 	}
 	FString OriginStr;
 	for (const TPair<FString, int32>& P : ByOrigin) { OriginStr += FString::Printf(TEXT(" %s:%d"), *P.Key, P.Value); }
+	OriginStr += FString::Printf(TEXT(" centered_pairs=%d last_correction_pairs=%d"), CenteredPairs, LastCorrectionPairs);
 	return FString::Printf(TEXT("cards=%d overlap_pairs=%d coplanar(<0.5mm)=%d thin(0.5-2mm)=%d awake_pairs=%d tilted=%d min_sep=%.3fcm | shell_rejected(top)=%d no_room(under)=%d exposed_conflicts=%d (floor area %d) [origin a+b, x=planes cross]%s%s"),
 		Ids.Num(), Pairs, Coplanar, Thin, AwakePairs, Tilted, Pairs > 0 ? MinSep : 0.f, ShellRejected, ShellUnderKept, Exposed, ExposedFloor, *OriginStr, *Samples);
 }
@@ -3954,11 +4893,14 @@ bool AJIPCardField::DebugIsNanite() const { return CardMesh && CardMesh->HasVali
 
 void AJIPCardField::StirAll(float Strength)
 {
+	bAbsorbing = false;
+	ResetLocalCover();
 	for (FJIPLiveCard& C : Live)
 	{
 		const FVector3f Dir = FVector3f(Random.FRandRange(-1.f, 1.f), Random.FRandRange(-1.f, 1.f), Random.FRandRange(0.3f, 1.f)).GetSafeNormal();
 		C.Vel = Dir * Strength * Random.FRandRange(0.3f, 1.f);
 		C.AngVel = FVector3f(Random.FRandRange(-6.f, 6.f), Random.FRandRange(-6.f, 6.f), Random.FRandRange(-6.f, 6.f));
+		if (JIPPerf::bEnabled && JIPPerf::bIdle && !C.bAwake) { ++JIPPerf::Idle.Woken; }
 		C.bAwake = true;
 		C.RestTime = 0.f;
 	}
@@ -4004,7 +4946,7 @@ FJIPFieldStats AJIPCardField::GetStats(bool bDetailed) const
 // ============================================================================
 void AJIPCardField::ExportSnapshot(FJIPFieldSnapshot& Out) const
 {
-	Pile.ExportState(Out.Pile);
+	Pile.ExportState(Out.Pile, false);
 	Out.Live.Reset();
 	Out.Live.Reserve(Live.Num());
 	for (const FJIPLiveCard& C : Live)
@@ -4033,7 +4975,7 @@ void FJIPFieldSnapshot::Write(FArchive& Ar) const
 		int32 Cell = S.Pile.ReturnedCells[I];
 		int32 N = static_cast<int32>(S.Pile.ReturnedCards[I].size());
 		Ar << Cell << N;
-		for (jip::Card& C : S.Pile.ReturnedCards[I]) { JIPSerCard(Ar, C); }
+		for (jip::Card& C : S.Pile.ReturnedCards[I]) { JIPSerCard(Ar, C, true); }
 	}
 	int32 NJ = static_cast<int32>(S.Pile.Jokers.size());
 	Ar << NJ;
@@ -4047,7 +4989,7 @@ void FJIPFieldSnapshot::Write(FArchive& Ar) const
 	Ar << NL;
 	for (FJIPLiveRec& R : S.Live)
 	{
-		JIPSerCard(Ar, R.Data);
+		JIPSerCard(Ar, R.Data, true);
 		Ar << R.Pos << R.Rot;
 		uint8 Awake = R.bAwake ? 1 : 0;
 		Ar << Awake;
@@ -4055,12 +4997,13 @@ void FJIPFieldSnapshot::Write(FArchive& Ar) const
 	}
 }
 
-bool FJIPFieldSnapshot::Read(FArchive& Ar)
+bool FJIPFieldSnapshot::Read(FArchive& Ar, uint32 Version)
 {
 	constexpr int32 Limit = 8000000;
 	int32 NT = 0;
 	Ar << NT;
 	if (Ar.IsError() || NT < 0 || NT > Limit) { return false; }
+	Pile.ReturnedPacks.clear();
 	Pile.Taken.assign(static_cast<size_t>(NT), 0);
 	for (int64& T : Pile.Taken) { Ar << T; }
 	int32 NR = 0;
@@ -4075,7 +5018,7 @@ bool FJIPFieldSnapshot::Read(FArchive& Ar)
 		if (Ar.IsError() || N < 0 || N > Limit) { return false; }
 		Pile.ReturnedCells[I] = Cell;
 		Pile.ReturnedCards[I].assign(static_cast<size_t>(N), jip::Card());
-		for (jip::Card& C : Pile.ReturnedCards[I]) { JIPSerCard(Ar, C); }
+		for (jip::Card& C : Pile.ReturnedCards[I]) { JIPSerCard(Ar, C, Version >= 6); }
 	}
 	int32 NJ = 0;
 	Ar << NJ;
@@ -4096,7 +5039,7 @@ bool FJIPFieldSnapshot::Read(FArchive& Ar)
 	Live.SetNum(NL);
 	for (FJIPLiveRec& R : Live)
 	{
-		JIPSerCard(Ar, R.Data);
+		JIPSerCard(Ar, R.Data, Version >= 6);
 		Ar << R.Pos << R.Rot;
 		uint8 Awake = 0;
 		Ar << Awake;

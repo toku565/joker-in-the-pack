@@ -29,6 +29,8 @@ namespace JIPRanking
 
 	const FCat& Cat(int32 Index);
 	FString PeriodName(int32 Period, bool bJapanese);
+	int32 PeriodKey(int32 Period, const FDateTime& Now);
+	FString BoardNameForKey(int32 CatIndex, int32 Period, int32 Size, int32 Key);
 	FString BoardName(int32 Cat, int32 Period, int32 Size = StandardSize);
 	// 値の表示 (Money は 1 = $1)
 	FString FormatValue(int32 Cat, int64 Value);

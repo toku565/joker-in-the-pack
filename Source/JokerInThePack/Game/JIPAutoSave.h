@@ -3,7 +3,28 @@
 #include "CoreMinimal.h"
 #include "Cards/JIPCardField.h"
 #include "Core/JIPCoreTypes.h"
+#include "Core/JIPMachines.h"
 #include "Core/JIPRules.h"
+#include "Hash/Blake3.h"
+
+// 開発用の道具 (テスト用チップ・ジョーカーを出すボタン・ジョーカーの目印) は、Shipping ビルドには入れない
+#if UE_BUILD_SHIPPING
+#define JIP_DEBUG_TOOLS 0
+#else
+#define JIP_DEBUG_TOOLS 1
+#endif
+
+namespace JIPLaunch
+{
+	const TCHAR* DebugArgs();
+	bool IsAutoTest();
+	bool IsSaveTest();
+}
+
+namespace JIPSaveFiles
+{
+	bool IsMissing(const FString& Filename);
+}
 
 /**
  * オートセーブ (ランの途中経過)。ランキング・設定を入れる JIPProfile とは別のファイル。
@@ -23,6 +44,14 @@ struct FJIPSavedMachine
 	bool bEnabled = true;
 	int64 PaidCents = -1;
 	TArray<jip::Card> Cards;              // 中に入っていたカード (再開すると床に散らばる)
+	TArray<uint8> Extra;                  // 帯付き・箱の中の 52 枚 (装置の SaveExtra / LoadExtra)
+};
+
+struct FJIPEarning
+{
+	double Time = 0.0;
+	int64 Cents = 0;
+	bool bMachine = false;
 };
 
 struct FJIPRunSave
@@ -36,12 +65,21 @@ struct FJIPRunSave
 	TArray<int32> Jokers;                 // 見つけた順
 	TArray<jip::Card> Stack;              // 右手の手札
 	TArray<jip::Card> Held;               // 所持
+	jip::Packages HeldPacks;
+	FBlake3Hash RunOwner;
+	bool bLegacyRun = false;              // 元の所有者を照合できなかったラン
 	FVector PlayerLocation = FVector::ZeroVector;
 	float Pitch = 0.f;
 	float Yaw = 0.f;
 	int32 Hotbar = 0;
 	int32 MissionIndex = 0;
 	int32 MissionProgress = 0;
+	int32 VacuumCards = 0;
+	bool bConveyorDelivered = false;
+	bool bPileEmptyAcknowledged = false;
+	bool bUnranked = false;
+	TArray<FJIPEarning> Earnings;
+	TArray<TPair<double, int32>> CardEvents;
 	// ランキング用の記録 (そのランの途中経過)
 	int64 PeakChips = 0;
 	int64 TotalIncome = 0;
@@ -76,11 +114,13 @@ namespace JIPAutoSave
 	};
 
 	FString Path();
-	FSummary ReadSummary(bool bReadOnly = false);
+	FSummary ReadSummary(const jip::RunSetup& Requested, bool bReadOnly = false);
 	bool Read(FJIPRunSave& Out, FSummary& OutSummary, const jip::RunSetup& Requested, bool bReadOnly);
 	void WriteAsync(FJIPRunSave&& Save, const FSummary& Summary, const jip::RunSetup& Requested);
 	bool TakeSavedSummary(FSummary& Out);                // 書き込みに成功した最新の概要
 	bool TakeWriteFailed();                              // 前に聞いてから、書き込みに失敗したか
-	void Delete();
-	void Flush();                                        // 書き込み中のものがあれば待つ
+	bool TryClearForNewGame(const jip::RunSetup& Requested, bool bDiscardSave);
+	bool ArchiveForNewGame();
+	bool Delete();
+	bool Flush();                                        // 最後の書き込みの成否を返す (待つものがなければ成功)
 }

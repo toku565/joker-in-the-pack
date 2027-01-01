@@ -24,8 +24,8 @@ namespace JIPAch
 		Chips1K, Chips100K, Chips1M, AllMissions, CardsSold100K, Play1h, Play10h, Play100h,
 		// ---- あとから足した (山の大きさ・ポーカー役・ジョーカー・工場・お金) ----
 		Clear2M, Clear20M, Clear200M, FastClear, StraightFlush, Hands100, Hands1000, AllHands,
-		Dealer, LuckyStart, Machines10, Generator, Collector, Vacuum, RoomMax,
-		Cards1M, Chips10M, Cpm10K, Belt100, BoxSold, FakeJoker, JokerCollector,
+		Dealer, LuckyStart, FakeJoker, JokerCollector, Machines10, Generator, Collector, Vacuum, RoomMax,
+		Belt100, Cards1M, Chips10M, Cpm10K, BoxSold,
 		Count
 	};
 

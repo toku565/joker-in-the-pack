@@ -90,6 +90,9 @@ namespace jip
 		float SetPrice = 1.0f;       // セット売値
 		float FaceCards = 1.0f;      // 絵札 (バラ)
 		float PackedSet = 1.0f;      // 帯付き・紙箱入りセット (The Packer)
+		bool bAutomatic = false;     // 自動納品のバラはまとめ売りしない
+		float Haggler = 1.f;
+		float Difficulty = 1.f;
 	};
 
 	// 所持カードをすべて売る。52枚セットを優先して作る (同じ裏柄セット -> 混在セット -> バラ)。
@@ -142,7 +145,7 @@ namespace jip
 		float DigSpeed = 1.f;
 		float HeldCapacity = 1.f;
 		float PickRange = 1.f;
-		float AllIncome = 1.f;
+		double AllIncome = 1.0;
 		float HandBonus = 1.f;
 		float SameBackSetPrice = 1.f;
 		float FaceCardPrice = 1.f;
