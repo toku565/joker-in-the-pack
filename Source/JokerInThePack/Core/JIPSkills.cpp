@@ -39,7 +39,7 @@ namespace jip
 			{ "仕分け速度", "カードを仕分ける速さが上がる。最大Lv10。" },
 			{ "(廃止)", "" },
 			{ "箱詰め仕分け機", "帯掛け仕分け機に、箱詰めが付いた仕分け機を建てられる。52枚そろった帯付きセットを、箱に詰めて払い出す (x1.8)。" },
-			{ "帯掛け仕分け機", "仕分け機に帯掛けが付く。カードを裏柄・スート・数字ごとのスタックに仕分け、52枚そろったら帯付きセットを払い出す (x1.3)。" },
+			{ "帯掛け仕分け機", "柄や数字を問わずバラ52枚を帯付き1束にする。山の傷んだカードなら、バラ売り$5.20ぶんが$7.80になる。" },
 			// ---- 商売・持ち物 ----
 			{ "交渉上手", "トレイの買い取り額がレベルごとに5%上がる（最大Lv5で+25%）。" },
 			{ "ポケット", "持てる枚数がレベルごとに15%増える。最大Lv5。" },
@@ -87,7 +87,7 @@ namespace jip
 			{ ESkill::SorterSpeed, EBranch::Factory, 2, 2, "Sorting Speed", "The sorter works faster. Max Lv 10.", 10000, ESkill::Sorter, 10, 1.6f },
 			{ ESkill::Bander, EBranch::Factory, 0, 0, "(retired)", "", 0, NoReq, 1, 1.0f },   // 廃止 (Tier 0 = 木に出さない・買えない。セーブの並びを保つため枠だけ残す)
 			{ ESkill::BoxPacker, EBranch::Factory, 3, 1, "Boxing Sorter", "Build a sorter that also packs each banded set into a box and pays it out (x1.8).", 2500000, ESkill::SortBander, 1, 1.0f },
-			{ ESkill::SortBander, EBranch::Factory, 2, 1, "Banding Sorter", "A sorter that also bands. It stacks cards by back, suit and rank and pays out a banded set once 52 are complete (x1.3).", 1000000, ESkill::Sorter, 1, 1.0f },
+			{ ESkill::SortBander, EBranch::Factory, 2, 1, "Banding Sorter", "Bands any 52 loose cards into one set. The worn cards from the pile sell for $7.80 banded instead of $5.20 loose.", 1000000, ESkill::Sorter, 1, 1.0f },
 			// ---- 商売・持ち物 ----
 			{ ESkill::Haggler, EBranch::Trade, 1, 0, "Haggler", "The Discard Tray pays 5% more per level. Max Lv 5.", 4000, NoReq, 5, 1.8f },
 			{ ESkill::Pocket, EBranch::Trade, 1, 1, "Pockets", "Carry 15% more cards per level. Max Lv 5.", 5000, NoReq, 5, 2.2f },
@@ -96,7 +96,7 @@ namespace jip
 			{ ESkill::CardShooter, EBranch::Trade, 3, 1, "Large Card Holder", "Upgrades the holder: carry 10x as many cards (replaces the holder's x4).", 2500000, ESkill::CardHolder, 1, 1.0f },
 			// ---- 本人 ----
 			{ ESkill::Stack4, EBranch::Self, 1, 0, "Hand of 4", "Hold 4 cards in your right hand.", 1000, NoReq, 1, 1.0f },
-			{ ESkill::Stack5, EBranch::Self, 2, 0, "Hand of 5", "Hold 5 cards. Straights and flushes become possible.", 10000, ESkill::Stack4, 1, 1.0f },
+			{ ESkill::Stack5, EBranch::Self, 2, 0, "Hand of 5", "Hold 5 cards. Straights and flushes become possible.", 6000, ESkill::Stack4, 1, 1.0f },
 			{ ESkill::Stack6, EBranch::Self, 3, 0, "Hand of 6", "Hold 6 cards in your right hand.", 20000, ESkill::Stack5, 1, 1.0f },
 			{ ESkill::Stack7, EBranch::Self, 4, 0, "Hand of 7", "Hold 7 cards, like Texas hold'em.", 30000, ESkill::Stack6, 1, 1.0f },
 			{ ESkill::Stamina, EBranch::Self, 1, 1, "Stamina Up", "Sprint 30% longer per level. Max Lv 3.", 3000, NoReq, 3, 3.0f },

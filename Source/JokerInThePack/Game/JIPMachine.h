@@ -39,6 +39,7 @@ public:
 	bool NeedsPower() const { return Kind != jip::EMachine::Generator && Kind != jip::EMachine::Conveyor; }
 	// いま使いたい電力 (動いていなければ 0)
 	virtual float GetLoadKw() const { return 0.f; }
+	virtual int32 GetHeldJokers() const { return 0; }
 	// 発電機だけ: 燃料があるか・燃料から電力量を引く
 	virtual bool IsGenerator() const { return false; }
 	virtual bool HasFuel() const { return false; }
@@ -114,6 +115,7 @@ protected:
 	bool bPowered = false;
 	bool bEnabled = true;
 	float PowerFactor = 0.f;
+	int32 LastPowerLabel = -3;   // -2: OFF、-1: 電力なし、0以上: 供給率 (%)
 
 	UPROPERTY(Transient) TObjectPtr<UStaticMesh> CubeMesh;
 	UPROPERTY(Transient) TObjectPtr<UStaticMesh> CylinderMesh;
@@ -240,8 +242,11 @@ public:
 	void SetLengthCm(float InLengthCm);
 	float GetLengthCm() const { return LengthCm; }
 	int32 NumItems() const { return Items.Num(); }
-	// 装置を動かしたあと、つなぎ先をすぐ調べ直す
-	void ForceRelink() { LinkTimer = 0.f; }
+	// 配置が変わったら、全ベルトの送り先を決めてから入口を調べる
+	void RefreshSink();
+	void RefreshSource();
+	const AJIPMachine* GetSource() const { return Source.Get(); }
+	const AJIPMachine* GetSink() const { return Sink.Get(); }
 
 private:
 	// ベルトの上のカード1枚。S は運ばれた距離 (cm、0 = 手前の端)。先頭 (奥にいるもの) が配列の先頭
@@ -257,12 +262,10 @@ private:
 	TWeakObjectPtr<AJIPMachine> Sink;
 	bool bSinkIsTray = false;
 	int32 LinkVisual = -1;   // 両端の接続部の色 (bit0 = 手前がつながっている / bit1 = 奥がつながっている)
-	float LinkTimer = 0.f;
 	float StripePhase = 0.f;
 	float StripeSpeed = 0.f;
 	bool bInstancesReady = false;
 	bool bItemsChanged = true;
-	void RefreshLinks();
 	void UpdateCardInstances();
 	bool CanTakeAtStart(float NewLen) const;
 
@@ -299,6 +302,7 @@ public:
 	virtual bool Interact(AJIPGameMode* GM, const FVector& PlayerLocation) override;
 	virtual FString GetPrompt(const AJIPGameMode* GM, const FVector& PlayerLocation) const override;
 	virtual FString GetStatus() const override;
+	virtual int32 GetHeldJokers() const override { return Model.StuckJokers(); }
 	virtual bool HasContents() const override { return Model.InputCount() + Model.OutputCount() + Model.StuckJokers() > 0; }
 	virtual void DrainCards(TArray<jip::Card>& Out) override
 	{
@@ -438,6 +442,7 @@ public:
 	virtual bool Interact(AJIPGameMode* GM, const FVector& PlayerLocation) override;
 	virtual FString GetPrompt(const AJIPGameMode* GM, const FVector& PlayerLocation) const override;
 	virtual FString GetStatus() const override;
+	virtual int32 GetHeldJokers() const override { return IsSortBander() ? Model.StuckJokers() : 0; }
 	virtual bool HasContents() const override { return Model.InputCount() + Model.OutputCount() + Model.StuckJokers() + Model.StackTotal() > 0; }
 	virtual void DrainCards(TArray<jip::Card>& Out) override;
 	virtual void PeekCards(TArray<jip::Card>& Out) const override;

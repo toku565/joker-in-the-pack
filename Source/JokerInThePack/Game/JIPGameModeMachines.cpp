@@ -104,6 +104,7 @@ void AJIPGameMode::ClearMachines()
 		if (M) { M->Destroy(); }
 	}
 	Machines.Reset();
+	UpdateMachinePower(0.f);
 	HideBuildGhost();
 	HideRangeRing();
 	RefreshObstacles();
@@ -114,9 +115,14 @@ void AJIPGameMode::RefreshObstacles()
 {
 	if (!Field) { return; }
 	TArray<FJIPObstacle> Obstacles;
-	for (const AJIPMachine* M : Machines)
+	for (AJIPMachine* M : Machines)
 	{
 		if (M) { M->AppendObstacles(Obstacles); }
+		if (AJIPConveyor* Belt = Cast<AJIPConveyor>(M)) { Belt->RefreshSink(); }
+	}
+	for (AJIPMachine* M : Machines)
+	{
+		if (AJIPConveyor* Belt = Cast<AJIPConveyor>(M)) { Belt->RefreshSource(); }
 	}
 	// 納品ボックスの台 (180 x 100)。横から投げ込まれたカードは、勢いよく跳ね返す
 	if (Tray)
@@ -133,11 +139,30 @@ void AJIPGameMode::RefreshObstacles()
 	Field->SetObstacles(Obstacles);
 }
 
+bool AJIPGameMode::GetHeldJokerAlert(int32& OutCount, float& OutMeters) const
+{
+	OutCount = HeldJokerCount;
+	OutMeters = NearestJokerMeters;
+	return OutCount > 0;
+}
+
+void AJIPGameMode::GetPowerSummary(float& OutDemandKW, float& OutSupplyKW) const
+{
+	OutDemandKW = DemandKW;
+	OutSupplyKW = SupplyKW;
+}
+
 // ---- 電力: 燃料のある発電機の範囲にいる装置へ、出力を分ける ----
 void AJIPGameMode::UpdateMachinePower(float DeltaSeconds)
 {
+	DemandKW = 0.f;
+	SupplyKW = 0.f;
+	HeldJokerCount = 0;
+	NearestJokerMeters = 0.f;
 	const int32 N = Machines.Num();
 	if (N == 0) { return; }
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
 	std::vector<jip::PowerNode> Nodes(N);
 	for (int32 I = 0; I < N; ++I)
 	{
@@ -149,6 +174,15 @@ void AJIPGameMode::UpdateMachinePower(float DeltaSeconds)
 		Nd.CapKw = M->GetCapKw();
 		Nd.bHasFuel = M->HasFuel();
 		Nd.LoadKw = M->IsGenerator() ? 0.f : M->GetLoadKw();
+		DemandKW += Nd.LoadKw;
+		if (Nd.bGenerator && Nd.bHasFuel) { SupplyKW += Nd.CapKw; }
+		const int32 Stuck = M->GetHeldJokers();
+		if (Stuck > 0)
+		{
+			const float Meters = Pawn ? static_cast<float>(FVector::Dist2D(Pawn->GetActorLocation(), M->GetActorLocation()) * 0.01) : 0.f;
+			if (HeldJokerCount == 0 || Meters < NearestJokerMeters) { NearestJokerMeters = Meters; }
+			HeldJokerCount += Stuck;
+		}
 	}
 	const jip::PowerResult R = jip::SolvePower(Nodes);
 	for (int32 I = 0; I < N; ++I)
@@ -463,6 +497,7 @@ bool AJIPGameMode::FindConveyorSnap(const FVector& Aim, bool bStart, const FVect
 			// コンベア: 始点なら奥の端の先、終点なら手前の端 (つなぎ目がぴったり重なる)
 			P = bStart ? Cv->GetActorLocation() + Cv->GetActorForwardVector() * Cv->GetLengthCm() : Cv->GetActorLocation();
 			const float D = static_cast<float>(FVector::Dist2D(P, Aim));
+			if (bStart && Cv->GetSink() && Cv->GetSink() != Ignore) { continue; }
 			if (D < Best) { Best = D; OutPoint = FVector(P.X, P.Y, Aim.Z); bFound = true; }
 			continue;
 		}
@@ -471,7 +506,13 @@ bool AJIPGameMode::FindConveyorSnap(const FVector& Aim, bool bStart, const FVect
 		for (const FVector& Pt : Ports)
 		{
 			const float D = static_cast<float>(FVector::Dist2D(Pt, Aim));
-			if (D < Best) { Best = D; OutPoint = FVector(Pt.X, Pt.Y, Aim.Z); bFound = true; }
+			if (D >= Best) { continue; }
+			if (bStart && Machines.ContainsByPredicate([M, Ignore](const TObjectPtr<AJIPMachine>& Other)
+			{
+				const AJIPConveyor* Belt = Cast<AJIPConveyor>(Other.Get());
+				return Belt && Belt != Ignore && Belt->GetSource() == M;
+			})) { continue; }
+			Best = D; OutPoint = FVector(Pt.X, Pt.Y, Aim.Z); bFound = true;
 		}
 	}
 	// 終点: 納品ボックス (台の縁に、始点の側から入る)
@@ -542,11 +583,6 @@ bool AJIPGameMode::TryMoveMachine(AJIPMachine* Machine, const FVector& Location,
 		else { Field->ClearLooseCards(Location, Machine->GetFootprint() + 10.f); }
 	}
 	Machine->SetActorLocationAndRotation(Location, FRotator(0.f, YawDeg, 0.f), false, nullptr, ETeleportType::TeleportPhysics);
-	// コンベアのつなぎ先を、すぐ調べ直す (動かした装置・まわりのコンベアとも)
-	for (AJIPMachine* M : Machines)
-	{
-		if (AJIPConveyor* Belt = Cast<AJIPConveyor>(M)) { Belt->ForceRelink(); }
-	}
 	RefreshObstacles();
 	RequestAutoSave();
 	JIPAudio::Play(this, EJIPSound::UIMove, 0.7f, 1.1f);
@@ -651,7 +687,7 @@ bool AJIPGameMode::ToggleMachineEnabled(AJIPMachine* Machine)
 
 bool AJIPGameMode::ShouldMuteChipTick() const
 {
-	if (!Tray || GetWorld()->GetTimeSeconds() - LastMachineDeliveryTime > 3.0) { return false; }
+	if (!Tray || Elapsed - LastMachineDeliveryTime > 3.0) { return false; }
 	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
 	const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
 	return !Pawn || !Tray->IsInReach(Pawn->GetActorLocation());
@@ -678,6 +714,7 @@ void AJIPGameMode::TickDeliveries(float DeltaSeconds)
 	}
 
 	// 0.6秒ごとにまとめて売る。機械 (コンベア) と手持ち・投げたぶんは、文字の色を変える
+	if (bShowOptions) { return; }   // 設定を開いている間は、落ちてきたカードを受け取るだけで、まだ売らない
 	DeliveryTimer += DeltaSeconds;
 	if (DeliveryTimer < 0.6f || (PendingMachine.empty() && PendingManual.empty())) { return; }
 	DeliveryTimer = 0.f;
@@ -690,7 +727,7 @@ void AJIPGameMode::TickDeliveries(float DeltaSeconds)
 		M.PackedSet = Buffs.PackedSetPrice;
 		const jip::SaleResult S = jip::SellCards(List, PileCfg.NumBacks, M);
 		const int64 Before = ChipsCents;
-		AddIncome(static_cast<int64>(FMath::RoundToDouble(static_cast<double>(S.TotalCents) * Skills.SellPrice())));
+		AddIncome(static_cast<int64>(FMath::RoundToDouble(static_cast<double>(S.TotalCents) * Skills.SellPrice())), bFromMachine);
 		List.clear();
 		const int64 Got = ChipsCents - Before;
 		MissionEvent(EMissionKind::Deliver);
@@ -699,7 +736,7 @@ void AJIPGameMode::TickDeliveries(float DeltaSeconds)
 		NoteCardsSold(S.LooseCards + (S.MixedSets + S.SameBackSets + S.BandedSets + S.Boxes) * 52);
 		if (S.Boxes > 0) { UnlockAchievement(JIPAch::BoxSold); }
 		Tray->PlayPayout(Got);
-		if (bFromMachine) { LastMachineDeliveryTime = GetWorld()->GetTimeSeconds(); }
+		if (bFromMachine) { LastMachineDeliveryTime = Elapsed; }
 		// 音は、納品ボックスの黄色い範囲 (Q で操作できる範囲) の中にいるときだけ。外に出たら無音
 		{
 			const APlayerController* SoundPC = GetWorld()->GetFirstPlayerController();
@@ -1401,6 +1438,7 @@ void AJIPGameMode::TickBuildTest(float DeltaSeconds, APlayerController* PC, AJIP
 		MissionIndex = NumMissions() - 1;
 		MissionProgress = 0;
 		bGuideJokerChecked = false;
+		bGuideRetry = false;
 		GuideJokerTimer = 0.f;
 		BuildTestCam = FVector::ZeroVector;
 	}

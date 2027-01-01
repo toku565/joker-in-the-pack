@@ -125,29 +125,33 @@ private:
 	TArray<int32> OptionsItemsInTab(int32 Tab) const;
 	void OptionsApplied(int32 ItemIndex);
 
-	void Label(const FString& Str, float X, float Y, const FLinearColor& Color, UFont* Font, float Scale = 1.f, int32 Align = 0);
+	void Label(const FString& Str, float X, float Y, const FLinearColor& Color, UFont* Font, float Scale = 1.f, int32 Align = 0, float MaxWidth = 0.f, float MaxHeight = 0.f);
 	void Box(float X, float Y, float W, float H, const FLinearColor& Color);
 	void Frame(float X, float Y, float W, float H, const FLinearColor& Color, float Thickness = 2.f);
 	void DrawCard(const jip::Card& C, float X, float Y, float W, bool bFaceUp = true);
 
 	void DrawStats();
-	void DrawHotbarAndGauges();
+	void DrawHotbarAndGauges(float Slot, float Desired, float HintScale, float MaxPromptWidth);
+	float CenterWidth = 0.f;
+	float NoticeX = 0.f;
+	float NoticeWidth = 0.f;
 	void DrawStack();
-	void DrawBuildInfo();
+	void DrawBuildInfo(float HintScale);
 	void DrawMoveDemolishInfo();
-	float BuildListBottom = 0.f;   // 建設の一覧の下端 (コマンド一覧をその下に出す)
+	float StatsBottom = 0.f;
 	void DrawTrayInfo();
 	void DrawMissionCard();
 	// 文字の大きさの倍率 (ゲーム中の HUD は大きめ。メニュー画面は 1)
 	float TextBoost = 1.f;
-	void DrawCommandHelp();
+	void DrawCommandHelp(float HandScale);
 	void DrawJokerReveal();
 	void DrawHandReveal();
 	// ゲーム中の文字の後ろに、半透明の黒い帯を敷く (背景が明るくても読めるように)
 	bool bLabelBg = false;
 	void DrawLeftHand();
-	void DrawCrosshair();
-	void DrawToasts();
+	void DrawWind();
+	void DrawCrosshair(float HintScale);
+	void DrawToasts(float Desired);
 	void DrawSeer();
 	void DrawCodex();
 	void DrawJokerInspect();

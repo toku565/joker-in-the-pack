@@ -3,12 +3,13 @@
 #include "CoreMinimal.h"
 #include "Cards/JIPCardField.h"
 #include "Core/JIPCoreTypes.h"
+#include "Core/JIPRules.h"
 
 /**
  * オートセーブ (ランの途中経過)。ランキング・設定を入れる JIPProfile とは別のファイル。
  *
- * 入れるもの: 山の掘った跡・地上のカード・チップ・スキル・見つけたジョーカー・手札と所持・装置 (種類・位置・向き・電源)・プレイヤーの位置
- * 入れないもの: 装置の中のカード。再開すると、装置の場所に散らばって出てくる
+ * 入れるもの: 山の掘った跡・地上のカード・チップ・スキル・見つけたジョーカー・手札と所持・売却待ち・装置 (種類・位置・向き・電源・支払額)・プレイヤーの位置
+ * 装置の中のカードは、再開すると装置の場所に散らばって出てくる
  *
  * ファイル: Saved/SaveGames/JIPAutoSave.bin (ヘッダ + zlib 圧縮)。書き込みは別スレッドで行い、ゲームを止めない
  */
@@ -20,6 +21,7 @@ struct FJIPSavedMachine
 	float Yaw = 0.f;
 	float LengthCm = 0.f;                 // コンベアだけ
 	bool bEnabled = true;
+	int64 PaidCents = -1;
 	TArray<jip::Card> Cards;              // 中に入っていたカード (再開すると床に散らばる)
 };
 
@@ -27,8 +29,8 @@ struct FJIPRunSave
 {
 	uint64 Seed = 0;
 	int64 TotalCards = 0;
-	float Elapsed = 0.f;
-	float SpeedRecord = -1.f;
+	double Elapsed = 0.0;
+	double SpeedRecord = -1.0;
 	int64 ChipsCents = 0;
 	TArray<int32> SkillLevels;
 	TArray<int32> Jokers;                 // 見つけた順
@@ -49,18 +51,24 @@ struct FJIPRunSave
 	int32 BeltMax = 0;
 	int32 BestCardsPm = 0;
 	TArray<FJIPSavedMachine> Machines;
+	TArray<jip::Card> PendingMachine;
+	TArray<jip::Card> PendingManual;
+	float DeliveryTimer = 0.f;
 	FJIPFieldSnapshot Field;
 
 	void Write(FArchive& Ar) const;
-	bool Read(FArchive& Ar);
+	bool Read(FArchive& Ar, uint32 Version);
 };
 
 namespace JIPAutoSave
 {
+	enum class EReadIssue : uint8 { None, Corrupt, Unavailable, Unsupported, SetupMismatch };
+
 	// タイトルの「つづきから」に出す概要
 	struct FSummary
 	{
 		bool bValid = false;
+		EReadIssue Issue = EReadIssue::None;
 		float Elapsed = 0.f;
 		int64 ChipsCents = 0;
 		int32 Jokers = 0;
@@ -68,10 +76,11 @@ namespace JIPAutoSave
 	};
 
 	FString Path();
-	FSummary ReadSummary();                              // ヘッダだけ読む (無い・壊れている・版が違うときは bValid = false)
-	bool Read(FJIPRunSave& Out);                         // 全部読む
-	void WriteAsync(const FJIPRunSave& Save, const FSummary& Summary);   // 別スレッドで圧縮して書く
-	void WriteSync(const FJIPRunSave& Save, const FSummary& Summary);    // 書き終わるまで待つ (終了するとき)
+	FSummary ReadSummary(bool bReadOnly = false);
+	bool Read(FJIPRunSave& Out, FSummary& OutSummary, const jip::RunSetup& Requested, bool bReadOnly);
+	void WriteAsync(FJIPRunSave&& Save, const FSummary& Summary, const jip::RunSetup& Requested);
+	bool TakeSavedSummary(FSummary& Out);                // 書き込みに成功した最新の概要
+	bool TakeWriteFailed();                              // 前に聞いてから、書き込みに失敗したか
 	void Delete();
 	void Flush();                                        // 書き込み中のものがあれば待つ
 }

@@ -1,6 +1,9 @@
 #include "Game/JIPCharacter.h"
 
 #include "Camera/CameraComponent.h"
+#include "Camera/CameraTypes.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Cards/JIPCardField.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
@@ -20,6 +23,11 @@
 
 namespace
 {
+	const FVector BlowerMount(38., -24., -28.);
+	const FRotator BlowerAngle(-6., 10., 0.);
+	const FVector VacuumMount(30., -18., -15.);
+	const FRotator VacuumAngle = (FVector(200., 0., 0.) - VacuumMount).Rotation();
+
 	UStaticMeshComponent* MakePart(AActor* Owner, const TCHAR* Name, USceneComponent* Parent, UStaticMesh* Mesh, const FVector& Loc, const FVector& Scale, const FRotator& Rot = FRotator::ZeroRotator)
 	{
 		UStaticMeshComponent* C = Owner->CreateDefaultSubobject<UStaticMeshComponent>(Name);
@@ -76,8 +84,7 @@ AJIPCharacter::AJIPCharacter()
 	// 左手: カードブロワー (スキルツリーで開放。仮の形: 本体 + 前に伸びる筒)
 	BlowerRoot = CreateDefaultSubobject<USceneComponent>(TEXT("BlowerRoot"));
 	BlowerRoot->SetupAttachment(Camera);
-	BlowerRoot->SetRelativeLocation(FVector(38.f, -24.f, -28.f));
-	BlowerRoot->SetRelativeRotation(FRotator(-6.f, 10.f, 0.f));
+	BlowerRoot->SetRelativeLocationAndRotation(BlowerMount, BlowerAngle);
 	BlowerBody = MakePart(this, TEXT("BlowerBody"), BlowerRoot, CubeFinder.Object, FVector(-6.f, -3.f, -2.f), FVector(0.12f, 0.08f, 0.09f));
 	BlowerTube = MakePart(this, TEXT("BlowerTube"), BlowerRoot, CylinderFinder.Object, FVector(24.f, 0.f, 0.f), FVector(0.04f, 0.04f, 0.5f), FRotator(-90.f, 0.f, 0.f));
 	BlowerNozzle = MakePart(this, TEXT("BlowerNozzle"), BlowerRoot, CylinderFinder.Object, FVector(49.f, 0.f, 0.f), FVector(0.055f, 0.055f, 0.05f), FRotator(-90.f, 0.f, 0.f));
@@ -86,12 +93,7 @@ AJIPCharacter::AJIPCharacter()
 	// パイプは画面中央 (クロスヘア) の先 2m ほどを向くように、取り付け位置から角度を決める
 	VacuumRoot = CreateDefaultSubobject<USceneComponent>(TEXT("VacuumRoot"));
 	VacuumRoot->SetupAttachment(Camera);
-	{
-		const FVector Mount(30.f, -18.f, -15.f);
-		const FVector Aim(200.f, 0.f, 0.f);
-		VacuumRoot->SetRelativeLocation(Mount);
-		VacuumRoot->SetRelativeRotation((Aim - Mount).Rotation());
-	}
+	VacuumRoot->SetRelativeLocationAndRotation(VacuumMount, VacuumAngle);
 	// 本体は画面の外 (手元より後ろ) に置き、パイプは画面の端の外から伸びてくるように長くする (途中で切れて見えないように)
 	VacuumBody = MakePart(this, TEXT("VacuumBody"), VacuumRoot, CylinderFinder.Object, FVector(-40.f, -6.f, -8.f), FVector(0.11f, 0.11f, 0.16f), FRotator(-90.f, 0.f, 0.f));
 	VacuumTube = MakePart(this, TEXT("VacuumTube"), VacuumRoot, CylinderFinder.Object, FVector(8.f, 0.f, 0.f), FVector(0.03f, 0.03f, 0.74f), FRotator(-90.f, 0.f, 0.f));
@@ -127,6 +129,8 @@ void AJIPCharacter::BeginPlay()
 	Super::BeginPlay();
 	HandCards->SetNumCustomDataFloats(4);
 	SetupBatMaterials();
+	bDisableToolMotion = FParse::Param(FCommandLine::Get(), TEXT("JIPAutoTest")) && !FParse::Param(FCommandLine::Get(), TEXT("JIPToolShots"));
+	PreviousView = GetControlRotation();
 	SelectHotbar(0);
 }
 
@@ -189,7 +193,7 @@ FVector AJIPCharacter::GetViewRight() const
 
 bool AJIPCharacter::IsDigging() const
 {
-	return GetWorld() && GetWorld()->GetTimeSeconds() - LastDigTime < 0.15;
+	return (HotbarSlot == SlotBlower || HotbarSlot == SlotVacuum) && GetWorld() && GetWorld()->GetTimeSeconds() - LastDigTime < 0.15;
 }
 
 FString AJIPCharacter::GetHotbarName(int32 Slot) const
@@ -263,6 +267,7 @@ void AJIPCharacter::Tick(float DeltaSeconds)
 	UpdateBuildPreview();
 	UpdateRangeRing();
 	UpdateBat(DeltaSeconds);
+	UpdateToolMotion(DeltaSeconds);
 	UpdateHands();
 
 	// 走っているときだけ足元のカードを蹴散らす (歩きでは散らさない)
@@ -432,10 +437,10 @@ void AJIPCharacter::Blow(float DeltaSeconds)
 		Field->DigAt(Hit, GetViewDirection(), DeltaSeconds, Speed, GM->GetSkills().BlowerRadius() * GM->GetBuffs().ToolRange, true);
 		GetGM()->MissionEvent(EMissionKind::UseBlower, 0, FMath::RoundToInt(DeltaSeconds * 1000.f));   // ミッション: 吹き飛ばした時間 (ミリ秒)
 		// ブロアーは風の音だけ鳴らす (カードがガサッと飛ぶ音は鳴らさない)
-		LastDigTime = GetWorld()->GetTimeSeconds();
 	}
 	// 風の音 (当たる所が無くても鳴る。短い音を重ねて途切れなく)
 	const double Now = GetWorld()->GetTimeSeconds();
+	LastDigTime = Now;
 	if (Now - LastBlowSoundTime > 0.2)
 	{
 		LastBlowSoundTime = Now;
@@ -469,11 +474,13 @@ void AJIPCharacter::Vacuum(float DeltaSeconds)
 	FVector Hit;
 	const bool bHit = Field->TraceSurface(GetViewLocation(), Dir, Reach, Hit);
 	if (!bHit) { Hit = GetViewLocation() + Dir * Reach; }
-	const FVector Nozzle = VacuumNozzle->GetComponentLocation() + Dir * 4.f;
+	// 吸引の終点は見た目の揺れを除いた位置
+	const FVector Tip = VacuumMount + VacuumAngle.RotateVector(VacuumNozzle->GetRelativeLocation());
+	const FVector Nozzle = (bDisableToolMotion ? VacuumNozzle->GetComponentLocation() : Camera->GetComponentTransform().TransformPosition(Tip)) + Dir * 4.f;
 	TArray<jip::Card> Sucked;
 	Field->VacuumAt(Hit, Nozzle, DeltaSeconds, VacuumRate * GM->GetSkills().VacuumRateMul(), VacuumRadius * GM->GetSkills().VacuumRadiusMul() * GM->GetBuffs().ToolRange, Room, Sucked);
 	if (Sucked.Num() > 0) { GM->AddVacuumedCards(Sucked); }
-	if (bHit) { LastDigTime = Now; }
+	LastDigTime = Now;
 
 	// モーターの音 (短い音を重ねて途切れなく)
 	if (Now - LastVacuumSoundTime > 0.2)
@@ -534,7 +541,7 @@ void AJIPCharacter::SelectHotbar(int32 Slot)
 	Slot = FMath::Clamp(Slot, 0, HotbarSlots - 1);
 	if (!IsHotbarSlotAvailable(Slot)) { return; } // まだ開放していない道具
 	if (Slot == SlotBuild && HotbarSlot == SlotBuild) { CycleBuildChoice(); return; } // 建設中にもう一度 5 を押すと、置く装置が切り替わる
-	if (Slot != HotbarSlot) { EndConveyorChain(false); CancelMove(false); }
+	if (Slot != HotbarSlot) { LastDigTime = -10.0; EndConveyorChain(false); CancelMove(false); }
 	HotbarSlot = Slot;
 	if (AJIPGameMode* GM = GetGM()) { GM->ClearNewToolSlot(Slot); }   // 新しく使えるようになった道具を持ったら、ホットバーの光を消す
 	UpdateLeftHandVisibility();
@@ -548,14 +555,83 @@ bool AJIPCharacter::IsBatActive() const
 	return GM && GM->GetBuffs().BatAlways && GM->GetSkills().Has(jip::ESkill::BatPlush) && HotbarSlot != SlotBuild;
 }
 
+// 視線を変えず、描画するカメラだけをわずかに傾ける
+void AJIPCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
+{
+	Super::CalcCamera(DeltaTime, OutResult);
+	OutResult.Rotation.Roll += BlowRoll;
+}
+
+void AJIPCharacter::UpdateToolMotion(float DeltaSeconds)
+{
+	const AJIPGameMode* GM = GetGM();
+	const bool bPlaying = GM && GM->GetPhase() == EJIPPhase::Playing;
+	const bool bBlowing = bPlaying && HotbarSlot == SlotBlower && IsDigging();
+	const float T = static_cast<float>(GetWorld()->GetTimeSeconds());
+	const FRotator View = GetControlRotation();
+	const FRotator Turn = (View - PreviousView).GetNormalized();
+	PreviousView = View;
+	BlowRoll = 0.f;
+	if (!bDisableToolMotion)
+	{
+		const FVector Walk = View.UnrotateVector(GetVelocity()) * -0.002;
+		const double Rate = 0.008 / FMath::Max(0.001f, DeltaSeconds);
+		const FVector Target = (Walk - FVector(0., Turn.Yaw, Turn.Pitch) * Rate).GetClampedToMaxSize(2.);
+		ToolLag = bPlaying ? FMath::VInterpTo(ToolLag, Target, DeltaSeconds, 11.f) : FVector::ZeroVector;
+		const FRotator Tilt(ToolLag.Z, ToolLag.Y, 0.);
+		FVector Kick = FVector::ZeroVector;
+		if (bBlowing)
+		{
+			const float Strength = FMath::Min(0.15f, 0.05f + 0.018f * GM->GetSkills().BlowerLevel());
+			BlowRoll = Strength * FMath::Sin(T * 49.f);
+			Kick = FVector(-1.2 + 0.16 * FMath::Sin(T * 94.f), 0.10 * FMath::Sin(T * 78.f), 0.12 * FMath::Cos(T * 89.f));
+		}
+		BlowerRoot->SetRelativeLocationAndRotation(BlowerMount + ToolLag + Kick, BlowerAngle + Tilt);
+		VacuumRoot->SetRelativeLocationAndRotation(VacuumMount + ToolLag, VacuumAngle + Tilt);
+		// 探知を済ませてから、ぬいぐるみの表示だけをずらす
+		if (LeftHand->IsVisible())
+		{
+			LeftHand->SetRelativeLocationAndRotation(LeftHand->GetRelativeLocation() + ToolLag, FRotator(0., 160., 0.) + Tilt);
+		}
+	}
+}
+
+void AJIPCharacter::GetWindStreaks(TArray<FWindStreak>& Out) const
+{
+	Out.Reset();
+	const AJIPGameMode* GM = GetGM();
+	if (!GM || GM->GetPhase() != EJIPPhase::Playing || HotbarSlot != SlotBlower || !IsDigging()) { return; }
+	const FTransform Nozzle = BlowerRoot->GetComponentTransform();
+	const FVector Tip = Nozzle.TransformPosition(FVector(52., 0., 0.));
+	// 照準の少し先 (約2m) へ向かって、広がりながら流れて消える
+	const FVector Aim = GetViewLocation() + GetViewDirection() * 200.;
+	const FVector Dir = (Aim - Tip).GetSafeNormal();
+	FVector Side, Up;
+	Dir.FindBestAxisVectors(Side, Up);
+	const float T = static_cast<float>(GetWorld()->GetTimeSeconds());
+	constexpr int32 Num = 14;
+	for (int32 I = 0; I < Num; ++I)
+	{
+		const float U = FMath::Frac(T * 2.6f + 0.382f * I);
+		const float Angle = I * 2.4f;   // 間があかないように散らす
+		const FVector Ray = Dir + (Side * FMath::Cos(Angle) + Up * FMath::Sin(Angle)) * (0.03f + 0.012f * I);
+		const float D = 6.f + 130.f * U;
+		Out.Add({ Tip + Ray * D, Tip + Ray * (D + 20.f + 40.f * U), FMath::Sin(PI * U) });
+	}
+}
+
 void AJIPCharacter::UpdateLeftHandVisibility()
 {
 	const bool bBatActive = IsBatActive();
 	LeftHand->SetVisibility(bBatActive, true);
 	// ほかの道具と一緒に持つときは、少し上・左にずらして、重ならないようにする
 	const bool bCompanion = bBatActive && HotbarSlot != SlotBat;
-	LeftHand->SetRelativeLocation(bCompanion ? FVector(44.f, -37.f, -9.f) : FVector(42.f, -24.f, -21.f));
-	BlowerRoot->SetVisibility(HotbarSlot == SlotBlower, true);
+	LeftHand->SetRelativeLocationAndRotation(bCompanion ? FVector(44.f, -37.f, -9.f) : FVector(42.f, -24.f, -21.f), FRotator(0., 160., 0.));
+	const bool bShowBlower = HotbarSlot == SlotBlower;
+	BlowerRoot->SetVisibility(bShowBlower);
+	BlowerBody->SetVisibility(bShowBlower);
+	BlowerTube->SetVisibility(bShowBlower);
+	BlowerNozzle->SetVisibility(bShowBlower);
 	VacuumRoot->SetVisibility(HotbarSlot == SlotVacuum, true);
 }
 
@@ -672,8 +748,14 @@ void AJIPCharacter::ToggleConveyorSnap()
 }
 
 // 照準の線に一番近い装置 (装置の上を通る線は床には当たらず奥の床に当たるので、中心との距離で選ぶ)。建設中でなくても調べる
+AJIPMachine* AJIPCharacter::GetInspectedMachine() const
+{
+	return AimedMachine && GetWorld()->GetTimeSeconds() - AimStartTime >= 0.15 ? AimedMachine.Get() : nullptr;
+}
+
 void AJIPCharacter::UpdateAimedMachine()
 {
+	const AJIPMachine* PreviousMachine = AimedMachine;
 	AimedMachine = nullptr;
 	bAimedTray = false;
 	const AJIPGameMode* GM = GetGM();
@@ -695,7 +777,8 @@ void AJIPCharacter::UpdateAimedMachine()
 		const float Limit = bBelt ? 60.f : FMath::Min(M->GetFootprint(), 90.f);
 		if (Off < Limit && Off < BestD) { BestD = Off; AimedMachine = M; }
 	}
-	if (AimedMachine)
+	if (PreviousMachine != AimedMachine.Get()) { AimStartTime = GetWorld()->GetTimeSeconds(); }
+	if (GetInspectedMachine() && !IsDigging())
 	{
 		GetGM()->ShowHint(4, TEXT("Aimed at a machine: G toggles power, V removes it, Q takes out what is inside."), TEXT("装置に照準を向けているとき: G で電源の ON/OFF、V で撤去、Q で中身を取り出す。"));
 	}

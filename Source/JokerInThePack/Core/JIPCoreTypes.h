@@ -33,6 +33,7 @@ namespace jip
 		uint8_t Condition = 0; // ECondition
 		uint8_t JokerId = 0;   // Joker: 1..20 / FakeJoker: 1..3
 		uint8_t FaceUp = 0;    // 1 = 表向き
+		uint8_t HandPaid = 0;  // 役の報酬を受け取った
 
 		bool IsRegular() const { return Kind == static_cast<uint8_t>(ECardKind::Regular); }
 		bool IsJoker() const { return Kind == static_cast<uint8_t>(ECardKind::Joker); }

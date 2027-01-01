@@ -1,10 +1,12 @@
 #include "Game/JIPSaveGame.h"
 
 #include "Kismet/GameplayStatics.h"
+#include "Misc/CommandLine.h"
 
 UJIPSaveGame* UJIPSaveGame::LoadOrCreate()
 {
-	if (UGameplayStatics::DoesSaveGameExist(SlotName(), 0))
+	const bool bSaveTest = FParse::Param(FCommandLine::Get(), TEXT("JIPAutoTest")) && FParse::Param(FCommandLine::Get(), TEXT("JIPSaveTest"));
+	if (!bSaveTest && UGameplayStatics::DoesSaveGameExist(SlotName(), 0))
 	{
 		if (UJIPSaveGame* Loaded = Cast<UJIPSaveGame>(UGameplayStatics::LoadGameFromSlot(SlotName(), 0)))
 		{
@@ -22,5 +24,6 @@ UJIPSaveGame* UJIPSaveGame::LoadOrCreate()
 
 void UJIPSaveGame::Save()
 {
+	if (FParse::Param(FCommandLine::Get(), TEXT("JIPAutoTest"))) { return; }
 	UGameplayStatics::SaveGameToSlot(this, SlotName(), 0);
 }

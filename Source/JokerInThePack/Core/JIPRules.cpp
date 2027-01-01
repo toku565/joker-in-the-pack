@@ -243,12 +243,16 @@ namespace jip
 		if (HR.Hand != EHand::None)
 		{
 			Out.Hand = HR.Hand;
-			Out.BonusCents = static_cast<int64_t>(std::llround(static_cast<double>(HandBonusCents(HR.Hand)) * BonusMultiplier));
+			// 使用済みだけの役も、カードは同じように所持へ移す
+			if (std::any_of(HR.Used.begin(), HR.Used.end(), [this](int I) { return !Items[I].HandPaid; }))
+			{
+				Out.BonusCents = static_cast<int64_t>(std::llround(static_cast<double>(HandBonusCents(HR.Hand)) * BonusMultiplier));
+			}
 			std::vector<int> Used = HR.Used;
 			std::sort(Used.begin(), Used.end(), std::greater<int>());
 			// 古い順を保って所持へ
 			std::vector<int> Asc(Used.rbegin(), Used.rend());
-			for (int I : Asc) { Out.ToHeld.push_back(Items[I]); }
+			for (int I : Asc) { Items[I].HandPaid = 1; Out.ToHeld.push_back(Items[I]); }
 			for (int I : Used) { Items.erase(Items.begin() + I); }
 		}
 		else

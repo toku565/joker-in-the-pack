@@ -27,6 +27,7 @@ public:
 	AJIPCharacter();
 
 	virtual void BeginPlay() override;
+	virtual void CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult) override;
 	virtual void Tick(float DeltaSeconds) override;
 	virtual void OnStartCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
 	virtual void OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
@@ -83,6 +84,10 @@ public:
 	bool IsExhausted() const { return bExhausted; }
 	int32 GetAimedCard() const { return AimedCard; }
 	bool IsDigging() const;
+	// ブロアーの風の筋 (HUD が線で描く)。始まり・終わり (世界の位置) と濃さ
+	struct FWindStreak { FVector Tail; FVector Head; float Alpha; };
+	void GetWindStreaks(TArray<FWindStreak>& Out) const;
+	AJIPMachine* GetInspectedMachine() const;
 	float GetBatSignal01() const { return BatSignal; }
 	FVector GetViewLocation() const;
 	FVector GetViewDirection() const;
@@ -179,6 +184,12 @@ private:
 	int32 HotbarSlot = 0;
 	int32 AimedCard = INDEX_NONE;
 	double LastDigTime = -10.0;
+	double AimStartTime = 0.0;
+	bool bDisableToolMotion = false;
+	FRotator PreviousView = FRotator::ZeroRotator;
+	FVector ToolLag = FVector::ZeroVector;
+	float BlowRoll = 0.f;
+	void UpdateToolMotion(float DeltaSeconds);
 	float BatSignal = 0.f;
 	float BatPhase = 0.f;
 	FQuat EarQuat = FQuat::Identity;   // コウモリの耳の向き (耳スキルのとき、いちばん近いジョーカーを向く)

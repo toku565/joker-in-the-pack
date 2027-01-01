@@ -407,6 +407,7 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 	UPROPERTY(VisibleAnywhere)
 	TObjectPtr<USceneComponent> Root;
@@ -454,7 +455,7 @@ private:
 	float LastSimMs = 0.f;
 	float LastSyncMs = 0.f;
 
-	// ---- 近傍探索用の2Dグリッド (毎ステップ作り直す) ----
+	// ---- 近傍探索用の2Dグリッド ----
 	float GridCell = 8.f;
 	int32 GridX = 0;
 	int32 GridY = 0;
@@ -496,6 +497,12 @@ public:
 	int32 GridValidate() const;
 private:
 	int32 GridIndexOf(const FVector3f& P) const;
+	bool bGridPendingMoves = false;
+	bool bGridCheck = false;
+	mutable int64 GridCheckCount = 0;
+	mutable int64 GridMismatchCount = 0;
+	template <typename VisitType>
+	void VisitGridCards(const TCHAR* Operation, const FVector3f& A, const FVector3f& B, float Radius, VisitType Visit) const;
 	void SimStep(float H);
 	void SyncInstances();
 	void UpdatePileMesh(bool bForceAll);
@@ -506,6 +513,8 @@ private:
 	// インスタンスは使い回す (追加・削除をすると描画データが作り直され、前フレームの位置が消えて残像が出るため)
 	int32 InstanceCapacity = 0;
 	// 表面のカードの補充
+	struct FAbsorbCandidate { int32 Index; int32 Cell; float PileZ; };
+	TArray<FAbsorbCandidate> AbsorbCandidates;
 	TArray<int32> CellCardCount;
 	TArray<float> CellDigTime;
 	float ShellTimer = 0.f;
@@ -529,7 +538,7 @@ private:
 	void UpdateFocus();
 	bool InDepthZone(float X, float Y) const;
 	// 下に足したカード (表面より低い層で眠っている)。周りを起こすときも動かさない
-	bool IsReserveCard(const FJIPLiveCard& C) const;
+	bool IsReserveCard(const FJIPLiveCard& C, float PileZ) const;
 	TArray<uint8> CellBusy;   // そのセルの上でカードが動いている
 	static constexpr float NoCover = -1.0e9f;
 	float LastShellMs = 0.f;
@@ -620,6 +629,9 @@ private:
 	void UpdateAvalanche();
 	TArray<uint8> LoweredFlags;
 	TArray<int32> PrevSynced;
+	TArray<int32> SyncIndices;
+	TArray<FTransform> SyncCurrent;
+	TArray<FTransform> SyncPrevious;
 	TArray<uint32> SyncStamp;
 	uint32 SyncFrame = 0;
 	void EnsureInstanceCapacity(int32 Needed);

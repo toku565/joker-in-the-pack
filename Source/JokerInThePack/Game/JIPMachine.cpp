@@ -85,25 +85,18 @@ void AJIPMachine::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	if (!NeedsPower()) { return; }
-	// OFF のとき
-	if (!bEnabled)
-	{
-		PowerLabel->SetVisibility(true);
-		PowerLabel->SetText(FText::FromString(TEXT("OFF")));
-		PowerLabel->SetTextRenderColor(FColor(170, 170, 175));
-		if (const APlayerController* PC = GetWorld()->GetFirstPlayerController())
-		{
-			if (const APawn* Pawn = PC->GetPawn()) { PowerLabel->SetWorldRotation(FRotator(0.f, (Pawn->GetActorLocation() - GetActorLocation()).Rotation().Yaw, 0.f)); }
-		}
-		return;
-	}
-	// 電力が足りないとき・足りないときは、装置の上に文字で知らせる (ふつうに動いているときは出さない)
-	const bool bNone = !bPowered;
 	const bool bLow = bPowered && GetLoadKw() > 0.01f && PowerFactor < 0.99f;
-	PowerLabel->SetVisibility(bNone || bLow);
-	if (!bNone && !bLow) { return; }
-	PowerLabel->SetText(FText::FromString(bNone ? FString(TEXT("NO POWER")) : FString::Printf(TEXT("LOW POWER %d%%"), FMath::RoundToInt(PowerFactor * 100.f))));
-	PowerLabel->SetTextRenderColor(bNone ? FColor(255, 70, 50) : FColor(255, 190, 40));
+	const bool bVisible = !bEnabled || !bPowered || bLow;
+	PowerLabel->SetVisibility(bVisible);
+	if (!bVisible) { return; }
+	const int32 LabelCode = !bEnabled ? -2 : (!bPowered ? -1 : FMath::RoundToInt(PowerFactor * 100.f));
+	if (LastPowerLabel != LabelCode)
+	{
+		LastPowerLabel = LabelCode;
+		const FString LabelText = !bEnabled ? FString(TEXT("OFF")) : (!bPowered ? FString(TEXT("NO POWER")) : FString::Printf(TEXT("LOW POWER %d%%"), LabelCode));
+		PowerLabel->SetText(FText::FromString(LabelText));
+		PowerLabel->SetTextRenderColor(!bEnabled ? FColor(170, 170, 175) : (!bPowered ? FColor(255, 70, 50) : FColor(255, 190, 40)));
+	}
 	if (const APlayerController* PC = GetWorld()->GetFirstPlayerController())
 	{
 		if (const APawn* Pawn = PC->GetPawn())
@@ -714,28 +707,18 @@ bool AJIPConveyor::AcceptInput(const jip::Card& C)
 	return true;
 }
 
-void AJIPConveyor::RefreshLinks()
+void AJIPConveyor::RefreshSink()
 {
-	Source.Reset();
 	Sink.Reset();
 	bSinkIsTray = false;
 	const AJIPGameMode* GM = GetGM();
 	if (!GM) { return; }
-	const FVector SP = GetStartPort();
 	const FVector EP = GetEndPort();
-	float BestS = jip::ConnectorLinkCm, BestE = jip::ConnectorLinkCm;
+	float BestE = jip::ConnectorLinkCm;
 	TArray<FVector> Ports;
 	for (AJIPMachine* M : GM->GetMachines())
 	{
 		if (!M || M == this) { continue; }
-		// こちらの手前の端の接続部が、相手の出口の接続部に重なっていれば、そこから受け取る
-		Ports.Reset();
-		M->GetOutputPorts(Ports);
-		for (const FVector& P : Ports)
-		{
-			const float D = static_cast<float>(FVector::Dist(P, SP));
-			if (D < BestS) { BestS = D; Source = M; }
-		}
 		// こちらの奥の端の接続部が、相手の入口の接続部に重なっていれば、そこへ送る
 		Ports.Reset();
 		M->GetInputPorts(Ports);
@@ -749,6 +732,29 @@ void AJIPConveyor::RefreshLinks()
 	if (!Sink.IsValid() && GM->GetTray())
 	{
 		bSinkIsTray = FVector::Dist2D(GM->GetTray()->GetDeliveryPoint(), EP) < 160.f;
+	}
+}
+
+void AJIPConveyor::RefreshSource()
+{
+	Source.Reset();
+	const AJIPGameMode* GM = GetGM();
+	if (!GM) { return; }
+	const FVector SP = GetStartPort();
+	float BestS = jip::ConnectorLinkCm;
+	TArray<FVector> Ports;
+	for (AJIPMachine* M : GM->GetMachines())
+	{
+		if (!M || M == this) { continue; }
+		const AJIPConveyor* Upstream = Cast<AJIPConveyor>(M);
+		if (Upstream && Upstream->GetSink() != this) { continue; }
+		Ports.Reset();
+		M->GetOutputPorts(Ports);
+		for (const FVector& P : Ports)
+		{
+			const float D = static_cast<float>(FVector::Dist(P, SP));
+			if (D < BestS) { BestS = D; Source = M; }
+		}
 	}
 	// 両端の接続部の色: つながっていれば緑、つながっていなければ赤 (つないだつもりで離れているのに気づける)
 	const int32 Vis = (Source.IsValid() ? 1 : 0) | ((Sink.IsValid() || bSinkIsTray) ? 2 : 0);
@@ -776,9 +782,6 @@ void AJIPConveyor::Tick(float DeltaSeconds)
 
 	if (bPlaying)
 	{
-		LinkTimer -= DeltaSeconds;
-		if (LinkTimer <= 0.f) { LinkTimer = 0.5f; RefreshLinks(); }
-
 		// ベルトの上のカードを進める (前のカードに詰まる)
 		for (int32 I = 0; I < Items.Num(); ++I)
 		{

@@ -11,6 +11,7 @@
 #include "Game/JIPInput.h"
 #include "Game/JIPSaveGame.h"
 #include "InputCoreTypes.h"
+#include "Misc/CommandLine.h"
 
 AJIPPlayerController::AJIPPlayerController()
 {
@@ -70,11 +71,20 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	if (!GM || !Ch) { return; }
 
 	if (WasInputKeyJustPressed(EKeys::F3)) { bShowDebug = !bShowDebug; }
-	if (WasInputKeyJustPressed(EKeys::F5)) { GM->RestartRun(); return; }
+	AJIPHUD* CapHud = Cast<AJIPHUD>(GetHUD());
+	const bool bCapturing = CapHud && CapHud->IsCapturingKey();
 #if JIP_DEBUG_TOOLS
-	if (WasInputKeyJustPressed(EKeys::F10) && GM->GetPhase() == EJIPPhase::Playing) { GM->SpawnTestJoker(); }   // テスト用: ジョーカーを目の前に出す
+	if (!bCapturing && !GM->IsOptionsOpen())
+	{
+		if (WasInputKeyJustPressed(EKeys::F10) && GM->GetPhase() == EJIPPhase::Playing) { GM->SpawnTestJoker(); }
+		if ((GM->GetPhase() == EJIPPhase::Playing || GM->GetPhase() == EJIPPhase::Benchmark)
+			&& (FParse::Param(FCommandLine::Get(), TEXT("JIPDev")) || FParse::Param(FCommandLine::Get(), TEXT("JIPAutoTest"))))
+		{
+			if (WasInputKeyJustPressed(EKeys::F5)) { GM->RestartRun(); return; }
+			if (WasInputKeyJustPressed(EKeys::B)) { GM->ToggleBenchmark(); return; }
+		}
+	}
 #endif
-	if (WasInputKeyJustPressed(EKeys::B)) { GM->ToggleBenchmark(); }
 
 	const EJIPPhase Phase = GM->GetPhase();
 	const FJIPOptions& Opt = GM->GetOptions();
@@ -113,12 +123,11 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 	auto NavOk = [&]() { return JustAny({ EKeys::Enter, EKeys::SpaceBar, EKeys::Gamepad_FaceButton_Bottom }); };
 	auto NavBack = [&]() { return JustAny({ EKeys::Escape, EKeys::Gamepad_FaceButton_Right }); };
 	// ---- オプション画面 (T) ----
-	AJIPHUD* CapHud = Cast<AJIPHUD>(GetHUD());
-	const bool bCapturing = CapHud && CapHud->IsCapturingKey();
 	if (!bCapturing && (Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused) && WasInputKeyJustPressed(Key(EJIPAction::Options)))
 	{
 		GM->ToggleOptions();
 		JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f, GM->IsOptionsOpen() ? 1.f : 0.85f);
+		if (!GM->IsOptionsOpen()) { SetTreeOpen(Phase == EJIPPhase::Paused); return; }
 	}
 	if ((Phase == EJIPPhase::Playing || Phase == EJIPPhase::Paused || Phase == EJIPPhase::Title) && GM->IsOptionsOpen())
 	{
@@ -127,7 +136,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 		if (bCapturing)
 		{
 			// キー割り当て: 次に押したキーを割り当てる (Esc でやめる。マウスのボタン・ゲームパッドは割り当てない)
-			if (WasInputKeyJustPressed(EKeys::Escape)) { Hud->OptionsCancelCapture(); }
+			if (NavBack()) { Hud->OptionsCancelCapture(); }
 			else
 			{
 				TArray<FKey> All;
@@ -141,7 +150,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 			SetTreeOpen(true);
 			return;
 		}
-		if (WasInputKeyJustPressed(EKeys::Escape))
+		if (NavBack())
 		{
 			GM->ToggleOptions();
 			JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f, 0.85f);
@@ -227,7 +236,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 			GM->ToggleTree();
 			JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f, 0.85f);
 		}
-		else if (Just(EJIPAction::Codex))
+		else if (WasInputKeyJustPressed(Key(EJIPAction::Codex)))
 		{
 			GM->ToggleCodex();
 			JIPAudio::Play(this, EJIPSound::UIOpen, 0.6f);
@@ -241,7 +250,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 #if JIP_DEBUG_TOOLS
 			if (WasInputKeyJustPressed(EKeys::F9)) { GM->GrantTestChips(); }
 #endif
-			if (WasInputKeyJustPressed(EKeys::SpaceBar) || WasInputKeyJustPressed(EKeys::Enter))
+			if (NavOk())
 			{
 				GM->TryBuySkill(static_cast<jip::ESkill>(Hud->GetTreeSelection()));
 			}
@@ -271,7 +280,7 @@ void AJIPPlayerController::PlayerTick(float DeltaTime)
 		return;
 	}
 	// ---- 一時停止 (P / Esc) とメニュー ----
-	if (Phase == EJIPPhase::Playing && (Just(EJIPAction::Pause) || NavBack()))
+	if (Phase == EJIPPhase::Playing && (Just(EJIPAction::Pause) || WasInputKeyJustPressed(EKeys::Escape)))
 	{
 		GM->TogglePause();
 		return;

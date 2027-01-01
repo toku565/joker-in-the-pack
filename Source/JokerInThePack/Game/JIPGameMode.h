@@ -25,6 +25,7 @@ class AJIPMachine;
 class AJIPSorter;
 class APlayerStart;
 class UJIPSaveGame;
+class UGameViewportClient;
 
 // ランキング・実績用の、そのランの記録
 struct FJIPRunStats
@@ -107,6 +108,7 @@ public:
 	virtual void InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage) override;
 	virtual AActor* ChoosePlayerStart_Implementation(AController* Player) override;
 	virtual void StartPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Tick(float DeltaSeconds) override;
 
 	// ---- プレイヤーの操作 ----
@@ -161,8 +163,8 @@ public:
 	FRotator GetStartRotation() const { return StartRotation; }
 	void RestartRun();
 	void ResumeAfterResults();     // リザルトから、プレイに戻る (山が空のときは、もう一度リザルトに入らない)
-	void ToggleCodex() { bShowCodex = !bShowCodex; if (bShowCodex) { bShowTree = false; bShowOptions = false; } }
-	void ToggleTree() { bShowTree = !bShowTree; if (bShowTree) { bShowCodex = false; bShowOptions = false; } }
+	void ToggleCodex() { bShowCodex = !bShowCodex; if (bShowCodex) { bShowTree = false; if (bShowOptions) { ToggleOptions(); } } }
+	void ToggleTree() { bShowTree = !bShowTree; if (bShowTree) { bShowCodex = false; if (bShowOptions) { ToggleOptions(); } } }
 	// オプション画面 (T)。開いている間はラン時間が止まる。閉じるときに保存する
 	void ToggleOptions();
 	bool IsOptionsOpen() const { return bShowOptions; }
@@ -263,9 +265,12 @@ public:
 	int32 GetHeldCapacity() const;
 	const jip::BuffState& GetBuffs() const { return Buffs; }
 	int64 GetChipsCents() const { return ChipsCents; }
-	float GetElapsedSeconds() const { return Elapsed; }
-	float GetSpeedRecordSeconds() const { return SpeedRecord; }
+	float GetElapsedSeconds() const { return static_cast<float>(Elapsed); }
+	float GetSpeedRecordSeconds() const { return static_cast<float>(SpeedRecord); }
 	int64 GetCentsPerMinute() const;
+	double GetAutoCentsPerMinute() const;
+	bool GetHeldJokerAlert(int32& OutCount, float& OutMeters) const;
+	void GetPowerSummary(float& OutDemandKW, float& OutSupplyKW) const;
 	const TArray<int32>& GetFoundJokers() const { return FoundJokers; }
 	int32 GetJokersTotal() const;
 	const TArray<FJIPToast>& GetToasts() const { return Toasts; }
@@ -306,9 +311,15 @@ private:
 	jip::BuffState Buffs;
 	TArray<int32> FoundJokers;
 	int64 ChipsCents = 0;
-	float Elapsed = 0.f;
-	float SpeedRecord = -1.f;
-	TArray<TPair<float, int64>> Earnings; // (時刻, 収入) 毎分の稼ぎの計算用
+	double Elapsed = 0.0;
+	double SpeedRecord = -1.0;
+	struct FEarning { double Time; int64 Cents; bool bMachine; };
+	TArray<FEarning> Earnings;
+	int64 AutoCentsLastMinute = 0;
+	float DemandKW = 0.f;
+	float SupplyKW = 0.f;
+	int32 HeldJokerCount = 0;
+	float NearestJokerMeters = 0.f;
 	TArray<FJIPToast> Toasts;
 	bool bShowCodex = false;
 	bool bShowTree = false;
@@ -328,6 +339,8 @@ private:
 	// 最後のミッション (ジョーカーを見つけよう) では、決まったジョーカーを1枚、山の表面に出す
 	bool bGuideJokerChecked = false;
 	float GuideJokerTimer = 0.f;
+	bool bGuideRetry = false;
+	FVector GuideAttemptFrom = FVector::ZeroVector;
 	FVector GuideJokerPos = FVector::ZeroVector;
 	// 自動テスト (-JIPAutoTest -JIPBuildTest): 建設・コンベア・撤去・役の表示・新しい道具・ツリー・確定ジョーカーを順に試して撮影する
 	float BuildTestTime = 0.f;
@@ -360,7 +373,7 @@ private:
 	float DeliveryTimer = 0.f;
 	bool bPileEmptyAcknowledged = false;   // 山が空になったあと、リザルトから戻ってきた
 	bool bDevCardsFromCommandLine = false;   // -JIPDev -Cards=N のとき、タイトルで選んだ山の大きさより優先する
-	double LastMachineDeliveryTime = -100.0;   // コンベアなど機械からの納品があった時刻 (世界の時間)
+	double LastMachineDeliveryTime = -100.0;   // コンベアなど機械からの納品があったラン時刻
 	TWeakObjectPtr<class UAudioComponent> DeliverySound;   // 納品の音 (納品ボックスの範囲を出たら止める)
 	float SeerTime = 0.f;
 	bool bBenchmarkUsed = false;
@@ -397,7 +410,7 @@ private:
 	int32 MissionIndex = 0;
 	int32 MissionProgress = 0;
 	FJIPRunStats Stats;
-	TArray<TPair<float, int32>> CardEvents;   // (時刻, 納品枚数)。毎分の枚数用
+	TArray<TPair<double, int32>> CardEvents;   // (時刻, 納品枚数)。毎分の枚数用
 	float StatsTimer = 0.f;
 	double LastRankUpload = -1000.0;
 	int32 BlowerMs = 0;
@@ -423,7 +436,11 @@ private:
 	float AutoSaveFlash = 0.f;
 	bool bLoadPending = false;
 	bool bLoadedRun = false;
-	bool bLoadFailed = false;
+	void ShowLoadFailure();
+	void SaveBeforeExit();
+	bool bExitSaveStarted = false;
+	TWeakObjectPtr<UGameViewportClient> ExitViewport;
+	FDelegateHandle CloseRequestHandle;
 	void PlacePlayerAtStart();
 	static constexpr float MinLoadingSeconds = 4.f;
 	float LoadingTime = 0.f;
@@ -445,7 +462,7 @@ private:
 	void RefreshObstacles();
 	void TickDeliveries(float DeltaSeconds);
 	void UpdateMachinePower(float DeltaSeconds);
-	void AddIncome(int64 Cents);
+	void AddIncome(int64 Cents, bool bMachine = false);
 	void OnJokerFound(int32 JokerId);
 	void TickBenchmark(float DeltaSeconds);
 
